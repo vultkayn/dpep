@@ -53,7 +53,8 @@ none is cut.
   function of each rank's batch (its decodes' KV, a chunk of C tokens over
   H history), and which terms exist beyond the simulator's law (§4).
 - **C2 calibration.** A cost file for the simulator per platform:
-  `qwen3_30b_rtx6000_4w.yaml`, `qwen3_30b_a100_4w.yaml`.
+  `qwen3_30b_rtx6000_4w.yaml`, `qwen3_30b_a100_4w.yaml`. Every constant
+  is fitted from named cells (§6.5).
 - **C3 validation.** The agent_70k replay under the Sarathi-like
   deployment against the simulator fed the identical request list with
   the C2 costs: TTFT, TBT, TPOT percentiles, throughput, per-iteration
@@ -123,6 +124,24 @@ and runs its **32 local experts over all gathered tokens**
   `layers/moe/utils.py:754-772`).
 - MAX_LEN pad rows run through the MoE unless
   `SGLANG_OPT_MASK_DP_PAD_MOE` (`standard.py:43, 232-233`).
+
+**Balanced routing (user, 2026-10-19): `SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1`.**
+After the router and top-k, one fused Triton kernel overwrites every
+token's top-8 with a round-robin assignment and weights 1/8. The slots
+`t·k + j` are dealt over the 4 EP ranks in turn and over the 32 experts
+within a rank, so each rank's load is exact or off by one slot. Under
+gathered MoE every rank computes the same assignment. It is graph-safe
+(`layers/moe/topk.py:425-560, 2829-2870`).
+- `SGLANG_SIMULATE_UNIFORM_EXPERTS=1` is the random variant, balanced
+  only in expectation (D12). The two are mutually exclusive.
+- What it buys: the simulator assumes balanced routing
+  (`simulator.py:117-121`), so every measurement now meets that
+  assumption; no rank is an MoE straggler; and token ids and mock-KV
+  contents can no longer change the MoE load.
+- What it costs: the extra kernel, classed as MoE router.
+- What it changes: every rank touches all 32 of its experts as soon as
+  Σ tokens ≥ 16, so the MoE weight-read floor is flat from there. Real
+  routing would reach that only later.
 
 **CUDA graphs are coupled across ranks.** The decode-graph vote is a min
 over ranks, so one extending rank turns decode graphs off everywhere
@@ -241,9 +260,9 @@ existing no-compute paths do not fit either *(source)*:
   this CPU work runs while the previous batch is on the GPU.
 - **KV contents.** The pool is `torch.zeros` at start and reused slots
   hold stale finite values (`mem_cache/memory_pool.py:2544-2581`), so no
-  NaN. Latency does not depend on KV values. Routing could, because
-  hidden states differ from those on real context, so PF7 checks the
-  per-rank expert load against fully real prompts.
+  NaN. Latency does not depend on KV values, and routing is overridden
+  to an exact balance (§4), so neither KV contents nor token ids change
+  the MoE load.
 - **Risks:**
   - a lock leak on an unlisted abort path (the tree sanity check catches
     locks held when idle);
@@ -271,38 +290,78 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-30B-A3B-Instruct-2507 \
   --chunked-prefill-size 2048 --enable-mixed-chunk \
   --max-running-requests 512 --max-total-tokens 524288 \
   --mem-fraction-static <PF4> --context-length 262144 \
+  --enable-dp-lm-head \
   --enable-metrics --export-metrics-to-file --export-metrics-to-file-dir <run>/req \
   --skip-tokenizer-init
-# env: SGLANG_ENABLE_METRICS_DEVICE_TIMER=1 SGLANG_ENABLE_METRICS_DP_ATTENTION=1
-#      SGLANG_TORCH_PROFILER_DIR=<run>/traces  SGLANG_MOE_CONFIG_DIR=<tuned, D7>
+# env: SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1
+#      SGLANG_ENABLE_METRICS_DEVICE_TIMER=1 SGLANG_ENABLE_METRICS_DP_ATTENTION=1
+#      SGLANG_TORCH_PROFILER_DIR=<run>/traces  SGLANG_MOE_CONFIG_DIR=<volume, D7>
+#      + the cache directories below
 ```
 
 The overlap scheduler stays on, radix cache on, round_robin load
-balancing: the production defaults except the Sarathi budget (D2). One
-engine load per platform serves every cell of §6.2 and every replay of
-§6.3; there are no reloads. Flag spellings are from the source reading
-and are read back by PF4.
+balancing: the production defaults except the Sarathi budget and the
+balanced routing (D2, D12). `--enable-dp-lm-head` keeps the LM head on
+each rank's own tokens (no extra end-of-step gather), so it is worker
+work, as in the simulator (D13). One engine load per platform serves
+every cell of §6.2 and both core replays of §6.3. Flag spellings are
+from the source reading and are read back by PF4.
+
+**First-run artefacts persist on the network volume**, as
+`benchmarks/docker/workspace_env.sh` did for scheduling-hybrid-models.
+`pod/bootstrap.sh` points every cache at `/workspace/cache/<arch>/`
+(sm_120 for P1, sm_80 for P2) and links the default home paths there, so
+a second boot, or a second pod on the same volume, skips the compile
+work. The caches:
+- `TRITON_CACHE_DIR`: fused MoE, the routing override, other Triton ops.
+- `FLASHINFER_WORKSPACE_BASE`: the JIT cache lands at
+  `<base>/.cache/flashinfer`, a module constant, not a variable.
+- `SGLANG_CACHE_DIR`: SGLang's own JIT and autotune caches; the default
+  is `~/.cache/sglang`, `environ.py:1247`.
+- `TORCHINDUCTOR_CACHE_DIR`, `CUDA_CACHE_PATH` (PTX → SASS).
+- `SGLANG_MOE_CONFIG_DIR`: the tuned `E=32,N=768` JSON, the costliest
+  artefact (D7).
+- `HF_HOME`: the weights.
+- The nccl-tests binaries in `/workspace/bin/<arch>`.
+
+After the first boot the bootstrap logs `du` of each directory, and of
+anything new under `~/.cache`, so an unlinked cache shows up instead of
+being silently recompiled. CUDA graphs themselves cannot be saved: they
+are captured in process memory at every engine start (seconds to a
+minute *(estimate)*). The JIT compiles and the MoE tuning they rely on
+are what the volume keeps.
 
 ### 6.2 Controlled injections: the proposed core (to decide together)
 
 Notation: a population (N, K) = N decodes per rank, each with K tokens
 of context, all built with mock prefixes. An injection (r, H, C) = one
 request pinned to rank r with a mock prefix of H tokens and C new tokens,
-with C ≤ 512 − N so that it runs as exactly one chunk. R repeats per
-cell, separated by ≥ 10 pure decode steps. The whole stage is
-**measured in minutes**: populations cost no prefill, and a cell is a
-few iterations.
+with C ≤ 512 − N so that it runs as exactly one chunk. Each
+configuration runs **plain repeats** (latencies, from the step log) and
+**profiled repeats** (the decomposition of §6.5). Injections are
+separated by 10 pure decode steps, which double as baselines. The whole
+stage is **measured in minutes**: populations cost no prefill, and a
+repeat is a few iterations.
 
-| Cell | Setup | Answers | Size |
-|---|---|---|---|
-| **D** decode law | populations (2, 64K), (8, 16K), (8, 48K), (32, 8K) on all ranks; 50 steps each | beta_decode (KV slope), the per-request term, the floor, MoE vs Σ tokens (8 … 128), decode-graph padding | 4 × 50 steps |
-| **D-skew** | rank 0 at (8, 48K), ranks 1-3 at (8, 16K) | straggler cost of KV skew; H6 | 1 × 50 |
-| **D-idle** | rank 0 at (8, 16K), ranks 1-3 empty | what an idle rank costs (IDLE batches still join every collective; the simulator charges 0) | 1 × 50 |
-| **I** one rank chunks | population (8, 16K) everywhere; injection (0, H, C), H ∈ {0, 32K, 128K} × C ∈ {128, 504} | alpha, beta on this model; T1-T5 on the decode ranks; graph mode and padding mode per iteration (H2) | 6 cells × R = 5 |
-| **I-alone** | no population; injection (0, H, 504), H ∈ {0, 32K, 128K} | pure chunk cost; idle-rank coupling; no mixed batch | 3 × 5 |
-| **S** all ranks chunk | population (8, 16K); injection (r, 32K, 504) on all 4 ranks in the same iteration | max vs sum (H4): does aligning prefills (the prefill delayer's premise) cost max or sum? | 1 × 5 |
-| **L** large chunk *(optional)* | a second load at `--chunked-prefill-size 16384` (4096 per rank); population (8, 16K); injection (0, H, C), H ∈ {0, 128K} × C ∈ {2040, 4088} | the C² term and Sarathi vs large chunks; needed only if the simulator's chunk-size policies are in scope | 1 extra load, 4 × 3 |
-| **Prof** | torch profiler on D (8, 16K), I (128K, 504), I-alone (128K, 504), S: ~10 iterations each | per-layer attribution (§7.2) | 4 windows |
+Counts are **group iterations**: one forward on each of the 4 ranks in
+lockstep, so 4 model executions each. A population costs one admission
+iteration (1-token extends) plus 10 settle steps, which are discarded.
+
+| Cell | Setup | Configs | Repeats, plain + profiled | Iterations (traced) | Feeds |
+|---|---|---|---|---|---|
+| **D** decode law | populations (N, K) ∈ {(2, 64K), (8, 16K), (8, 48K), (32, 8K)} on all ranks | 4 | 50 + 20 steps each | 324 (80) | floor_decode, beta_decode, per-decode term, MoE floor at Σ = 8 … 128 |
+| **D-skew** | rank 0 at (8, 48K), ranks 1-3 at (8, 16K) | 1 | 50 + 20 steps | 81 (20) | hold-out: the max law under KV skew; H6 |
+| **D-idle** | rank 0 at (8, 16K), ranks 1-3 empty | 1 | 50 + 20 steps | 81 (20) | idle-worker cost (the simulator charges 0) |
+| **I** one rank chunks | population (8, 16K) everywhere; rank 0 injects (H, C): H = 0 × C ∈ {16, 128, 256, 504}, and H ∈ {32K, 128K} × C ∈ {128, 504} | 8 | 5 + 2 injections each | 627 (192) | floor_prefill, gamma, alpha, beta; coupling on the decode ranks (H2, H5) |
+| **I-alone** | no population; rank 0 injects (H, 504), H ∈ {0, 32K, 128K} | 3 | 5 + 2 | 21 (6) | pure chunk cost; idle-rank coupling; eager by construction (§4) |
+| **S** all ranks chunk | population (8, 16K); every rank injects (32K, 504) in the same iteration | 1 | 5 + 2 | 77 (24) | hold-out: max vs sum (H4) |
+| **Core, per platform** | **one engine load** | **18** | | **~1,210 (~340)** ≈ 4,840 rank forwards | |
+| **L** large chunk *(optional)* | 2nd load, `--chunked-prefill-size 16384` (4096 per rank); population (8, 16K); rank 0 injects H ∈ {0, 128K} × C ∈ {1024, 2040, 4088} | 6 | 3 + 1 | 275 (72) | alpha (the C² term); chunk-size policies |
+
+A profiled repeat is a ~12-iteration window around its injection (or 20
+steps of a population), traced on all 4 ranks. The measurement itself is
+~1-2 min of GPU time per platform; the stage's ~15 min of wall time is
+client orchestration.
 
 All cells run on both platforms. KV check *(estimate)*: the largest
 per-rank footprints are D-skew's 384K (rank 0) and I's 128K + 128K =
@@ -333,8 +392,7 @@ decode would keep a run alive for ~40 min.
 - records each token's arrival time (TTFT, every TBT gap) and the
   server-side meta_info.
 
-New tokens are real text sliced from a tokenized corpus, distinct per
-request (D10).
+All token ids are random and distinct per request (D10).
 
 **Measured window.** As in the simulator, the first and last 10 % of
 arrivals are excluded. **The run stops as soon as every measured request
@@ -349,25 +407,29 @@ measured), and the radix cache is flushed between runs.
   req/ms from ~6 resident requests per rank and a ~50 s mean service time)*.
 - The rates are chosen on the pod: run the controlled stage, fit costs
   (CPU, a minute), run the simulator (CPU, a minute), then pick the rates.
-- Optional, nominal rate only: `total_tokens` load balancing (the
-  simulator's least-loaded result was its largest single effect), and the
-  prefill delayer.
+- Model executions: ~30K group iterations per run *(estimate: ~20 min
+  at ~40 ms)*. Two core runs, 1 configuration each, on the same engine
+  load as §6.2.
+- Optional, nominal rate only, +1 engine load each (these are server
+  arguments):
+  - `total_tokens` load balancing (the simulator's least-loaded result
+    was its largest single effect);
+  - the prefill delayer;
+  - natural routing (D12).
 
-**Sampled traces during the replay.** A profiler window of ~30
-iterations every ~2 min, flagged in the step log. This gives the
-real-system counterpart of the simulator's waste and dp_util at a few
-percent overhead. Latency percentiles are reported with and without the
-flagged iterations.
+**Traces during the replay:** continuous, GPU kernels only, reduced on
+the pod (§7.4), so that every iteration carries the per-worker cost the
+simulator's views need. Sampled windows replace them if PF7 fails.
 
 ### 6.4 Pod time *(estimate, per platform)*
 
 | Step | Time |
 |---|---|
-| boot, bootstrap, weights from the volume (61 GB, first time ~10 min) | 20 min |
+| boot, bootstrap; the first boot also downloads the weights (61 GB, ~10 min) and fills the caches | 20 min first, ~5 min after |
 | PF1-PF8 incl. nccl-tests | 15 min |
 | MoE Triton tuning, E=32 N=768, one GPU per batch-size slice (D7) | 20-30 min |
 | engine load + graph capture | 5 min |
-| controlled cells D, I, S + Prof | 15 min |
+| controlled cells: 18 configurations, ~1,210 group iterations | 15 min |
 | fit + simulate + choose rates (CPU) | 10 min |
 | 2 replay runs | 35-40 min |
 | copy back | 10 min |
@@ -376,6 +438,62 @@ flagged iterations.
 Both platforms: ~5 pod-hours, about 20 GPU-hours. A 1-GPU bring-up pod
 before P1 (D8, ~1 h) catches plugin and client bugs before the 4-GPU
 meter runs.
+
+### 6.5 Deriving the simulator's constants
+
+**What is measured.** From each profiled iteration i (§7.2), per rank w:
+- the **worker cost** `A_{w,i}`: the rank's own work before the barrier.
+  Per layer, it runs from the layer's first kernel to the start of its
+  MoE gather; it is summed over the 48 layers, plus embedding, LM head
+  and sampling;
+- the **MoE phase** `M_i` = Σ_ℓ (combine end − the last rank's gather
+  start): expert compute and communication, common to all ranks;
+- the **wait** `max_w' A_{w',i} − A_{w,i}`.
+
+Closure check per iteration: `max_w A_{w,i} + M_i + host_i` must equal
+the measured launch-to-launch time, where the simulator's step is
+`max_w cost_w + moe`. Plain iterations only give the step time; they
+check that profiling changed nothing (PF7).
+
+**Fit.** Medians per configuration, least squares on relative error (as
+`thunderagent-replay/fit_costs.py`), one fit per platform. Where both
+graph modes occur, there is one fit per realised mode; the step log
+records which ran.
+
+| Simulator constant | Its term | Fitted on | Regression |
+|---|---|---|---|
+| floor_decode, beta_decode, per-decode coefficient c_d | decode worker: floor_decode + Σ_decodes (alpha + beta_decode · KV) + gamma · N | D, 4 configs: N and Σ KV vary independently. (2, 128K) vs (8, 128K) separates per-request from per-KV cost, (8, 128K) vs (8, 384K) gives the slope, (32, 256K) checks both | A = floor_decode + c_d · N + beta_decode · ΣKV |
+| floor_prefill, gamma, alpha | chunk worker: floor_prefill + alpha · C(C+1)/2 + beta · C · H + gamma · (C + N) + its decodes | I at H = 0, C ∈ {16, 128, 256, 504}: rank 0's A minus its decodes' part (known from D) | A' = floor_prefill + gamma · C + alpha · C(C+1)/2 |
+| beta | per (new, cached) token pair | I at H ∈ {32K, 128K} × C ∈ {128, 504}; I-alone | slope of A' in C · H |
+| moe_floor, moe_per_token | max(floor, slope · Σ) / W | M_i over all cells: Σ = 8 … 128 (D), ~536 (I), ~2,050 (S), up to ~4,100 (L) | piecewise; × W = 4 for the simulator's single-GPU-equivalent convention |
+| memory_capacity | KV tokens per worker | configuration | 524288 |
+| attn_scale | | | 1: the constants are measured on this model |
+
+- **alpha is weakly determined without L:** at C ≤ 504 its term is ~1-2
+  ms *(estimate)*. It is reported with its confidence interval; L pins
+  it down.
+- **The simulator's per-decode term is alpha (+ gamma).** If c_d − gamma
+  differs from the chunk-fitted alpha, the difference is a per-request
+  decode cost. It is reported as a proposed constant `delta_decode`. The
+  9B fit found 0.086 ms and dropped it (`fit_costs.py:19`).
+- **gamma no longer carries the all-to-all.** In SGLang the gather and
+  combine happen at the barrier and scale with Σ tokens (§4), so they
+  belong in the MoE term. `rtx6000_8w.yaml` put a guessed 0.0018
+  ms/token into gamma. The transfer time (xfer, §7.2) is also reported
+  on its own, for C4.
+- **Coupling terms the simulator lacks.** Each is measured as a residual
+  of the fitted law, and proposed as an extension only if it is not
+  negligible:
+  - (a) decode ranks in a chunk iteration: their A minus the same
+    population's A in D (graph-mode and padding coupling, H2);
+  - (b) an idle rank's cost (D-idle, I-alone);
+  - (c) rank 0's mixed-batch non-additivity: I minus (I-alone + D);
+  - (d) MAX_LEN padding in M_i: Σ replaced by W · max.
+- **Hold-out.** D-skew and S are not fitted. The fitted law must predict
+  their step times (target: within 10 %). C3 then tests it at the
+  request level.
+- **Output:** `qwen3_30b_<platform>_4w.yaml` with the simulator's keys,
+  plus a residual report per configuration and the coupling terms.
 
 ## 7. Instrumentation
 
@@ -424,6 +542,40 @@ is the communication term. This needs PF8's clock check.
 Every flag and env, the realised backends and kernels, the KV pool per
 rank, the capture sizes, topology, NCCL version, the MoE config used, the
 SGLang version, the image digest, and the simulator commit.
+
+### 7.4 The simulator's graphs, for real runs
+
+Every run, controlled and replay, is also written in the simulator's own
+trace schema (`Trace.write`, `simulator.py:446-510`). `visualize.py` then
+draws real runs with its own code, side by side with the simulated run
+of the same request list. The views: timeline_focus, attention_slack,
+load, worktime, memory, latency, stalls, waste_by_iteration,
+unserved_tokens, requests_in_system, arrivals, load_balance.
+
+| Trace field | Real source |
+|---|---|
+| steps.start | cluster iteration launch (step log), ms from the first arrival |
+| steps.attn_max, attn_mean | max and mean over ranks of the worker cost A_w (traces, §6.5) |
+| steps.moe | M_i (traces) |
+| steps.prefill_tokens, decode_tokens | step log |
+| workers.cost | A_w per rank (traces) |
+| workers.prefill_tokens, decode_tokens, prefill_reqs | step log |
+| workers.kv, waiting, usage | step log: KV tokens of resident requests, queue length, SGLang's total_tokens load |
+| workers.prefill_share | **modelled**: the fitted constants applied to the logged batch. A mixed batch's attention is one kernel, so the split cannot be measured |
+| workers.decision | prefill-delayer runs only (the plugin logs its decision), else null |
+| requests.* | client timestamps + meta_info: arrival, admit (first scheduled iteration), first_token, completion, lengths, worker = dp_rank; lb_* from the routing and the nearest load snapshot |
+| steps.host *(new)* | launch-to-launch − (attn_max + moe): host and sync time the overlap scheduler leaves exposed. visualize.py takes dt = attn_max + moe; a backward-compatible change in thunderagent-replay adds host when the field is present |
+
+**workers.cost needs a trace of every iteration.** Replay iterations are
+therefore traced continuously, GPU kernels only (no CPU ops, stacks or
+shapes). Iterations are delimited by their first kernel and matched to
+the step log's `forward_ct` in order. A pod-side reducer turns rolling
+windows into per-iteration rows, then deletes the raw files (~0.15 MB
+per iteration per rank *(estimate)*). PF7 gates this: traced and plain
+step times on the D cells must agree within 3 %. If they do not, the
+replay keeps a ~30-iteration window every ~2 min, and the views that
+need cost (attention_slack, waste_by_iteration, unserved_tokens, parts)
+are drawn on the sampled iterations only.
 
 ## 8. Hypotheses
 
@@ -474,10 +626,10 @@ SGLang version, the image digest, and the simulator commit.
 - **PF6 kernel census:** one profiled window holding decode-only, mixed,
   chunk-alone and idle steps; every kernel classified (§7.2), zero
   unclassified.
-- **PF7 routing realism:** per-rank expert load (tokens after dispatch)
-  for fully real prompts vs mock prefix + real new tokens, at the same
-  batch shape. If they differ materially, fall back to filling mock slots
-  from a real KV block.
+- **PF7 routing and tracing overhead:** per-rank MoE token counts are
+  equal (± 1 slot) under the round-robin override. Traced and plain step
+  times on the D cells agree within 3 %; this decides between continuous
+  and sampled replay tracing (§7.4).
 - **PF8 clock alignment:** the ends of one collective agree across ranks
   within ~20 µs.
 
@@ -501,6 +653,7 @@ SGLang version, the image digest, and the simulator commit.
     traces.py        kernel classes, layer split, collective wait/xfer
     fit.py           cost file for the simulator
     compare.py       simulator on the same request list vs the replay
+    to_sim_trace.py  real runs in the simulator's trace schema (§7.4)
   tests/           CPU-only tests: client timing, join, trace classes, fit, plugin bookkeeping with fakes
 ```
 
@@ -519,8 +672,10 @@ first engine contact is the bring-up pod.
 
 ## 11. Open decisions
 
-- **D1 controlled cells:** which rows of §6.2 to keep. The proposal keeps
-  D, D-skew, D-idle, I, I-alone, S, Prof, and leaves L optional.
+- **D1 controlled cells:** which rows of §6.2 to keep, and their repeat
+  counts. The proposal keeps D, D-skew, D-idle, I, I-alone and S, each
+  with its profiled repeats, and leaves L optional. L is the only way to
+  pin alpha.
 - **D2 one configuration for everything:** overlap scheduler on, radix
   cache on, round_robin. These are production defaults; the prefill
   delayer needs overlap, and overlap hides the hook's CPU time.
@@ -542,9 +697,19 @@ first engine contact is the bring-up pod.
 - **D9 P2 EP backend:** `none` on both for parity (recommended); DeepEP on
   A100 is possible in principle (no arch check in SGLang, but
   `deepep_mode=normal` disables CUDA graphs) and would be a separate arm.
-- **D10 token content:** real-text new tokens + random distinct prefix
-  ids, gated by PF7 (recommended), vs all random.
+- **D10 token content:** random distinct ids everywhere (recommended).
+  With balanced routing, contents change neither attention time nor the
+  MoE load.
 - **D11 images:** the stock `lmsysorg/sglang:v0.5.22` (CUDA 13.0, amd64
   digest `sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e`)
   plus a bootstrap from the volume (recommended: no image to build), vs a
   thin custom image.
+- **D12 routing override:** `SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS` (exact
+  per-rank balance, recommended) vs `SGLANG_SIMULATE_UNIFORM_EXPERTS`
+  (random, balanced only in expectation). A natural-routing replay at the
+  nominal rate (+1 load, optional) would measure what the balance hides.
+- **D13 `--enable-dp-lm-head`** (recommended): the LM head runs on each
+  rank's own tokens, with no end-of-step gather, as worker work in the
+  simulator's terms.
+- **D14 replay tracing:** continuous kernel tracing reduced on the pod
+  (recommended if PF7 passes) vs sampled windows.
