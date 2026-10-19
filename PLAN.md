@@ -716,9 +716,10 @@ first engine contact is the bring-up pod.
   prefixes then compete for KV, and an evicted prefix is recomputed as a
   real cache miss. This needs `IVSG_MOCK_PREFIX_MODE=arrival` in the
   plugin (§5) and the matching change in the simulator.
-- **D4 workload caps:** prefix ≤ 200K and n_decode ≤ 8192, applied to
-  both the simulator and the replay; stop at the last measured
-  completion (recommended).
+- **D4 workload caps: DECIDED** (user, 2026-10-19). Prefix ≤ 200K
+  (`hi=200000`, clips ~1.5 %) and n_decode ≤ 8192 (`hi=8192`, clips
+  ~2.4 %), applied identically to the simulator and the replay; each run
+  stops at the last measured completion.
 - **D5 replays:** 2 rates × Sarathi + round_robin per platform; optional
   total_tokens and prefill-delayer runs at nominal.
 - **D6 KV pool:** 512K tokens per rank on both platforms (fallback 384K).
