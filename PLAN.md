@@ -1,8 +1,13 @@
 # Interference validation: chunked prefill across DP-attention ranks under EP
 
 **Status: PLAN, draft for discussion, 2026-10-19.** Nothing is implemented
-or run. The controlled-injection cells in §6.2 are a proposal to settle
-together; every other open choice is listed in §11 with a recommendation.
+or run. Decided with the user on 2026-10-19 (§11):
+- D2-D4 and D7-D14;
+- load balancing for D5;
+- cell L, which is mandatory.
+
+Still open: the other controlled cells of §6.2 (D1), the replay rates
+and request counts (D5), and the choice of KV pool (D6).
 
 **Fixed by the user (2026-10-19):**
 
@@ -24,6 +29,21 @@ Markers: *(source)* = read in SGLang v0.5.22 (`~/sglang-v0.5.22`, tag
 v0.5.22, baa9befa38, 2026-10-13; paths below are under
 `python/sglang/srt/`) on 2026-10-19; *(estimate)* = arithmetic, to be
 replaced by a measurement; *(assumed)* = not checked yet.
+
+**Pinned versions** (D11, user 2026-10-19):
+
+| | |
+|---|---|
+| SGLang | tag **`v0.5.22`**, commit **`baa9befa381511cd4d56f83980951e5a45fffc6d`** (2026-10-13, cut on the `release/v0.5.22` branch, so not in `~/sglang` main's history). Source tree read for this plan: `~/sglang-v0.5.22`, a git worktree of `~/sglang` detached at the tag |
+| Image | `lmsysorg/sglang:v0.5.22` (= `v0.5.22-cu130`, CUDA 13.0, needs driver ≥ 580), pulled by digest: index `sha256:e3a4f06001a29542fc4a8638536d9ffc5eb9c9942b08603c09b19a56eae4a1ae`, amd64 `sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e` |
+| Model | `Qwen/Qwen3-30B-A3B-Instruct-2507`; the HF revision is recorded at fetch |
+| Simulator | thunderagent-replay commit, recorded per run (`34c1868` when this plan was written, before the `sglang_total_tokens` change) |
+
+Every run's provenance records what the pod actually ran:
+`sglang.__version__`, `pip show` of sglang, sgl-kernel, flashinfer,
+torch, triton and NCCL, the image digest and the driver. PF4 refuses to
+continue unless `sglang.__version__` is 0.5.22, because the plugins use
+internal APIs of this exact version.
 
 ---
 
@@ -803,19 +823,18 @@ first engine contact is the bring-up pod.
 - **D9 P2 EP backend: DECIDED, no DeepEP** (user, 2026-10-19).
   `--moe-a2a-backend none` on both platforms, so P1 and P2 differ only in
   hardware.
-- **D10 token content:** random distinct ids everywhere (recommended).
-  With balanced routing, contents change neither attention time nor the
-  MoE load.
-- **D11 images:** the stock `lmsysorg/sglang:v0.5.22` (CUDA 13.0, amd64
-  digest `sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e`)
-  plus a bootstrap from the volume (recommended: no image to build), vs a
-  thin custom image.
-- **D12 routing override:** `SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS` (exact
-  per-rank balance, recommended) vs `SGLANG_SIMULATE_UNIFORM_EXPERTS`
-  (random, balanced only in expectation). A natural-routing replay at the
-  nominal rate (+1 load, optional) would measure what the balance hides.
-- **D13 `--enable-dp-lm-head`** (recommended): the LM head runs on each
-  rank's own tokens, with no end-of-step gather, as worker work in the
-  simulator's terms.
-- **D14 replay tracing:** continuous kernel tracing reduced on the pod
-  (recommended if PF7 passes) vs sampled windows.
+- **D10 token content: DECIDED** (user, 2026-10-19). Random distinct ids
+  everywhere. With balanced routing, contents change neither attention
+  time nor the MoE load.
+- **D11 images: DECIDED** (user, 2026-10-19). The stock
+  `lmsysorg/sglang:v0.5.22`, pulled by digest, plus a bootstrap from the
+  volume; no image to build. The SGLang commit and both digests are
+  pinned at the top of this plan.
+- **D12 routing override: DECIDED** (user, 2026-10-19).
+  `SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1`: exact per-rank balance. A
+  natural-routing replay at the nominal rate (+1 load) stays optional.
+- **D13 `--enable-dp-lm-head`: DECIDED** (user, 2026-10-19). The LM head
+  runs on each rank's own tokens, with no end-of-step gather: worker work
+  in the simulator's terms.
+- **D14 replay tracing: DECIDED** (user, 2026-10-19). Continuous kernel
+  tracing reduced on the pod if PF7 passes, sampled windows otherwise.
