@@ -3,7 +3,7 @@
 **Status: PLAN, draft for discussion, 2026-10-19.** Nothing is implemented
 or run. Decided with the user on 2026-10-19 (§11):
 - D2-D4 and D7-D14;
-- load balancing for D5;
+- the replay's policies and load balancing for D5;
 - cell L, which is mandatory.
 
 Still open: the other controlled cells of §6.2 (D1), the replay rates
@@ -16,9 +16,12 @@ and request counts (D5), and the choice of KV pool (D6).
 - **SGLang only** (vLLM dropped for now), at a recent release.
 - Platforms, in order: **(P1) 4× RTX PRO 6000 Blackwell, PCIe**, then
   **(P2) 4× A100-SXM4 80GB, NVLink**. Both at DP attention 4, EP 4.
-- A **Sarathi-like deployment**.
-- Cell **L** (large chunks, on a second engine load) is **mandatory**, to
+- A **Sarathi-like deployment** for the controlled cells.
+- Cell **L** (large chunks, on its own engine load) is **mandatory**, to
   derive alpha.
+- **The replay compares three scheduling policies**, with SGLang's own
+  default scheduling as the **baseline**, and **PrefillDelayer** and
+  **Sarathi** as the policies under test.
 - Two workloads: **controlled injections**, cut down to the core cells,
   and a **replay of agent_70k**. The replay must measure only the intended
   load, never a preprocessing effect such as instantiating the mock KV
@@ -77,10 +80,15 @@ none is cut.
 - **C2 calibration.** A cost file for the simulator per platform:
   `qwen3_30b_rtx6000_4w.yaml`, `qwen3_30b_a100_4w.yaml`. Every constant
   is fitted from named cells (§6.5).
-- **C3 validation.** The agent_70k replay under the Sarathi-like
-  deployment against the simulator fed the identical request list with
-  the C2 costs: TTFT, TBT, TPOT percentiles, throughput, per-iteration
-  step distribution, and DP utilisation on sampled windows.
+- **C3 validation.** The agent_70k replay under three scheduling
+  policies (SGLang's default as the baseline, PrefillDelayer, Sarathi)
+  against the simulator, fed the identical request list with the C2
+  costs and each policy's simulator counterpart (§6.3). It checks two
+  things:
+  - per policy: TTFT, TBT, TPOT percentiles, throughput, per-iteration
+    step distribution, DP utilisation;
+  - across policies: whether the simulator ranks them as the real system
+    does.
 - **C4 interconnect.** How much of the interference is communication:
   PCIe (P1) vs NVLink (P2), same software, same model, same workload.
 
@@ -106,30 +114,34 @@ KV is 48 × 2 × 4 × 128 × 2 B = **96 KiB per token**.
 
 **KV pool per worker (D6).** `--max-total-tokens` caps each rank's own
 pool (`mem_cache/kv_cache_configurator.py:2770-2786`). SGLang's own
-reserve for activations, CUDA graphs and workspaces, computed from load
-1's flags, is ~6 GB, floored at 10 GiB on GPUs above 60 GB
-(`arg_groups/memory_hook.py:300-400`). Weights take ~16.4 GiB per GPU.
-At SGLang's own margin *(estimate)*:
+reserve for activations, CUDA graphs and workspaces grows with the
+chunk size (`arg_groups/memory_hook.py:300-400`). For the Sarathi load
+(512 per rank) it is ~6 GB, floored at 10 GiB on GPUs above 60 GB. For
+the baseline and PrefillDelayer loads (SGLang's default 8192 → 2048 per
+rank) it is ~15 GB. **The three replay loads must share one pool per
+platform**, or the policies would differ in memory as well as in
+scheduling, so the pool must fit the baseline's margin. Weights take
+~16.4 GiB per GPU. *(estimate)*:
 
 | | P1 RTX PRO 6000 (97,887 MiB) | P2 A100 (81,920 MiB) |
 |---|---|---|
-| SGLang's default mem fraction, load 1 | 0.895 | 0.875 |
-| KV pool at that fraction | ~755K tokens (69 GiB) | ~585K tokens (54 GiB) |
-| **pinned pool, rounded down** | **720K = 737,280** | **560K = 573,440** |
-| resident agent_70k requests per rank (mean context ~83K) | ~9 | ~7 |
+| KV pool at SGLang's margin, Sarathi load | ~755K tokens | ~585K tokens |
+| KV pool at SGLang's margin, baseline / delayer loads | ~701K tokens | ~531K tokens |
+| **pinned pool, rounded down, same on all 3 replay loads** | **672K = 688,128** | **512K = 524,288** |
+| resident agent_70k requests per rank (mean context ~83K) | ~8 | ~6 |
 
-- **Recommended: each platform at its own pinned pool.** That is 41 %
-  more than 512K on P1 and 9 % more on P2, inside the margin SGLang
-  ships for this configuration.
-- **C4 does not need equal pools.** It rests on the controlled cells,
-  which use at most 384K per rank, and the replays run at rates
-  normalised to each platform's capacity. The simulator gets each
-  platform's pool as `memory_capacity`.
-- **Alternative:** 560K on both, for identical admission limits in the
-  P1 and P2 replays.
-- **Safety check.** PF4 measures the peak memory of the worst load-1
-  iterations and steps the pool down by 32K if less than 2 GiB stays
-  free.
+- **Recommended: each platform at its own pinned pool,** inside the
+  margin SGLang ships for its most demanding replay configuration.
+- **C4 does not need equal pools across platforms.** It rests on the
+  controlled cells, which use at most 384K per rank, and the replays run
+  at rates normalised to each platform's capacity. The simulator gets
+  each platform's pool as `memory_capacity`.
+- **Higher pools (720K / 560K)** are possible only if PF4 measures the
+  baseline load's worst iterations and finds ≥ 2 GiB free. SGLang's
+  reserve of 1.5 MB per chunk token is generous for a 2048-hidden model.
+- **Safety check.** PF4 measures the peak memory of the worst
+  iterations of the replay loads and steps the pool down by 32K if less
+  than 2 GiB stays free.
 - **Load 2 (cell L) does not pin the pool.** Its 4096-token chunk raises
   SGLang's reserve to ~27 GB, which leaves a default pool of ~400K (A100)
   to ~570K (RTX) tokens per GPU, above the ~260K that L needs.
@@ -138,10 +150,10 @@ At SGLang's own margin *(estimate)*:
   tensor cores.
 
 What agent_70k looks like on this model *(estimate)*: a mean context of
-~83K tokens per request at completion is ~7.6 GiB of KV, so **~9
-resident requests per rank on P1 and ~7 on P2**. A decode-only step then
-reads ~68 GiB (P1) or ~53 GiB (P2) of KV plus 14.5 GB of experts per
-rank, **~50 ms and ~37 ms**. A 504-token chunk over a
+~83K tokens per request at completion is ~7.6 GiB of KV, so **~8
+resident requests per rank on P1 and ~6 on P2**. A decode-only step then
+reads ~61 GiB (P1) or ~46 GiB (P2) of KV plus 14.5 GB of experts per
+rank, **~46 ms and ~33 ms**. A 504-token chunk over a
 70K prefix is 4 · 504 · 70K · 4096 · 48 ≈ 2.8e13 attention FLOPs, **~110-140
 ms** at 200-250 TFLOP/s achieved. So with a regular-attention model,
 attention imbalance across ranks should dominate. That is why this model
@@ -371,8 +383,8 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-30B-A3B-Instruct-2507 \
   --tp 4 --attn-dp-size 4 --ep 4 --moe-a2a-backend none \
   --attention-backend flashinfer \
   --chunked-prefill-size 2048 --enable-mixed-chunk \
-  --max-running-requests 512 --max-total-tokens <D6: 737280 P1, 573440 P2> \
-  --mem-fraction-static <D6: 0.895 P1, 0.875 P2> --context-length 262144 \
+  --max-running-requests 512 --max-total-tokens <D6: 688128 P1, 524288 P2> \
+  --mem-fraction-static <PF4: the fraction that holds that pool> --context-length 262144 \
   --enable-dp-lm-head --load-balance-method total_tokens \
   --enable-metrics --export-metrics-to-file --export-metrics-to-file-dir <run>/req \
   --skip-tokenizer-init
@@ -386,16 +398,22 @@ The overlap scheduler and the radix cache stay on, as in production. The
 departures from SGLang's defaults are the Sarathi budget, the balanced
 routing and `total_tokens` load balancing (D2, D5, D12). `--enable-dp-lm-head` keeps the LM head on
 each rank's own tokens (no extra end-of-step gather), so it is worker
-work, as in the simulator (D13). **Two engine loads per platform:**
-- **Load 2, which runs first:** this command with `--chunked-prefill-size
-  16384` (4096 per rank), for cell L only.
-- **Load 1:** this command as written, for every other cell of §6.2 and
-  both core replays of §6.3.
+work, as in the simulator (D13). **Four engine loads per platform, in
+this order:**
 
-L goes first so that the fit that sets the replay rates (§6.3) already
-has alpha, and load 1 can go straight from the controlled cells to the
-replays. Flag spellings are from the source reading and are read back by
-PF4.
+| Load | Change from the command above | Runs |
+|---|---|---|
+| **2** | `--chunked-prefill-size 16384` (4096 per rank); SGLang's default pool | cells L and I-split's C = 2040 points |
+| **1** | none (Sarathi: 512 per rank, mixed chunk) | every other cell of §6.2, then the Sarathi replays |
+| **3** | drop `--chunked-prefill-size` and `--enable-mixed-chunk`: SGLang's default scheduling (8192 → 2048 per rank, prefill-only batches) | the **baseline** replays |
+| **4** | load 3 + `--enable-prefill-delayer` (defaults: 30 delay passes, watermark and queue trigger off) | the **PrefillDelayer** replays |
+
+- **Load 2 goes first**, so the fit that sets the replay rates (§6.3)
+  already has alpha, and load 1 can go straight from the controlled
+  cells to its replays.
+- **Loads 1, 3 and 4 share the platform's pinned KV pool (D6)** and
+  every other flag, so the replays differ only in scheduling.
+- Flag spellings are from the source reading and are read back by PF4.
 
 **First-run artefacts persist on the network volume**, as
 `benchmarks/docker/workspace_env.sh` did for scheduling-hybrid-models.
@@ -447,7 +465,8 @@ iteration (1-token extends) plus 10 settle steps, which are discarded.
 | **I-alone** | no population; rank 0 injects (H, 504), H ∈ {0, 32K, 128K} | 3 | 5 + 2 | 21 (6) | pure chunk cost; idle-rank coupling; eager by construction (§4) |
 | **S** all ranks chunk | population (8, 16K); every rank injects (32K, 504) in the same iteration | 1 | 5 + 2 | 77 (24) | hold-out: max vs sum (H4) |
 | **L** large chunk (mandatory, load 2) | `--chunked-prefill-size 16384` (4096 per rank); population (8, 16K); rank 0 injects H ∈ {0, 128K} × C ∈ {1024, 2040, 4088} | 6 | 3 + 1 | 275 (72) | alpha (the C² term), with gamma and floor_prefill; chunk-size policies |
-| **Total, per platform** | **two engine loads** | **24** | | **~1,485 (~415)** ≈ 5,940 rank forwards | |
+| **I-split** | population (8, 16K) on ranks 1-3, rank 0 empty; rank 0 injects (128K, 504) on load 1, and (0, 2040), (128K, 2040) on load 2 | 3 | 5 + 2 | 242 (72) | hold-out: a prefill-only rank next to decoding ranks, the chunk iteration of the baseline and PrefillDelayer policies |
+| **Total, per platform** | **loads 2 and 1** | **27** | | **~1,730 (~485)** ≈ 6,900 rank forwards | |
 
 A profiled repeat is a ~12-iteration window around its injection (or 20
 steps of a population), traced on all 4 ranks. The measurement itself is
@@ -493,27 +512,42 @@ then. Each run starts after a fresh-load warm-up (a few requests, not
 measured), and the radix cache is flushed between runs.
 
 **Runs per platform** (D5):
-- Sarathi + `total_tokens` at two rates: **nominal ≈ 60 %** and **high ≈
-  85 %** of the capacity the calibrated simulator predicts.
-- 300-400 requests each, ~15-20 min each *(estimate: capacity ~5e-4
-  req/ms on both platforms: ~9 resident requests per rank × ~70 s mean
-  service time on P1, ~7 × ~53 s on P2)*.
-- The rates are chosen on the pod: run the controlled stage, fit costs
-  (CPU, a minute), run the simulator (CPU, a minute), then pick the rates.
-- Model executions: ~30K group iterations per run *(estimate: ~20 min
-  at ~40 ms)*. Two core runs, 1 configuration each, on load 1, right
-  after its controlled cells.
-- Optional, nominal rate only, +1 engine load each (these are server
+- **Policies (decided):** the baseline (load 3), PrefillDelayer (load 4)
+  and Sarathi (load 1). All three use `total_tokens` load balancing,
+  balanced expert routing, and the same request list and arrival seed.
+- **Rates are common to the three policies**, so their runs compare:
+  nominal ≈ 60 % and high ≈ 85 % of the *lowest* capacity the calibrated
+  simulator predicts among them, so no run is unstable and fails to
+  drain. The simulator's own agent_70k sweeps ranked sarathi above
+  prefill-delayer and default, but that was W = 8 with 9B costs; it is
+  not assumed here.
+- **Grid (recommended; D5 is still open on this):** P1 runs 3 policies
+  × 2 rates = 6 runs. P2 runs 3 policies at the nominal rate = 3 runs:
+  C4 needs one rate, and the high rate would add 3 runs, ~1 h.
+- **Size:** 300-400 requests each, ~15-20 min each *(estimate: capacity
+  ~5e-4 req/ms on both platforms: ~8 resident requests per rank × ~66 s
+  mean service time on P1, ~6 × ~47 s on P2)*.
+- **Choosing the rates, on the pod:** after load 2 and load 1's
+  controlled cells, fit costs (CPU, a minute), simulate the three
+  policies (CPU, minutes), then pick the rates.
+- **Model executions:** ~30K group iterations per run *(estimate: ~20
+  min at ~40 ms)*, so ~180K on P1 and ~90K on P2.
+- **Optional,** nominal rate only, +1 engine load each (these are server
   arguments):
-  - round_robin load balancing, as a contrast: the simulator's
-    least-loaded result was its largest single effect, and this run
-    measures it for real;
-  - the prefill delayer;
-  - natural routing (D12).
+  - round_robin load balancing with Sarathi, as a contrast: the
+    simulator's least-loaded result was its largest single effect;
+  - natural expert routing (D12).
 
-**Simulator side.** The simulator runs on the same request list with:
+**Simulator side.** Each real policy has a simulator counterpart:
+
+| Real policy (load) | SGLang | Simulator |
+|---|---|---|
+| **Baseline** (3) | default scheduling: 8192 → 2048 per rank; no mixed chunk, so a rank with a prefill batch runs it alone and its decodes wait; prefill has priority | `--policy default`, `chunk_sizes (2048,)`, `max_num_batched_tokens 2048`, `allow_local_mixed_pd_batches False`, `allow_global_mixed_pd_batches True`, `prefill_priority True`, `max_batch_size 128`, `allow_preemption False`, `max_tokens` non-binding |
+| **PrefillDelayer** (4) | baseline + `--enable-prefill-delayer` (30 delay passes; watermark and queue trigger off) | `--policy prefill-delayer`, the same base options, `max_delay_passes 30`, `token_usage_low_watermark 0`, `queue_min_ratio 0` |
+| **Sarathi** (1) | 2048 → 512 per rank, mixed chunk (the budget includes decodes) | `--policy sarathi`, `token_budget 512`, `max_batch_size 128` |
+
+All three also get:
 - `--workers 4 --memory-capacity <the platform's pool, D6>`;
-- the Sarathi policy (`token_budget 512`, `max_batch_size 128`);
 - the C2 costs, and warmup and cooldown of 0.1;
 - a **new load-balancing method, `sglang_total_tokens`**, that replays
   SGLang's rule (§4). Tokens are the current KV in use plus waiting
@@ -526,6 +560,19 @@ thunderagent-replay. The simulator's existing `total_tokens` (expected
 final context, read live) is also run and reported, to show what the
 difference in definition changes.
 
+- **The PrefillDelayer copy is still current.** The simulator's version
+  was copied from sglang@2f5c9ac. Between 2f5c9ac and v0.5.22,
+  `managers/prefill_delayer.py` changed only in plumbing and in the
+  queue trigger's `max_delay_ms` timeout, which ranks now agree on. The
+  queue trigger is off here, so the algorithm is the same (to recheck
+  in B1).
+- **Known semantic gaps to carry into C3** *(assumed, to check in B1)*:
+  - SGLang keeps one partially prefilled request per rank, while the
+    simulator's default packs prefills FIFO and its Sarathi gives a
+    chunk to every ongoing prefill;
+  - SGLang reserves decode memory through `new_token_ratio`, while the
+    simulator reserves each request's expected final KV.
+
 **Traces during the replay:** continuous, GPU kernels only, reduced on
 the pod (§7.4), so that every iteration carries the per-worker cost the
 simulator's views need. Sampled windows replace them if PF7 fails.
@@ -537,15 +584,17 @@ simulator's views need. Sampled windows replace them if PF7 fails.
 | boot, bootstrap; the first boot also downloads the weights (61 GB, ~10 min) and fills the caches | 20 min first, ~5 min after |
 | PF1-PF8 incl. nccl-tests | 15 min |
 | MoE Triton tuning, E=32 N=768, one GPU per batch-size slice (D7) | 20-30 min |
-| load 2: engine load + graph capture, cell L (6 configurations, 275 group iterations) | 15 min |
+| load 2: engine load + graph capture, cell L and I-split's C = 2040 points (8 configurations, ~430 group iterations) | 15 min |
 | load 1: engine load + graph capture | 5 min |
-| controlled cells on load 1: 18 configurations, ~1,210 group iterations | 15 min |
-| fit + simulate + choose rates (CPU) | 10 min |
-| 2 replay runs | 35-40 min |
+| controlled cells on load 1: 19 configurations, ~1,300 group iterations | 15 min |
+| fit + simulate the three policies + choose rates (CPU) | 10 min |
+| load 1: Sarathi replays (P1: 2 rates; P2: nominal) | P1 40 min, P2 20 min |
+| load 3: engine load + baseline replays | P1 45 min, P2 25 min |
+| load 4: engine load + PrefillDelayer replays | P1 45 min, P2 25 min |
 | copy back | 10 min |
-| **total** | **~2.75 h of a 4-GPU pod** (+ ~20 min per optional replay) |
+| **total** | **P1 ~4.25 h, P2 ~3.25 h of a 4-GPU pod** (+ ~25 min per optional replay) |
 
-Both platforms: ~5.5 pod-hours, about 22 GPU-hours. A 1-GPU bring-up pod
+Both platforms: ~7.5 pod-hours, about 30 GPU-hours. A 1-GPU bring-up pod
 before P1 (D8, ~1 h) catches plugin and client bugs before the 4-GPU
 meter runs.
 
@@ -694,7 +743,7 @@ are drawn on the sampled iterations only.
 
 - **H1 attention imbalance dominates.** In iterations where one rank
   chunks over a long prefix, decode ranks wait for its attention: ~110-140
-  ms per 504-token chunk at H = 70K against ~37-50 ms decode steps at
+  ms per 504-token chunk at H = 70K against ~33-46 ms decode steps at
   agent_70k's resident load *(estimate)*. TBT p99 on every rank ≈ the slowest chunk iteration.
   Falsified if the wait (T1) is not the largest term in I at H = 128K.
 - **H2 graph and padding coupling.** In an iteration with a chunk, the
@@ -732,7 +781,8 @@ are drawn on the sampled iterations only.
 - **PF4 boot readback:** attn-dp/ep/tp sizes, a2a backend, attention
   backend, KV pool per rank (`KV Cache is allocated … #tokens`), max
   running requests per rank, capture sizes, and the peak memory over the
-  worst load-1 iterations (S cell, a full decode batch). The D6 pool
+  worst iterations of the replay loads (load 1's S cell and a full
+  decode batch; load 3's 2048-token chunks on all ranks). The D6 pool
   must leave ≥ 2 GiB free at that peak; otherwise it steps down by 32K.
 - **PF5 routing and plugins:** a pinned request lands on its rank; both
   plugins loaded on all 4 schedulers; the mock prefix gives
@@ -808,14 +858,21 @@ first engine contact is the bring-up pod.
   (`hi=200000`, clips ~1.5 %) and n_decode ≤ 8192 (`hi=8192`, clips
   ~2.4 %), applied identically to the simulator and the replay; each run
   stops at the last measured completion.
-- **D5 replays:** load balancing **DECIDED: `total_tokens`** (user,
-  2026-10-19), with the simulator's matching `sglang_total_tokens`
-  method (§6.3). Still as proposed: 2 rates × Sarathi per platform,
-  300-400 requests each. Optional runs at the nominal rate: round_robin
-  (contrast), the prefill delayer, natural routing.
-- **D6 KV pool** (§3): each platform at its own pinned pool, inside
-  SGLang's own 10 GiB margin: 720K tokens on P1 and 560K on P2
-  (recommended), vs 560K on both. Load 2 keeps SGLang's default pool.
+- **D5 replays:** **DECIDED** (user, 2026-10-19):
+  - load balancing is `total_tokens`, with the simulator's matching
+    `sglang_total_tokens` method;
+  - the policies are SGLang's default scheduling as the baseline, with
+    PrefillDelayer and Sarathi under test. Each has its simulator
+    counterpart (§6.3) and its own engine load (3, 4, 1).
+
+  Still open: rates and counts. Proposed: common rates at 60 % and 85 %
+  of the lowest simulated capacity; P1 runs 3 policies × 2 rates, P2 runs
+  3 policies at the nominal rate; 300-400 requests each. Optional runs at
+  the nominal rate: round_robin with Sarathi, natural expert routing.
+- **D6 KV pool** (§3): one pinned pool per platform, shared by the three
+  replay loads, inside SGLang's own margin for the baseline's 2048-token
+  chunks: 672K tokens on P1 and 512K on P2 (recommended). 720K / 560K
+  only if PF4's measured peak allows. Load 2 keeps SGLang's default pool.
 - **D7 MoE config: DECIDED** (user, 2026-10-19). Tune `E=32,N=768` at
   pod start on each platform, since neither has a config; keep the JSON
   on the volume.
