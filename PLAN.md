@@ -12,6 +12,8 @@ together; every other open choice is listed in §11 with a recommendation.
 - Platforms, in order: **(P1) 4× RTX PRO 6000 Blackwell, PCIe**, then
   **(P2) 4× A100-SXM4 80GB, NVLink**. Both at DP attention 4, EP 4.
 - A **Sarathi-like deployment**.
+- Cell **L** (large chunks, on a second engine load) is **mandatory**, to
+  derive alpha.
 - Two workloads: **controlled injections**, cut down to the core cells,
   and a **replay of agent_70k**. The replay must measure only the intended
   load, never a preprocessing effect such as instantiating the mock KV
@@ -303,9 +305,16 @@ The overlap scheduler stays on, radix cache on, round_robin load
 balancing: the production defaults except the Sarathi budget and the
 balanced routing (D2, D12). `--enable-dp-lm-head` keeps the LM head on
 each rank's own tokens (no extra end-of-step gather), so it is worker
-work, as in the simulator (D13). One engine load per platform serves
-every cell of §6.2 and both core replays of §6.3. Flag spellings are
-from the source reading and are read back by PF4.
+work, as in the simulator (D13). **Two engine loads per platform:**
+- **Load 2, which runs first:** this command with `--chunked-prefill-size
+  16384` (4096 per rank), for cell L only.
+- **Load 1:** this command as written, for every other cell of §6.2 and
+  both core replays of §6.3.
+
+L goes first so that the fit that sets the replay rates (§6.3) already
+has alpha, and load 1 can go straight from the controlled cells to the
+replays. Flag spellings are from the source reading and are read back by
+PF4.
 
 **First-run artefacts persist on the network volume**, as
 `benchmarks/docker/workspace_env.sh` did for scheduling-hybrid-models.
@@ -336,7 +345,8 @@ are what the volume keeps.
 Notation: a population (N, K) = N decodes per rank, each with K tokens
 of context, all built with mock prefixes. An injection (r, H, C) = one
 request pinned to rank r with a mock prefix of H tokens and C new tokens,
-with C ≤ 512 − N so that it runs as exactly one chunk. Each
+with C ≤ budget − N (budget 512 on load 1, 4096 on load 2) so that it
+runs as exactly one chunk. Each
 configuration runs **plain repeats** (latencies, from the step log) and
 **profiled repeats** (the decomposition of §6.5). Injections are
 separated by 10 pure decode steps, which double as baselines. The whole
@@ -355,13 +365,13 @@ iteration (1-token extends) plus 10 settle steps, which are discarded.
 | **I** one rank chunks | population (8, 16K) everywhere; rank 0 injects (H, C): H = 0 × C ∈ {16, 128, 256, 504}, and H ∈ {32K, 128K} × C ∈ {128, 504} | 8 | 5 + 2 injections each | 627 (192) | floor_prefill, gamma, alpha, beta; coupling on the decode ranks (H2, H5) |
 | **I-alone** | no population; rank 0 injects (H, 504), H ∈ {0, 32K, 128K} | 3 | 5 + 2 | 21 (6) | pure chunk cost; idle-rank coupling; eager by construction (§4) |
 | **S** all ranks chunk | population (8, 16K); every rank injects (32K, 504) in the same iteration | 1 | 5 + 2 | 77 (24) | hold-out: max vs sum (H4) |
-| **Core, per platform** | **one engine load** | **18** | | **~1,210 (~340)** ≈ 4,840 rank forwards | |
-| **L** large chunk *(optional)* | 2nd load, `--chunked-prefill-size 16384` (4096 per rank); population (8, 16K); rank 0 injects H ∈ {0, 128K} × C ∈ {1024, 2040, 4088} | 6 | 3 + 1 | 275 (72) | alpha (the C² term); chunk-size policies |
+| **L** large chunk (mandatory, load 2) | `--chunked-prefill-size 16384` (4096 per rank); population (8, 16K); rank 0 injects H ∈ {0, 128K} × C ∈ {1024, 2040, 4088} | 6 | 3 + 1 | 275 (72) | alpha (the C² term), with gamma and floor_prefill; chunk-size policies |
+| **Total, per platform** | **two engine loads** | **24** | | **~1,485 (~415)** ≈ 5,940 rank forwards | |
 
 A profiled repeat is a ~12-iteration window around its injection (or 20
 steps of a population), traced on all 4 ranks. The measurement itself is
-~1-2 min of GPU time per platform; the stage's ~15 min of wall time is
-client orchestration.
+~2-3 min of GPU time per platform. The stage's ~20 min of wall time is
+client orchestration plus the second engine load.
 
 All cells run on both platforms. KV check *(estimate)*: the largest
 per-rank footprints are D-skew's 384K (rank 0) and I's 128K + 128K =
@@ -369,7 +379,9 @@ per-rank footprints are D-skew's 384K (rank 0) and I's 128K + 128K =
 next. In S, the four requests are sent together, and each repeat is
 labelled from the iteration where its chunks actually ran (step log),
 not from the send time. In L, chunks above 2048 per rank exceed the
-prefill graph's clamp and always run eager, a confound to report.
+prefill graph's clamp and always run eager. alpha is fitted from GPU
+kernel time, which the graph mode does not change; floor_prefill is
+fitted per realised mode (§6.5).
 
 ### 6.3 Replay of agent_70k
 
@@ -408,8 +420,8 @@ measured), and the radix cache is flushed between runs.
 - The rates are chosen on the pod: run the controlled stage, fit costs
   (CPU, a minute), run the simulator (CPU, a minute), then pick the rates.
 - Model executions: ~30K group iterations per run *(estimate: ~20 min
-  at ~40 ms)*. Two core runs, 1 configuration each, on the same engine
-  load as §6.2.
+  at ~40 ms)*. Two core runs, 1 configuration each, on load 1, right
+  after its controlled cells.
 - Optional, nominal rate only, +1 engine load each (these are server
   arguments):
   - `total_tokens` load balancing (the simulator's least-loaded result
@@ -428,14 +440,15 @@ simulator's views need. Sampled windows replace them if PF7 fails.
 | boot, bootstrap; the first boot also downloads the weights (61 GB, ~10 min) and fills the caches | 20 min first, ~5 min after |
 | PF1-PF8 incl. nccl-tests | 15 min |
 | MoE Triton tuning, E=32 N=768, one GPU per batch-size slice (D7) | 20-30 min |
-| engine load + graph capture | 5 min |
-| controlled cells: 18 configurations, ~1,210 group iterations | 15 min |
+| load 2: engine load + graph capture, cell L (6 configurations, 275 group iterations) | 15 min |
+| load 1: engine load + graph capture | 5 min |
+| controlled cells on load 1: 18 configurations, ~1,210 group iterations | 15 min |
 | fit + simulate + choose rates (CPU) | 10 min |
 | 2 replay runs | 35-40 min |
 | copy back | 10 min |
-| **total** | **~2.5 h of a 4-GPU pod** (+ ~30 min for L, + ~20 min per optional replay) |
+| **total** | **~2.75 h of a 4-GPU pod** (+ ~20 min per optional replay) |
 
-Both platforms: ~5 pod-hours, about 20 GPU-hours. A 1-GPU bring-up pod
+Both platforms: ~5.5 pod-hours, about 22 GPU-hours. A 1-GPU bring-up pod
 before P1 (D8, ~1 h) catches plugin and client bugs before the 4-GPU
 meter runs.
 
@@ -463,15 +476,18 @@ records which ran.
 | Simulator constant | Its term | Fitted on | Regression |
 |---|---|---|---|
 | floor_decode, beta_decode, per-decode coefficient c_d | decode worker: floor_decode + Σ_decodes (alpha + beta_decode · KV) + gamma · N | D, 4 configs: N and Σ KV vary independently. (2, 128K) vs (8, 128K) separates per-request from per-KV cost, (8, 128K) vs (8, 384K) gives the slope, (32, 256K) checks both | A = floor_decode + c_d · N + beta_decode · ΣKV |
-| floor_prefill, gamma, alpha | chunk worker: floor_prefill + alpha · C(C+1)/2 + beta · C · H + gamma · (C + N) + its decodes | I at H = 0, C ∈ {16, 128, 256, 504}: rank 0's A minus its decodes' part (known from D) | A' = floor_prefill + gamma · C + alpha · C(C+1)/2 |
-| beta | per (new, cached) token pair | I at H ∈ {32K, 128K} × C ∈ {128, 504}; I-alone | slope of A' in C · H |
+| floor_prefill, gamma, alpha | chunk worker: floor_prefill + alpha · C(C+1)/2 + beta · C · H + gamma · (C + N) + its decodes | H = 0: I at C ∈ {16, 128, 256, 504} and L at C ∈ {1024, 2040, 4088}; rank 0's A minus its decodes' part (known from D) | A' = floor_prefill + gamma · C + alpha · C(C+1)/2, jointly over I and L |
+| beta | per (new, cached) token pair | I at H ∈ {32K, 128K} × C ∈ {128, 504}; I-alone; L at H = 128K | slope of A' in C · H |
 | moe_floor, moe_per_token | max(floor, slope · Σ) / W | M_i over all cells: Σ = 8 … 128 (D), ~536 (I), ~2,050 (S), up to ~4,100 (L) | piecewise; × W = 4 for the simulator's single-GPU-equivalent convention |
 | memory_capacity | KV tokens per worker | configuration | 524288 |
 | attn_scale | | | 1: the constants are measured on this model |
 
-- **alpha is weakly determined without L:** at C ≤ 504 its term is ~1-2
-  ms *(estimate)*. It is reported with its confidence interval; L pins
-  it down.
+- **alpha comes from L** (mandatory, user 2026-10-19). At C ≤ 504 the
+  C(C+1)/2 term is only ~1-2 ms *(estimate)*. At C = 4,088 it covers 66×
+  as many token pairs, so L's three chunk sizes at H = 0 pin alpha,
+  separately from gamma (linear in C) and the floor. The chunk constants
+  are fitted jointly over I and L. floor_prefill is fitted per realised
+  graph mode, since L's chunks above 2048 per rank always run eager.
 - **The simulator's per-decode term is alpha (+ gamma).** If c_d − gamma
   differs from the chunk-fitted alpha, the difference is a per-request
   decode cost. It is reported as a proposed constant `delta_decode`. The
@@ -672,14 +688,14 @@ first engine contact is the bring-up pod.
 
 ## 11. Open decisions
 
-- **D1 controlled cells:** which rows of §6.2 to keep, and their repeat
-  counts. The proposal keeps D, D-skew, D-idle, I, I-alone and S, each
-  with its profiled repeats, and leaves L optional. L is the only way to
-  pin alpha.
-- **D2 one configuration for everything:** overlap scheduler on, radix
-  cache on, round_robin. These are production defaults; the prefill
-  delayer needs overlap, and overlap hides the hook's CPU time.
-  Attribution uses device timers and traces (recommended).
+- **D1 controlled cells:** **L is mandatory** (user, 2026-10-19), to
+  derive alpha; it runs first, on its own load. Still open: the other
+  rows of §6.2 and their repeat counts. The proposal keeps D, D-skew,
+  D-idle, I, I-alone and S, each with its profiled repeats.
+- **D2 one configuration for everything: DECIDED as recommended** (user,
+  2026-10-19). Overlap scheduler on, radix cache on, round_robin. These
+  are production defaults; the prefill delayer needs overlap, and overlap
+  hides the hook's CPU time. Attribution uses device timers and traces.
 - **D3 when a mock prefix appears:** at admission, just in time
   (recommended, matches the simulator's memory accounting), vs at
   arrival as an evictable cache entry (closer to a real returning
