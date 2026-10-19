@@ -2,12 +2,12 @@
 
 **Status: PLAN, draft for discussion, 2026-10-19.** Nothing is implemented
 or run. Decided with the user on 2026-10-19 (§11):
-- D1-D4 and D7-D14, including the controlled cells of §6.2 and the
-  mandatory cell L;
-- the replay's policies and load balancing for D5.
+- D1-D14: every decision of §11, including the controlled cells of
+  §6.2, the mandatory cell L, the replay grid and the KV pools.
 
-Still open: the replay rates and request counts (D5), and the choice of
-KV pool (D6).
+The replay rates are set on the pod: they start from the simulator and
+are revised from each policy's measured ceiling before the long runs
+(D5, §6.3).
 
 **Fixed by the user (2026-10-19):**
 
@@ -90,7 +90,8 @@ none is cut.
   costs and each policy's simulator counterpart (§6.3). It checks two
   things:
   - per policy: TTFT, TBT, TPOT percentiles, throughput, per-iteration
-    step distribution, DP utilisation;
+    step distribution, DP utilisation, and the ceiling (the highest
+    sustainable rate), measured against simulated;
   - across policies: whether the simulator ranks them as the real system
     does.
 - **C4 interconnect.** How much of the interference is communication:
@@ -134,8 +135,9 @@ scheduling, so the pool must fit the baseline's margin. Weights take
 | **pinned pool, rounded down, same on all 3 replay loads** | **672K = 688,128** | **512K = 524,288** |
 | resident agent_70k requests per rank (mean context ~83K) | ~8 | ~6 |
 
-- **Recommended: each platform at its own pinned pool,** inside the
-  margin SGLang ships for its most demanding replay configuration.
+- **Decided (D6, user 2026-10-19): each platform at its own pinned
+  pool,** inside the margin SGLang ships for its most demanding replay
+  configuration.
 - **C4 does not need equal pools across platforms.** It rests on the
   controlled cells, which use at most 384K per rank, and the replays run
   at rates normalised to each platform's capacity. The simulator gets
@@ -408,19 +410,21 @@ The overlap scheduler and the radix cache stay on, as in production. The
 departures from SGLang's defaults are the Sarathi budget, the balanced
 routing and `total_tokens` load balancing (D2, D5, D12). `--enable-dp-lm-head` keeps the LM head on
 each rank's own tokens (no extra end-of-step gather), so it is worker
-work, as in the simulator (D13). **Four engine loads per platform, in
-this order:**
+work, as in the simulator (D13). **Four engine configurations per
+platform, started six times:**
 
 | Load | Change from the command above | Runs |
 |---|---|---|
 | **2** | `--chunked-prefill-size 16384` (4096 per rank); SGLang's default pool | cells L and I-split's C = 2040 points |
-| **1** | none (Sarathi: 512 per rank, mixed chunk) | every other cell of §6.2, then the Sarathi replays |
-| **3** | drop `--chunked-prefill-size` and `--enable-mixed-chunk`: SGLang's default scheduling (8192 → 2048 per rank, prefill-only batches) | the **baseline** replays |
-| **4** | load 3 + `--enable-prefill-delayer` (defaults: 30 delay passes, watermark and queue trigger off) | the **PrefillDelayer** replays |
+| **1** | none (Sarathi: 512 per rank, mixed chunk) | every other cell of §6.2 and the Sarathi ceiling probe; later, the Sarathi replays |
+| **3** | drop `--chunked-prefill-size` and `--enable-mixed-chunk`: SGLang's default scheduling (8192 → 2048 per rank, prefill-only batches) | the baseline ceiling probe; later, the **baseline** replays |
+| **4** | load 3 + `--enable-prefill-delayer` (defaults: 30 delay passes, watermark and queue trigger off) | the PrefillDelayer ceiling probe, then the **PrefillDelayer** replays |
 
-- **Load 2 goes first**, so the fit that sets the replay rates (§6.3)
-  already has alpha, and load 1 can go straight from the controlled
-  cells to its replays.
+- **Order: 2 → 1 → 3 → 4 → 3 → 1.** Load 2 goes first, so the fit of
+  §6.5 has alpha. The three ceiling probes run before any replay,
+  because the replay rates depend on the lowest ceiling (§6.3). Load 4
+  goes straight from its probe to its replays; loads 3 and 1 are started
+  again for theirs. The two extra starts cost ~10 min.
 - **Loads 1, 3 and 4 share the platform's pinned KV pool (D6)** and
   every other flag, so the replays differ only in scheduling.
 - Flag spellings are from the source reading and are read back by PF4.
@@ -526,20 +530,41 @@ measured), and the radix cache is flushed between runs.
   and Sarathi (load 1). All three use `total_tokens` load balancing,
   balanced expert routing, and the same request list and arrival seed.
 - **Rates are common to the three policies**, so their runs compare:
-  nominal ≈ 60 % and high ≈ 85 % of the *lowest* capacity the calibrated
-  simulator predicts among them, so no run is unstable and fails to
-  drain. The simulator's own agent_70k sweeps ranked sarathi above
+  nominal ≈ 60 % and high ≈ 85 % of the *lowest* ceiling among them, so
+  no run is unstable and fails to drain. **Decided (D5, user
+  2026-10-19):** the starting ceilings are the calibrated simulator's;
+  they are replaced by the ceilings measured on the GPUs before the
+  long runs (below). The simulator's own agent_70k sweeps ranked sarathi above
   prefill-delayer and default, but that was W = 8 with 9B costs; it is
   not assumed here.
-- **Grid (recommended; D5 is still open on this):** P1 runs 3 policies
+- **Grid (decided, D5):** P1 runs 3 policies
   × 2 rates = 6 runs. P2 runs 3 policies at the nominal rate = 3 runs:
   C4 needs one rate, and the high rate would add 3 runs, ~1 h.
 - **Size:** 300-400 requests each, ~15-20 min each *(estimate: capacity
   ~5e-4 req/ms on both platforms: ~8 resident requests per rank × ~66 s
   mean service time on P1, ~6 × ~47 s on P2)*.
-- **Choosing the rates, on the pod:** after load 2 and load 1's
-  controlled cells, fit costs (CPU, a minute), simulate the three
-  policies (CPU, minutes), then pick the rates.
+- **Choosing the rates, on the pod.** After load 2 and load 1's
+  controlled cells, the pod's CPU fits the costs and simulates the
+  three policies' ceilings, while the GPUs run the probes. Before the
+  first replay, a **ceiling probe** on each policy's own load measures
+  the rate it actually sustains:
+  - **Probe:** a closed loop. The client keeps a fixed number of
+    requests in the system, about twice what the pool holds *(estimate:
+    64 on P1, 48 on P2)*, so every rank always has a waiting queue.
+    Mock prefixes appear only at admission (D3), so the queue costs no
+    KV. Requests come from the same generator and caps, with the
+    probe's own seed.
+  - **Ceiling:** completed requests per second over a window that
+    follows a warm-up *(estimate: 3 min warm-up, then a 5-min window,
+    ~150 completions at ~0.5 req/s, ±10 %)*. The warm-up skips the
+    start, when short requests finish first and inflate the rate.
+  - **Rates:** 60 % and 85 % of the lowest measured ceiling, taken at
+    the lower end of its 90 % interval (batch means), so an optimistic
+    estimate cannot push the high rate past the real ceiling.
+  - Each measured ceiling is reported next to its simulated one, a
+    first C3 check before any replay.
+  - The probe's in-system count, warm-up, window and interval are
+    config values (§10.1).
 - **Model executions:** ~30K group iterations per run *(estimate: ~20
   min at ~40 ms)*, so ~180K on P1 and ~90K on P2.
 - **Optional,** nominal rate only, +1 engine load each (these are server
@@ -607,14 +632,17 @@ simulator's views need. Sampled windows replace them if PF7 fails.
 | load 2: engine load + graph capture, cell L and I-split's C = 2040 points (8 configurations, ~430 group iterations) | 15 min |
 | load 1: engine load + graph capture | 5 min |
 | controlled cells on load 1: 19 configurations, ~1,300 group iterations | 15 min |
-| fit + simulate the three policies + choose rates (CPU) | 10 min |
-| load 1: Sarathi replays (P1: 2 rates; P2: nominal) | P1 40 min, P2 20 min |
-| load 3: engine load + baseline replays | P1 45 min, P2 25 min |
-| load 4: engine load + PrefillDelayer replays | P1 45 min, P2 25 min |
+| Sarathi ceiling probe on load 1 (the fit and the simulated ceilings run meanwhile, on CPU) | 8 min |
+| load 3: engine load + baseline ceiling probe | 13 min |
+| load 4: engine load + PrefillDelayer ceiling probe, rates chosen, PrefillDelayer replays (P1: 2 rates; P2: nominal) | P1 53 min, P2 33 min |
+| load 3 again: engine load + baseline replays | P1 45 min, P2 25 min |
+| load 1 again: engine load + Sarathi replays | P1 45 min, P2 25 min |
 | copy back | 10 min |
-| **total** | **P1 ~4.25 h, P2 ~3.25 h of a 4-GPU pod** (+ ~25 min per optional replay) |
+| **total** | **P1 ~4.5 h, P2 ~3.5 h of a 4-GPU pod** (+ ~25 min per optional replay) |
 
-Both platforms: ~7.5 pod-hours, about 30 GPU-hours. A 1-GPU bring-up pod
+Both platforms: ~8 pod-hours, about 32 GPU-hours. The measured ceilings
+add ~25 min per platform: three probes and two extra engine starts,
+minus the CPU step they hide. A 1-GPU bring-up pod
 before P1 (D8, ~1 h) catches plugin and client bugs before the 4-GPU
 meter runs.
 
@@ -867,11 +895,11 @@ The user insists strongly on these. Code is read by a human first.
     steplog.py       §7.1
   client/
     requests.py      thunderagent RequestGenerator → JSONL (seed, caps, simulator commit)
-    replay.py        §6.3 open-loop client
+    replay.py        §6.3 open-loop client, and the closed-loop ceiling probe
     inject.py        §6.2 populations and injections
   pod/
     bootstrap.sh     on the stock image: sshd, pip install ivsg, nccl-tests, env pins
-    stages.sh        pf / tune / controlled / prof / replay, tmux + EXIT lines
+    stages.sh        pf / tune / controlled / prof / ceiling / replay, tmux + EXIT lines
   analysis/
     join.py          cross-rank iteration table
     traces.py        kernel classes, layer split, collective wait/xfer
@@ -909,7 +937,7 @@ The user insists strongly on these. Code is read by a human first.
 The local RTX 4060 (driver 560) cannot run the CUDA 13.0 image, so the
 first engine contact is the bring-up pod.
 
-## 11. Open decisions
+## 11. Decisions
 
 - **D1 controlled cells: DECIDED as recommended** (user, 2026-10-19).
   The eight cells of §6.2 with their repeat counts: D, D-skew, D-idle,
@@ -939,14 +967,18 @@ first engine contact is the bring-up pod.
     PrefillDelayer and Sarathi under test. Each has its simulator
     counterpart (§6.3) and its own engine load (3, 4, 1).
 
-  Still open: rates and counts. Proposed: common rates at 60 % and 85 %
-  of the lowest simulated capacity; P1 runs 3 policies × 2 rates, P2 runs
-  3 policies at the nominal rate; 300-400 requests each. Optional runs at
-  the nominal rate: round_robin with Sarathi, natural expert routing.
-- **D6 KV pool** (§3): one pinned pool per platform, shared by the three
-  replay loads, inside SGLang's own margin for the baseline's 2048-token
-  chunks: 672K tokens on P1 and 512K on P2 (recommended). 720K / 560K
-  only if PF4's measured peak allows. Load 2 keeps SGLang's default pool.
+  Rates and counts, DECIDED (user, 2026-10-19): common rates at 60 %
+  and 85 % of the lowest ceiling, starting from the simulated ceilings
+  and **revised from the ceilings measured on the GPUs before the long
+  runs** (a probe per policy, §6.3); P1 runs 3 policies × 2 rates, P2
+  runs 3 policies at the nominal rate; 300-400 requests each. Optional
+  runs at the nominal rate: round_robin with Sarathi, natural expert
+  routing.
+- **D6 KV pool: DECIDED as recommended** (user, 2026-10-19; §3). One
+  pinned pool per platform, shared by the three replay loads, inside
+  SGLang's own margin for the baseline's 2048-token chunks: 672K tokens
+  (688,128) on P1 and 512K (524,288) on P2. 720K / 560K only if PF4's
+  measured peak allows. Load 2 keeps SGLang's default pool.
 - **D7 MoE config: DECIDED** (user, 2026-10-19). Tune `E=32,N=768` at
   pod start on each platform, since neither has a config; keep the JSON
   on the volume.
