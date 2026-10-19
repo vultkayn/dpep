@@ -235,7 +235,8 @@ existing no-compute paths do not fit either *(source)*:
   `payload.tokens = H`. `kv_hints` reaches `Req.kv_hints` untouched; only
   HiCache storage backends read it (`managers/io_struct.py:371-379`,
   `schedule_batch.py:1383`).
-- **Just-in-time instantiation, at admission** (D3). An AROUND hook runs
+- **Just-in-time instantiation, at admission** (D3, decided; the
+  current mode). An AROUND hook runs
   right before the waiting-queue walk offers the request to the
   PrefillAdder (`scheduler.py:4136-4150`). It allocates H KV slots
   (`alloc` is a free-list slice, no kernel, at page size 1), inserts
@@ -250,6 +251,18 @@ existing no-compute paths do not fit either *(source)*:
   with the reserve copied from the PrefillAdder's running-request offset.
   Otherwise the request waits as it would anyway. It never falls back to
   computing the prefix.
+- **Mode switch, for the later policy.** Admission, just in time, is the
+  mode for now (D3, decided). A later version will make prefixes
+  evictable cache entries: inserted unlocked at arrival (hook on
+  `Scheduler._add_request_to_queue`, `scheduler.py:3353-3366`), competing
+  for KV with everything else. A prefix evicted before its request is
+  admitted is then a real cache miss and gets recomputed, and that
+  recompute is part of the load being measured. The plugin therefore
+  keeps the instantiation point behind one setting,
+  `IVSG_MOCK_PREFIX_MODE=admission|arrival`, and logs per request
+  whether its prefix was hit, partly hit or recomputed. The simulator
+  needs the matching change: today a prefix costs no memory before
+  admission and is never evicted.
 - **What stays in the measurement.** The prefix occupies KV from
   admission, as in the simulator's memory accounting. It is attended over
   by every chunk and decode. After the request finishes it becomes
@@ -696,10 +709,13 @@ first engine contact is the bring-up pod.
   2026-10-19). Overlap scheduler on, radix cache on, round_robin. These
   are production defaults; the prefill delayer needs overlap, and overlap
   hides the hook's CPU time. Attribution uses device timers and traces.
-- **D3 when a mock prefix appears:** at admission, just in time
-  (recommended, matches the simulator's memory accounting), vs at
-  arrival as an evictable cache entry (closer to a real returning
-  session, but queued prefixes then compete for KV).
+- **D3 when a mock prefix appears: DECIDED** (user, 2026-10-19). At
+  admission, just in time, for now; this matches the simulator's memory
+  accounting. **Planned change:** prefixes become evictable cache
+  entries from arrival, closer to a real returning session. Queued
+  prefixes then compete for KV, and an evicted prefix is recomputed as a
+  real cache miss. This needs `IVSG_MOCK_PREFIX_MODE=arrival` in the
+  plugin (§5) and the matching change in the simulator.
 - **D4 workload caps:** prefix ≤ 200K and n_decode ≤ 8192, applied to
   both the simulator and the replay; stop at the last measured
   completion (recommended).
