@@ -84,18 +84,44 @@ KV is 48 × 2 × 4 × 128 × 2 B = **96 KiB per token**.
 | custom all-reduce | off: > 2 GPUs without NVLink → NCCL (`distributed/device_communicators/custom_all_reduce_utils.py:489-510`) | CustomAllReduceV2 (`custom_all_reduce.py:358-366`) |
 | MoE Triton config `E=32,N=768` | **missing** → default config | **missing** → default config |
 
-**KV pool pinned to the same size on both platforms**, 512K tokens per
-rank (48 GiB): `--max-total-tokens 524288` caps each rank's own pool
-(`mem_cache/kv_cache_configurator.py:2770-2786`). The simulator gets
-`memory_capacity 524288`. On the A100 this needs a mem fraction of about
-0.82 instead of SGLang's computed default (~0.70 *(estimate)*,
-`arg_groups/memory_hook.py:302-400`); PF4 checks the headroom on P1 and
-falls back to 384K on both if the A100 arithmetic is tight.
+**KV pool per worker (D6).** `--max-total-tokens` caps each rank's own
+pool (`mem_cache/kv_cache_configurator.py:2770-2786`). SGLang's own
+reserve for activations, CUDA graphs and workspaces, computed from load
+1's flags, is ~6 GB, floored at 10 GiB on GPUs above 60 GB
+(`arg_groups/memory_hook.py:300-400`). Weights take ~16.4 GiB per GPU.
+At SGLang's own margin *(estimate)*:
+
+| | P1 RTX PRO 6000 (97,887 MiB) | P2 A100 (81,920 MiB) |
+|---|---|---|
+| SGLang's default mem fraction, load 1 | 0.895 | 0.875 |
+| KV pool at that fraction | ~755K tokens (69 GiB) | ~585K tokens (54 GiB) |
+| **pinned pool, rounded down** | **720K = 737,280** | **560K = 573,440** |
+| resident agent_70k requests per rank (mean context ~83K) | ~9 | ~7 |
+
+- **Recommended: each platform at its own pinned pool.** That is 41 %
+  more than 512K on P1 and 9 % more on P2, inside the margin SGLang
+  ships for this configuration.
+- **C4 does not need equal pools.** It rests on the controlled cells,
+  which use at most 384K per rank, and the replays run at rates
+  normalised to each platform's capacity. The simulator gets each
+  platform's pool as `memory_capacity`.
+- **Alternative:** 560K on both, for identical admission limits in the
+  P1 and P2 replays.
+- **Safety check.** PF4 measures the peak memory of the worst load-1
+  iterations and steps the pool down by 32K if less than 2 GiB stays
+  free.
+- **Load 2 (cell L) does not pin the pool.** Its 4096-token chunk raises
+  SGLang's reserve to ~27 GB, which leaves a default pool of ~400K (A100)
+  to ~570K (RTX) tokens per GPU, above the ~260K that L needs.
+- **FP8 KV is not proposed.** It would double every figure, but it
+  changes the attention cost being measured, and the A100 has no FP8
+  tensor cores.
 
 What agent_70k looks like on this model *(estimate)*: a mean context of
-~83K tokens per request at completion is ~7.6 GiB of KV, so **~6
-resident requests per rank**. A decode-only step then reads ~46 GiB of
-KV plus 14.5 GB of experts per rank, **~35 ms**. A 504-token chunk over a
+~83K tokens per request at completion is ~7.6 GiB of KV, so **~9
+resident requests per rank on P1 and ~7 on P2**. A decode-only step then
+reads ~68 GiB (P1) or ~53 GiB (P2) of KV plus 14.5 GB of experts per
+rank, **~50 ms and ~37 ms**. A 504-token chunk over a
 70K prefix is 4 · 504 · 70K · 4096 · 48 ≈ 2.8e13 attention FLOPs, **~110-140
 ms** at 200-250 TFLOP/s achieved. So with a regular-attention model,
 attention imbalance across ranks should dominate. That is why this model
@@ -109,7 +135,7 @@ comes first.
 = moe_tp = 1.
 
 **EP data path, `--moe-a2a-backend none`** (the only practical backend on
-P1; kept on P2 for parity, see D9). Each rank gathers every rank's
+P1; also used on P2: no DeepEP, D9). Each rank gathers every rank's
 tokens, runs gate and top-k on all of them, maps non-local experts to -1
 and runs its **32 local experts over all gathered tokens**
 (`models/qwen3_moe.py:316-348`, `layers/moe/token_dispatcher/standard.py:183-238`).
@@ -325,8 +351,8 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-30B-A3B-Instruct-2507 \
   --tp 4 --attn-dp-size 4 --ep 4 --moe-a2a-backend none \
   --attention-backend flashinfer \
   --chunked-prefill-size 2048 --enable-mixed-chunk \
-  --max-running-requests 512 --max-total-tokens 524288 \
-  --mem-fraction-static <PF4> --context-length 262144 \
+  --max-running-requests 512 --max-total-tokens <D6: 737280 P1, 573440 P2> \
+  --mem-fraction-static <D6: 0.895 P1, 0.875 P2> --context-length 262144 \
   --enable-dp-lm-head --load-balance-method total_tokens \
   --enable-metrics --export-metrics-to-file --export-metrics-to-file-dir <run>/req \
   --skip-tokenizer-init
@@ -410,7 +436,7 @@ client orchestration plus the second engine load.
 
 All cells run on both platforms. KV check *(estimate)*: the largest
 per-rank footprints are D-skew's 384K (rank 0) and I's 128K + 128K =
-256K, under the 512K cap; each cell's population is drained before the
+256K, under every pool (D6); each cell's population is drained before the
 next. In S, the four requests are sent together, and each repeat is
 labelled from the iteration where its chunks actually ran (step log),
 not from the send time. In L, chunks above 2048 per rank exceed the
@@ -449,8 +475,9 @@ measured), and the radix cache is flushed between runs.
 **Runs per platform** (D5):
 - Sarathi + `total_tokens` at two rates: **nominal ≈ 60 %** and **high ≈
   85 %** of the capacity the calibrated simulator predicts.
-- 300-400 requests each, ~15-20 min each *(estimate: capacity ~4.8e-4
-  req/ms from ~6 resident requests per rank and a ~50 s mean service time)*.
+- 300-400 requests each, ~15-20 min each *(estimate: capacity ~5e-4
+  req/ms on both platforms: ~9 resident requests per rank × ~70 s mean
+  service time on P1, ~7 × ~53 s on P2)*.
 - The rates are chosen on the pod: run the controlled stage, fit costs
   (CPU, a minute), run the simulator (CPU, a minute), then pick the rates.
 - Model executions: ~30K group iterations per run *(estimate: ~20 min
@@ -465,7 +492,7 @@ measured), and the radix cache is flushed between runs.
   - natural routing (D12).
 
 **Simulator side.** The simulator runs on the same request list with:
-- `--workers 4 --memory-capacity 524288`;
+- `--workers 4 --memory-capacity <the platform's pool, D6>`;
 - the Sarathi policy (`token_budget 512`, `max_batch_size 128`);
 - the C2 costs, and warmup and cooldown of 0.1;
 - a **new load-balancing method, `sglang_total_tokens`**, that replays
@@ -529,7 +556,7 @@ records which ran.
 | floor_prefill, gamma, alpha | chunk worker: floor_prefill + alpha · C(C+1)/2 + beta · C · H + gamma · (C + N) + its decodes | H = 0: I at C ∈ {16, 128, 256, 504} and L at C ∈ {1024, 2040, 4088}; rank 0's A minus its decodes' part (known from D) | A' = floor_prefill + gamma · C + alpha · C(C+1)/2, jointly over I and L |
 | beta | per (new, cached) token pair | I at H ∈ {32K, 128K} × C ∈ {128, 504}; I-alone; L at H = 128K | slope of A' in C · H |
 | moe_floor, moe_per_token | max(floor, slope · Σ) / W | M_i over all cells: Σ = 8 … 128 (D), ~536 (I), ~2,050 (S), up to ~4,100 (L) | piecewise; × W = 4 for the simulator's single-GPU-equivalent convention |
-| memory_capacity | KV tokens per worker | configuration | 524288 |
+| memory_capacity | KV tokens per worker | configuration | the platform's pinned pool (D6) |
 | attn_scale | | | 1: the constants are measured on this model |
 
 - **alpha comes from L** (mandatory, user 2026-10-19). At C ≤ 504 the
@@ -647,8 +674,8 @@ are drawn on the sampled iterations only.
 
 - **H1 attention imbalance dominates.** In iterations where one rank
   chunks over a long prefix, decode ranks wait for its attention: ~110-140
-  ms per 504-token chunk at H = 70K against ~35 ms decode steps
-  *(estimate)*. TBT p99 on every rank ≈ the slowest chunk iteration.
+  ms per 504-token chunk at H = 70K against ~37-50 ms decode steps at
+  agent_70k's resident load *(estimate)*. TBT p99 on every rank ≈ the slowest chunk iteration.
   Falsified if the wait (T1) is not the largest term in I at H = 128K.
 - **H2 graph and padding coupling.** In an iteration with a chunk, the
   decode ranks either run the prefill graph padded to the chunk rank's
@@ -684,8 +711,9 @@ are drawn on the sampled iterations only.
   (D7); log which file the engine loads.
 - **PF4 boot readback:** attn-dp/ep/tp sizes, a2a backend, attention
   backend, KV pool per rank (`KV Cache is allocated … #tokens`), max
-  running requests per rank, capture sizes, the mem fraction that gives
-  512K, memory left over.
+  running requests per rank, capture sizes, and the peak memory over the
+  worst load-1 iterations (S cell, a full decode batch). The D6 pool
+  must leave ≥ 2 GiB free at that peak; otherwise it steps down by 32K.
 - **PF5 routing and plugins:** a pinned request lands on its rank; both
   plugins loaded on all 4 schedulers; the mock prefix gives
   `cached_tokens = H` in meta_info and no extend of H.
@@ -765,14 +793,16 @@ first engine contact is the bring-up pod.
   method (§6.3). Still as proposed: 2 rates × Sarathi per platform,
   300-400 requests each. Optional runs at the nominal rate: round_robin
   (contrast), the prefill delayer, natural routing.
-- **D6 KV pool:** 512K tokens per rank on both platforms (fallback 384K).
-- **D7 MoE config:** tune `E=32,N=768` at pod start on each platform
-  (recommended: neither has one, and the default config would inflate
-  MoE time), vs untuned.
-- **D8 bring-up:** a 1-GPU pod first (recommended).
-- **D9 P2 EP backend:** `none` on both for parity (recommended); DeepEP on
-  A100 is possible in principle (no arch check in SGLang, but
-  `deepep_mode=normal` disables CUDA graphs) and would be a separate arm.
+- **D6 KV pool** (§3): each platform at its own pinned pool, inside
+  SGLang's own 10 GiB margin: 720K tokens on P1 and 560K on P2
+  (recommended), vs 560K on both. Load 2 keeps SGLang's default pool.
+- **D7 MoE config: DECIDED** (user, 2026-10-19). Tune `E=32,N=768` at
+  pod start on each platform, since neither has a config; keep the JSON
+  on the volume.
+- **D8 bring-up: DECIDED** (user, 2026-10-19). A 1-GPU pod first.
+- **D9 P2 EP backend: DECIDED, no DeepEP** (user, 2026-10-19).
+  `--moe-a2a-backend none` on both platforms, so P1 and P2 differ only in
+  hardware.
 - **D10 token content:** random distinct ids everywhere (recommended).
   With balanced routing, contents change neither attention time nor the
   MoE load.
