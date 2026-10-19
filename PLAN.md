@@ -2,12 +2,12 @@
 
 **Status: PLAN, draft for discussion, 2026-10-19.** Nothing is implemented
 or run. Decided with the user on 2026-10-19 (§11):
-- D2-D4 and D7-D14;
-- the replay's policies and load balancing for D5;
-- cell L, which is mandatory.
+- D1-D4 and D7-D14, including the controlled cells of §6.2 and the
+  mandatory cell L;
+- the replay's policies and load balancing for D5.
 
-Still open: the other controlled cells of §6.2 (D1), the replay rates
-and request counts (D5), and the choice of KV pool (D6).
+Still open: the replay rates and request counts (D5), and the choice of
+KV pool (D6).
 
 **Fixed by the user (2026-10-19):**
 
@@ -449,7 +449,7 @@ are captured in process memory at every engine start (seconds to a
 minute *(estimate)*). The JIT compiles and the MoE tuning they rely on
 are what the volume keeps.
 
-### 6.2 Controlled injections: the proposed core (to decide together)
+### 6.2 Controlled injections: the core cells (D1, decided)
 
 Notation: a population (N, K) = N decodes per rank, each with K tokens
 of context, all built with mock prefixes. An injection (r, H, C) = one
@@ -911,10 +911,11 @@ first engine contact is the bring-up pod.
 
 ## 11. Open decisions
 
-- **D1 controlled cells:** **L is mandatory** (user, 2026-10-19), to
-  derive alpha; it runs first, on its own load. Still open: the other
-  rows of §6.2 and their repeat counts. The proposal keeps D, D-skew,
-  D-idle, I, I-alone and S, each with its profiled repeats.
+- **D1 controlled cells: DECIDED as recommended** (user, 2026-10-19).
+  The eight cells of §6.2 with their repeat counts: D, D-skew, D-idle,
+  I, I-alone, S, I-split, and L, which the user made mandatory to derive
+  alpha and which runs first, on its own load. That is 27 configurations
+  and ~1,730 group iterations (~485 traced) per platform.
 - **D2 one configuration for everything: DECIDED as recommended** (user,
   2026-10-19). Overlap scheduler on, radix cache on, and **`total_tokens`
   load balancing** (the user changed this from round_robin the same day).
