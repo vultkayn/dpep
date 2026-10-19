@@ -1,14 +1,8 @@
 # B0: code outline, for review before any implementation
 
-> **Status 2026-10-19, draft interrupted (laptop shut down).** Done:
-> every section except `ivsg/` (the SGLang plugins), from a reading of
-> thunderagent-replay at 34c1868. **Pending:** the SGLang v0.5.22
-> source reading that the `ivsg/` section and the HTTP details in
-> `client/` depend on. A subagent was answering the six questions under
-> "ivsg/" below when the session ended, and its answers were lost. To
-> resume: re-run those questions against `~/sglang-v0.5.22`, write the
-> `ivsg/` section, correct `client/` where the answers differ, then
-> review the outline with the user.
+> **Status 2026-10-19: complete, for review.** SGLang facts are from
+> `~/sglang-v0.5.22` (paths under `python/sglang/srt/`), simulator facts
+> from thunderagent-replay at 34c1868.
 
 Step B0 of PLAN §10.3. Nothing below is written yet. The guidelines of
 PLAN §10.1 apply to every line. Line counts are estimates, and tests are
@@ -30,12 +24,12 @@ Three facts shape the whole outline:
 
 | Path | Purpose | Plan § | Lines |
 |---|---|---|---|
-| `ivsg/__init__.py` | plugin entry point: registers each process's hooks | 4 | 25 |
-| `ivsg/mock_prefix.py` | KV prefixes without compute, at admission | 5 | 130 |
-| `ivsg/steplog.py` | one row per rank and iteration | 7.1 | 120 |
+| `ivsg/__init__.py` | plugin entry point: registers the hooks | 4 | 20 |
+| `ivsg/mock_prefix.py` | KV prefixes without compute, at admission | 5 | 110 |
+| `ivsg/steplog.py` | one row per rank and iteration, device time, delayer decisions | 7.1 | 150 |
 | `ivsg/dispatch_log.py` | every load-balancer pick, in the DP controller | 7.4 | 40 |
 | `client/requests.py` | the request list, from thunderagent-replay's generator | 6.3 | 50 |
-| `client/engine.py` | launch command from configs, start, readback, profile, stop | 6.1, PF4 | 100 |
+| `client/engine.py` | launch command from configs, start, readback, profile, abort, stop | 6.1, PF4 | 110 |
 | `client/inject.py` | populations and injections of the controlled cells | 6.2 | 150 |
 | `client/replay.py` | open-loop replay and closed-loop ceiling probe | 6.3 | 150 |
 | `client/preflight.py` | PF2 and PF4-PF8 checks | 9 | 100 |
@@ -46,7 +40,7 @@ Three facts shape the whole outline:
 | `analysis/ceiling.py` | measured ceiling and replay rates | 6.3 | 40 |
 | `analysis/compare.py` | simulator runs and real metrics, side by side (C3) | 6.3 | 110 |
 | `analysis/to_sim_trace.py` | real runs in the simulator's trace schema | 7.4 | 120 |
-| **Python** | | | **~1,625** |
+| **Python** | | | **~1,640** |
 | `pod/bootstrap.sh` | stock image → ready pod; caches on the volume | 6.1 | 80 |
 | `pod/hardware_checks.sh` | PF1 topology, PF2 nccl-tests, PF3 MoE tuning | 9 | 60 |
 | `pod/stages.sh` | tmux wrapper around `run_stages`, EXIT lines | 6.4 | 40 |
@@ -54,7 +48,7 @@ Three facts shape the whole outline:
 | `configs/*.yaml` | 7 files | | ~200 |
 | thunderagent-replay | `sglang_total_tokens`, `steps.host` | 6.3, 7.4 | ~100 |
 
-The Python total is ~8 % over PLAN §10.3's indicative 1,500. The two
+The Python total is ~9 % over PLAN §10.3's indicative 1,500. The two
 largest files, `traces.py` and `inject.py`, are where a review would
 look for cuts first.
 
@@ -68,6 +62,7 @@ model_path: Qwen/Qwen3-30B-A3B-Instruct-2507
 random_token_id_range: [0, 151643]   # regular tokens, below the special ones (D10)
 server_url: http://127.0.0.1:30000
 ready_timeout_s: 1800
+profile_activities: [GPU]           # "GPU" is the CUDA activity; "CUDA" is ignored
 server_flags:                  # common to every load; keys are launch_server flags
   tp: 4
   attn_dp_size: 4
@@ -81,6 +76,7 @@ server_flags:                  # common to every load; keys are launch_server fl
   enable_metrics: true
   skip_tokenizer_init: true
 server_env:
+  SGLANG_PLUGINS: ivsg
   SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS: "1"
   SGLANG_ENABLE_METRICS_DEVICE_TIMER: "1"
   SGLANG_ENABLE_METRICS_DP_ATTENTION: "1"
@@ -91,7 +87,7 @@ loads:                         # flag overrides per engine load (PLAN §6.1 tabl
   prefill_delayer: {enable_prefill_delayer: true}
 ```
 The code adds only per-run paths (metrics export, profiler output,
-step-log directory) and the platform's pool.
+`IVSG_LOG_DIR`) and the platform's pool.
 
 **`platform_rtx6000.yaml`, `platform_a100.yaml`**: what differs per
 platform.
@@ -192,58 +188,122 @@ in match order, finalised by the PF6 census.
 
 ## ivsg/: the SGLang plugins
 
-*(Pending: the v0.5.22 source reading. Questions to answer, with
-file:line, under `~/sglang-v0.5.22/python/sglang/srt/`:)*
+Installed into the image's Python by `pod/bootstrap.sh`. The package
+declares `[project.entry-points."sglang.srt.plugins"] ivsg =
+"ivsg:register_hooks"`, and `server_env` sets `SGLANG_PLUGINS: ivsg`.
+Every log is JSONL under `IVSG_LOG_DIR`, the engine load's log
+directory, which `client/engine.py` sets. Times are host monotonic
+nanoseconds, shared by all ranks.
 
-1. **Plugin mechanism** (`plugins/__init__.py`, `plugins/hook_registry.py`,
-   loads at `scheduler.py:6089` and `data_parallel_controller.py:882`):
-   - what the entry point must resolve to;
-   - the hook registration API and how a target method is named;
-   - the callable signature of each hook type (BEFORE / AFTER / AROUND /
-     REPLACE);
-   - which processes load plugins, how a plugin knows its process and
-     DP rank, and any env var that selects plugins.
-2. **`mock_prefix` hook targets**, as qualified names with signatures:
-   - before the waiting-queue walk offers a request to the PrefillAdder
-     (`scheduler.py:~4136-4150`);
-   - after `_commit_prefill_admission` (`schedule_policy.py:~1586-1607`);
-   - the abort paths (`scheduler.py:~3418-3423`);
-   - how to reach, from those hooks: the KV allocator (`alloc`,
-     `available_size`), the tree cache (`insert`, `inc_lock_ref`,
-     `dec_lock_ref`, `evictable_size`), the page size and the
-     PrefillAdder's reserve for running requests;
-   - the exact `kv_hints` structure io_struct accepts;
-   - `Scheduler._add_request_to_queue` for the later arrival mode.
-3. **`steplog` hook targets** for batch launch and result processing
-   under the overlap scheduler. Where to read each field:
-   - `forward_ct` and the forward mode;
-   - graph replayed (decode graph, prefill graph or eager) and the
-     padding mode (MAX_LEN / SUM_LEN);
-   - local, global and padded tokens;
-   - decode count and KV lengths;
-   - the chunked request (rid, prefix and extend lengths);
-   - the device timer value and when it is ready;
-   - waiting queue length and KV tokens in use;
-   - the PrefillDelayer's decision per iteration.
-4. **`DPBudget.dispatch`**: its signature, the per-rank token and request
-   counts, the return value, and whether the controller's plugins can
-   hook it.
-5. **`/start_profile`** body fields in v0.5.22, whether a GPU-only trace
-   is possible (`activities=["CUDA"]`), the file naming per rank, and
-   `/stop_profile`.
-6. **HTTP API**:
-   - `/generate` fields: input_ids, sampling_params, stream,
-     routed_dp_rank, kv_hints;
-   - the meta_info returned per chunk and at the end;
-   - `/flush_cache`, the server-info endpoint, `/health`, and the abort
-     endpoint used to end a population.
+How SGLang runs a plugin (`plugins/__init__.py:124-141`,
+`plugins/hook_registry.py:83-143, 350-394`):
+- the entry point is a zero-argument function, called once in every
+  SGLang process, before any rank is known;
+- hooks are registered with `HookRegistry.register("<dotted path>",
+  hook, HookType.X)`. An AROUND hook is called as `hook(original, self,
+  *args)` and an AFTER hook as `hook(result, self, *args)`;
+- a hook that fails to apply is only logged. Each module therefore
+  writes one `hooks` record on its first call, and PF5 checks that every
+  rank wrote them.
 
-Planned files, sizes in the table above: `__init__.py` (entry point,
-registers hooks per process, reads `IVSG_RUN_DIR` and
-`IVSG_MOCK_PREFIX_MODE` from the environment set by `client/engine.py`),
-`mock_prefix.py` (PLAN §5), `steplog.py` (PLAN §7.1, including the
-PrefillDelayer decision), `dispatch_log.py` (the `DPBudget.dispatch`
-picks, for the trace's `lb_*` fields).
+**`__init__.py`** (PLAN §4)
+```python
+def register_hooks() -> None:
+    """Entry point of the sglang.srt.plugins group: registers the hooks of
+    mock_prefix, steplog and dispatch_log. Each hook acts only in the process
+    whose code calls it (schedulers, or the DP controller)."""
+```
+
+**`mock_prefix.py`** (PLAN §5). Admission mode only. The later arrival
+mode adds one hook that calls the same `instantiate_mock_prefix`.
+```python
+def mock_prefix_tokens(req: Req) -> int:
+    """H from the request's kv_hints action "mock_prefix", 0 if it has none."""
+
+def instantiate_mock_prefix(req: Req, adder: PrefillAdder) -> bool:
+    """If adder.rem_total_tokens >= H: allocate H KV slots (alloc_token_slots,
+    which evicts if needed), insert origin_input_ids[:H] into the radix tree
+    and lock the leaf, keeping the lock on the request. Returns whether the
+    prefix now exists."""
+
+def around_add_one_req(add_one_req, adder: PrefillAdder, req: Req,
+                       has_chunked_req: bool, truncation_align_size: int | None) -> AddReqResult:
+    """AROUND PrefillAdder.add_one_req: instantiate once per request, re-match
+    it (init_next_round_input ran before this call), then admit as usual. If
+    the prefix cannot exist yet, turn the request away without admitting it,
+    so the prefix is never computed."""
+
+def after_commit_prefill_admission(result: None, adder: PrefillAdder, req: Req,
+                                   admission, mamba_gap_reserve: int) -> None:
+    """AFTER PrefillAdder._commit_prefill_admission: admission now locks the
+    path, so release the mock lock."""
+
+def after_release_aborted_request(result: None, scheduler: Scheduler, req: Req) -> None:
+    """AFTER Scheduler._release_aborted_request: release an aborted request's
+    mock lock, if it still holds one."""
+```
+Log `mock_prefix/rank<r>.jsonl`: rid, prefix_tokens, start_ns, end_ns,
+outcome (`instantiated` or `turned_away`).
+
+**`steplog.py`** (PLAN §7.1). Under the overlap scheduler a batch's
+result is processed after the next batch has launched, so rows are keyed
+by `batch.forward_iter` and opened at launch, closed at result.
+```python
+def around_run_batch(run_batch, scheduler: Scheduler, batch: ScheduleBatch,
+                     pp_proxy_tensors=None):
+    """AROUND Scheduler.run_batch: open the row of batch.forward_iter with the
+    launch time, forward mode, local and per-rank token counts, decodes and
+    their KV, and the chunk (rid, prefix and new tokens), read here because
+    batch.copy() drops it."""
+
+def after_runner_execute(graph_mode: str) -> Callable:
+    """The AFTER hook for one of DecodeCudaGraphRunner.execute,
+    PrefillCudaGraphRunner.execute and EagerRunner.execute: marks the open row
+    with graph_mode (decode_graph, prefill_graph, eager), the DP padding mode
+    and the padded token counts."""
+
+def after_process_batch_result(result: None, scheduler: Scheduler,
+                               batch: ScheduleBatch, batch_result) -> None:
+    """AFTER Scheduler.process_batch_result: close and write the row of
+    batch.forward_iter with the result time, waiting requests and KV tokens in
+    use (full_num_used)."""
+
+def report_device_time(t: float, category: str) -> None:
+    """Reporter added to the device timer: the GPU time of the oldest forward
+    still waiting for one. It arrives one forward late, so it is written as its
+    own record."""
+
+def after_negotiate_prefill(result, delayer, *args, **kwargs) -> None:
+    """AFTER PrefillDelayer._negotiate_should_allow_prefill: the decision
+    (allow, reason) for this rank's next launch."""
+```
+Log `steplog/rank<r>.jsonl`, one record per line, with a `record` key:
+- `step`: rank, forward_ct, launch_ns, result_ns, forward_mode,
+  graph_mode, padding_mode, local_tokens, tokens_per_rank, padded_tokens,
+  decodes, decode_kv_tokens, chunk_rid, chunk_prefix_tokens,
+  chunk_tokens, waiting_requests, kv_tokens_in_use;
+- `device_time`: forward_ct, gpu_ms;
+- `delayer_decision`: time_ns, allow, reason;
+- `hooks`: the targets this process has wrapped.
+
+`decodes` counts the decode rows even when DP attention runs them as a
+1-token EXTEND (the decode→extend conversion, `dp_attn.py:729-764`).
+
+**`dispatch_log.py`** (PLAN §7.4). `DPBudget.dispatch` runs only for
+unpinned requests under `total_tokens`, which is every replay request.
+```python
+def around_dispatching_with_trace(dispatching, controller, req: Req,
+                                  refresh_load_budget: bool = True):
+    """AROUND DataParallelController.dispatching_with_trace: remember the
+    request id for the pick below."""
+
+def around_dpbudget_dispatch(dispatch, budget: DPBudget, method,
+                             estimated_tokens: int = 0) -> int | None:
+    """AROUND DPBudget.dispatch: write every rank's tokens and requests as the
+    pick saw them, the tokens it adds and the winner."""
+```
+Log `dispatch.jsonl`: rid, time_ns, tokens_per_rank, requests_per_rank,
+estimated_tokens, winner.
 
 ## client/
 
@@ -272,6 +332,12 @@ def random_token_ids(request_index: int, n_tokens: int, token_id_range: tuple[in
                      seed: int) -> list[int]:
     """Random ids whose first two encode the request index, so no two requests share a
     radix-tree prefix (D10)."""
+
+def request_id(run_name: str, request_index: int) -> str:
+    """Fixed-width id: SGLang aborts by rid prefix, so no id may prefix another."""
+
+def mock_prefix_hints(rid: str, prefix_tokens: int) -> dict:
+    """The kv_hints envelope carrying H as a "mock_prefix" action (kv_hints.py:16-40)."""
 ```
 
 **`engine.py`** (PLAN §6.1, PF4)
@@ -283,12 +349,18 @@ def build_server_command(engine_config: dict, platform_config: dict, load_name: 
 
 def start_server(command: list[str], environment: dict[str, str],
                  log_path: Path) -> subprocess.Popen: ...
-def wait_until_ready(server_url: str, timeout_s: float) -> None: ...
+def wait_until_ready(server_url: str, timeout_s: float) -> None:
+    """Poll /ready. Never /health, which injects a request into the scheduler."""
 def read_server_info(server_url: str) -> dict:
-    """Server arguments and realised settings as the engine reports them."""
-def flush_cache(server_url: str) -> None: ...
-def start_profile(server_url: str, output_dir: Path, num_steps: int) -> None:
-    """GPU-kernel trace of the next num_steps iterations on every rank."""
+    """/server_info: resolved server arguments, KV pool, page size, per-rank states."""
+def flush_cache(server_url: str, timeout_s: float) -> None:
+    """Flush the radix cache once the engine is idle (it refuses while requests run)."""
+def abort_all_requests(server_url: str) -> None:
+    """End every request, such as a cell's decode population."""
+def start_profile(server_url: str, output_dir: Path, start_forward_ct: int, num_steps: int,
+                  activities: list[str], profile_id: str) -> None:
+    """Kernel trace of num_steps iterations from the absolute start_forward_ct, on
+    every rank, without stacks or shapes."""
 def stop_server(process: subprocess.Popen, timeout_s: float) -> None: ...
 ```
 
@@ -309,7 +381,8 @@ async def wait_for_iterations(run_dir: Path, n_iterations: int) -> int:
 
 async def run_cell_config(server_url: str, cell: dict, config: dict, cells_config: dict,
                           run_dir: Path) -> None:
-    """Population, settle steps, plain repeats, profiled repeats, then abort the population."""
+    """Population, settle steps, plain repeats, profiled repeats (each profile window
+    starts at an absolute forward_ct read from the step log), then abort the population."""
 
 async def run_cells(server_url: str, cells_config: dict, load_name: str,
                     run_dir: Path) -> None:
@@ -377,9 +450,10 @@ the dev box.
 ```python
 def read_step_log(run_dir: Path) -> list[dict]:
     """Every rank's rows."""
-def iteration_table(step_rows: list[dict]) -> list[dict]:
+def iteration_table(step_rows: list[dict], profile_windows: list[tuple[int, int]]) -> list[dict]:
     """One row per forward_ct: cluster launch-to-launch time, realised graph and padding
-    mode, and per-rank columns."""
+    mode, per-rank columns with their device time, and a profiled flag from the client's
+    profile windows. Mock-prefix and delayer records go to the rank's next launch."""
 ```
 
 **`traces.py`** (PLAN §6.5, §7.2)
@@ -467,8 +541,11 @@ def write_trace(trace: dict, path: Path) -> None:
 - the request list equals the simulator's own draw for the same
   arguments;
 - `build_server_command` against both platform files and all four loads;
-- mock-prefix gate and lock bookkeeping against fake allocator and tree
-  objects;
+- mock-prefix gate and lock bookkeeping against fake adder, allocator
+  and tree objects: one instantiation per request, the lock released on
+  admission and on abort, a turned-away request never admitted;
+- every hook target string resolves in the pinned SGLang source (runs
+  where SGLang imports, else on the bring-up pod);
 - `iteration_table` on synthetic step logs (missing and IDLE rows);
 - `split_iterations` and `iteration_costs` on a synthetic trace;
 - `fit.py` recovers known constants from synthetic iterations;

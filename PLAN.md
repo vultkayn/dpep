@@ -293,8 +293,11 @@ staleness rather than the definition (2, 4, 9 %).
   plugin logger is still needed (§7).
 - `SGLANG_ENABLE_METRICS_DEVICE_TIMER=1` (GPU time per batch) and
   `SGLANG_ENABLE_METRICS_DP_ATTENTION=1` (global_num_tokens, sync wait).
-- Torch profiler over `/start_profile` (start_step, num_steps, with_stack,
-  record_shapes); one trace per rank, `{id}-TP-{t}-DP-{d}-EP-{e}.trace.json.gz`;
+- Torch profiler over `/start_profile` (start_step, an absolute
+  `forward_ct`; num_steps; with_stack; record_shapes). GPU kernels only
+  with `activities: ["GPU"]`; `"CUDA"` is silently ignored and no trace
+  starts (`profiler_manager.py:186-203`). One trace per rank,
+  `{id}-TP-{t}-DP-{d}-EP-{e}.trace.json.gz`;
   `forward_ct` counts IDLE batches too, so it aligns across ranks
   (`managers/scheduler_components/profiler_manager.py:343-363`;
   `scheduler.py:4497`).
@@ -328,30 +331,37 @@ existing no-compute paths do not fit either *(source)*:
   HiCache storage backends read it (`managers/io_struct.py:371-379`,
   `schedule_batch.py:1383`).
 - **Just-in-time instantiation, at admission** (D3, decided; the
-  current mode). An AROUND hook runs
-  right before the waiting-queue walk offers the request to the
-  PrefillAdder (`scheduler.py:4136-4150`). It allocates H KV slots
-  (`alloc` is a free-list slice, no kernel, at page size 1), inserts
-  `ids[:H] → slots` into the radix tree (`UnifiedRadixCache.insert`,
-  `mem_cache/unified_cache/unified_radix_cache.py:618-640`) and locks the
-  node. The admission's own `match_prefix` then finds an H-token hit, and
-  the request is charged only `n_prefill + max_new` (`schedule_policy.py:1346-1372`).
-  The mock lock is released right after admission locks the path
-  (`_commit_prefill_admission`, `:1586-1607`), and on the abort paths
-  (`scheduler.py:3418-3423`).
-- **Gate.** Instantiate only if `available + evictable − reserve ≥ H`,
-  with the reserve copied from the PrefillAdder's running-request offset.
-  Otherwise the request waits as it would anyway. It never falls back to
-  computing the prefix.
+  current mode). An AROUND hook on `PrefillAdder.add_one_req`
+  (`schedule_policy.py:1336`), which the waiting-queue walk calls for
+  each request (`scheduler.py:4146-4150`). It allocates H KV slots
+  (`alloc` is a free-list slice, no kernel), inserts `ids[:H] → slots`
+  into the radix tree (`UnifiedRadixCache.insert`,
+  `mem_cache/unified_radix_cache.py:614-640`) and locks the leaf
+  (`tree_cache.lock`). The walk matched the request against the tree
+  just before this call (`Req.init_next_round_input`,
+  `scheduler.py:4136`), so the hook re-matches it; admission then sees
+  an H-token hit and charges only `n_prefill + max_new`
+  (`schedule_policy.py:1346-1372`). The insert page-aligns its key, so
+  H is rounded to the page size (1 here). The mock lock is released
+  right after admission locks the path (AFTER
+  `_commit_prefill_admission`, `:1586-1607`), and on the abort paths
+  (AFTER `Scheduler._release_aborted_request`, `scheduler.py:3418-3423`).
+  A request that admission turns away keeps its mock until a later pass.
+- **Gate.** Instantiate only if `adder.rem_total_tokens ≥ H`: available
+  + evictable − the adder's reserve for running and already admitted
+  requests (`memory_budget.total_offset`, `prefill_budget.py:62-100`).
+  Otherwise the hook turns the request away without calling admission,
+  so it waits as it would anyway and never falls back to computing the
+  prefix.
 - **Mode switch, for the later policy.** Admission, just in time, is the
   mode for now (D3, decided). A later version will make prefixes
   evictable cache entries: inserted unlocked at arrival (hook on
   `Scheduler._add_request_to_queue`, `scheduler.py:3353-3366`), competing
   for KV with everything else. A prefix evicted before its request is
   admitted is then a real cache miss and gets recomputed, and that
-  recompute is part of the load being measured. The plugin therefore
-  keeps the instantiation point behind one setting,
-  `IVSG_MOCK_PREFIX_MODE=admission|arrival`, and logs per request
+  recompute is part of the load being measured. The plugin keeps the
+  instantiation in one function, so that mode adds one hook (no setting
+  exists before it is used, §10.1); it will then log per request
   whether its prefix was hit, partly hit or recomputed. The simulator
   needs the matching change: today a prefix costs no memory before
   admission and is never evicted.
@@ -362,8 +372,9 @@ existing no-compute paths do not fit either *(source)*:
   same Triton kernel as for any real cache hit.
 - **What is excluded.** The hook's CPU time: alloc + insert + lock, one
   ~1 MB device-to-device clone of the indices, under 1 ms *(estimate)*.
-  It is timed with `perf_counter_ns` and logged with `forward_ct`, so
-  any iteration it touched can be flagged. Under the overlap scheduler
+  It is timed with the host monotonic clock and logged with that time,
+  which places it before the rank's next launch, so any iteration it
+  touched can be flagged. Under the overlap scheduler
   this CPU work runs while the previous batch is on the GPU.
 - **KV contents.** The pool is `torch.zeros` at start and reused slots
   hold stale finite values (`mem_cache/memory_pool.py:2544-2581`), so no
@@ -954,8 +965,8 @@ first engine contact is the bring-up pod.
   accounting. **Planned change:** prefixes become evictable cache
   entries from arrival, closer to a real returning session. Queued
   prefixes then compete for KV, and an evicted prefix is recomputed as a
-  real cache miss. This needs `IVSG_MOCK_PREFIX_MODE=arrival` in the
-  plugin (§5) and the matching change in the simulator.
+  real cache miss. This needs an arrival hook in the plugin (§5) and
+  the matching change in the simulator.
 - **D4 workload caps: DECIDED** (user, 2026-10-19). Prefix ≤ 200K
   (`hi=200000`, clips ~1.5 %) and n_decode ≤ 8192 (`hi=8192`, clips
   ~2.4 %), applied identically to the simulator and the replay; each run
