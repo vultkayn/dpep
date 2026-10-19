@@ -1,0 +1,6 @@
+results/
+traces/
+*.trace.json.gz
+__pycache__/
+*.pyc
+.venv/
