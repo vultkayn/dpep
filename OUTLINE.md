@@ -1,8 +1,10 @@
 # B0: code outline, for review before any implementation
 
-> **Status 2026-10-19: complete, for review.** SGLang facts are from
-> `~/sglang-v0.5.22` (paths under `python/sglang/srt/`), simulator facts
-> from thunderagent-replay at 34c1868.
+> **Status 2026-10-19: approved by the user, with the config values
+> documented. Implementation goes to a new session (see Handoff, at the
+> end).** SGLang facts are from `~/sglang-v0.5.22` (paths under
+> `python/sglang/srt/`), simulator facts from thunderagent-replay at
+> 34c1868.
 
 Step B0 of PLAN §10.3. Nothing below is written yet. The guidelines of
 PLAN §10.1 apply to every line. Line counts are estimates, and tests are
@@ -45,7 +47,7 @@ Three facts shape the whole outline:
 | `pod/hardware_checks.sh` | PF1 topology, PF2 nccl-tests, PF3 MoE tuning | 9 | 60 |
 | `pod/stages.sh` | tmux wrapper around `run_stages`, EXIT lines | 6.4 | 40 |
 | **Shell** | | | **~180** |
-| `configs/*.yaml` | 7 files | | ~200 |
+| `configs/*.yaml` | 7 files, documented as below | | ~300 |
 | thunderagent-replay | `sglang_total_tokens`, `steps.host` | 6.3, 7.4 | ~100 |
 
 The Python total is ~9 % over PLAN §10.3's indicative 1,500. The two
@@ -54,137 +56,279 @@ look for cuts first.
 
 ## configs/
 
-Seven YAML files. The code reads them and holds no other numbers.
+Seven YAML files. The code reads them and holds no other numbers. Every
+value below is the one to write, and its comment gives its meaning, its
+unit and where it comes from, so the files can be copied from here. A
+comment that cites PLAN or a decision (D1-D14) marks a decided value;
+*(estimate)* marks a value to revisit once measured.
 
-**`engine.yaml`**: the server for every load (PLAN §6.1).
+**`engine.yaml`**: the software and the server, identical on both
+platforms (PLAN §6.1).
 ```yaml
-model_path: Qwen/Qwen3-30B-A3B-Instruct-2507
-random_token_id_range: [0, 151643]   # regular tokens, below the special ones (D10)
-server_url: http://127.0.0.1:30000
-ready_timeout_s: 1800
-profile_activities: [GPU]           # "GPU" is the CUDA activity; "CUDA" is ignored
-server_flags:                  # common to every load; keys are launch_server flags
-  tp: 4
-  attn_dp_size: 4
-  ep: 4
-  moe_a2a_backend: none
-  attention_backend: flashinfer
-  max_running_requests: 512
-  context_length: 262144
-  enable_dp_lm_head: true
-  load_balance_method: total_tokens
-  enable_metrics: true
-  skip_tokenizer_init: true
-server_env:
-  SGLANG_PLUGINS: ivsg
-  SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS: "1"
-  SGLANG_ENABLE_METRICS_DEVICE_TIMER: "1"
-  SGLANG_ENABLE_METRICS_DP_ATTENTION: "1"
-loads:                         # flag overrides per engine load (PLAN §6.1 table)
-  large_chunk:     {chunked_prefill_size: 16384, enable_mixed_chunk: true, pin_kv_pool: false}
-  sarathi:         {chunked_prefill_size: 2048, enable_mixed_chunk: true}
-  baseline:        {}
-  prefill_delayer: {enable_prefill_delayer: true}
-```
-The code adds only per-run paths (metrics export, profiler output,
-`IVSG_LOG_DIR`) and the platform's pool.
-
-**`platform_rtx6000.yaml`, `platform_a100.yaml`**: what differs per
-platform.
-```yaml
-name: rtx6000
-gpu_arch: sm_120                     # cache directory on the volume
-image_digest: sha256:5fc09edb…       # D11
+# Software (D11). PF4 refuses to run if the engine reports another version.
+image: lmsysorg/sglang:v0.5.22
+image_digest_amd64: sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e
 sglang_version: 0.5.22
-sglang_commit: baa9befa381511cd4d56f83980951e5a45fffc6d
-kv_pool_tokens: 688128               # D6; a100: 524288
-mem_fraction_static: null            # written by PF4
-replay_rates: [nominal, high]        # a100: [nominal]
-probe_requests_in_system: 64         # a100: 48
+sglang_commit: baa9befa381511cd4d56f83980951e5a45fffc6d   # tag v0.5.22, release/v0.5.22 branch
+
+model_path: Qwen/Qwen3-30B-A3B-Instruct-2507
+random_token_id_range: [0, 151643]   # half-open; Qwen3's regular tokens, the specials start at 151643 (D10)
+server_url: http://127.0.0.1:30000   # SGLang's default port
+ready_timeout_s: 1800                # first boot: weight load + JIT compiles + graph capture (estimate)
+profile_activities: [GPU]            # GPU kernels only; "GPU" maps to the CUDA activity, "CUDA" is ignored (PLAN §4)
+
+server_flags:            # common to every load; keys are launch_server flags with underscores
+  tp: 4                  # with attn_dp_size 4: attention TP 1 per rank (PLAN §4)
+  attn_dp_size: 4        # DP attention over 4 ranks (user)
+  ep: 4                  # 32 of the 128 experts per rank (user)
+  moe_a2a_backend: none  # gather-based EP, no DeepEP, on both platforms (D9)
+  attention_backend: flashinfer
+  max_running_requests: 512        # global; 128 per rank, the simulator's max_batch_size (PLAN §4)
+  context_length: 262144           # the model's maximum; prefix <= 200K + new tokens fits (D4)
+  enable_dp_lm_head: true          # LM head on each rank's own tokens, worker work (D13)
+  load_balance_method: total_tokens  # SGLang's default "auto" is round_robin (D2, D5)
+  enable_metrics: true             # per-request timestamps in meta_info (PLAN §4)
+  export_metrics_to_file: true     # one JSON line per request; the directory is per run, added by the code
+  skip_tokenizer_init: true        # the client sends token ids
+
+server_env:
+  SGLANG_PLUGINS: ivsg                        # allow-list of plugin entry points
+  SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS: "1"    # exact per-rank expert balance (D12)
+  SGLANG_ENABLE_METRICS_DEVICE_TIMER: "1"     # GPU time per forward, read by the step log
+  SGLANG_ENABLE_METRICS_DP_ATTENTION: "1"     # global_num_tokens and sync wait in the metrics
+
+loads:   # flag overrides per engine load (PLAN §6.1); an absent flag keeps SGLang's default
+  large_chunk:       # cell L and I-split-large
+    chunked_prefill_size: 16384    # global, divided by attn_dp_size: 4096 per rank
+    enable_mixed_chunk: true
+    pin_kv_pool: false             # not a flag: keep SGLang's default pool (its reserve is ~27 GB here)
+  sarathi:           # controlled cells, then the Sarathi replays
+    chunked_prefill_size: 2048     # 512 per rank: the simulator's sarathi token_budget
+    enable_mixed_chunk: true       # running decodes count against the chunk budget (the Sarathi rule)
+  baseline: {}       # SGLang's default scheduling: 8192 -> 2048 per rank, prefill-only batches
+  prefill_delayer:   # baseline + the delayer, with its defaults (30 delay passes, watermark and queue trigger off)
+    enable_prefill_delayer: true
+```
+The code adds only per-run values:
+- `--export-metrics-to-file-dir`, `SGLANG_TORCH_PROFILER_DIR` and
+  `IVSG_LOG_DIR`, all under the run directory;
+- the platform's `--max-total-tokens` and `--mem-fraction-static`,
+  unless the load sets `pin_kv_pool: false`;
+- `SGLANG_MOE_CONFIG_DIR`, pointing at the platform's cache.
+
+**`platform_rtx6000.yaml`**, and **`platform_a100.yaml`** with the values
+in the right-hand comments: only what differs per platform.
+```yaml
+name: rtx6000                   # a100
+gpu: RTX PRO 6000 Blackwell     # A100-SXM4-80GB; PF1 checks the SKU
+gpu_count: 4
+interconnect: pcie              # nvlink; PF1 checks the topology matches
+cache_dir: /workspace/cache/sm_120   # /workspace/cache/sm_80; every JIT cache and the tuned MoE config (PLAN §6.1)
+kv_pool_tokens: 688128          # 524288; KV tokens per rank: 672K / 512K, shared by the three replay loads (D6, PLAN §3)
+mem_fraction_static: null       # written by PF4: the fraction that holds kv_pool_tokens
+replay_rates: [nominal, high]   # [nominal]; names from replay.yaml rate_fractions (D5)
+probe_requests_in_system: 64    # 48; about twice what the pool holds: ~8 (~6) resident per rank x 4 ranks x 2 (PLAN §6.3, estimate)
 ```
 
-**`cells.yaml`**: the eight cells of PLAN §6.2, 27 configurations. A
-population maps a rank (or `all`) to `[decodes, context_tokens]`; an
-injection is `[rank, history_tokens, chunk_tokens]`.
+**`cells.yaml`**: the eight cells of PLAN §6.2, 27 configurations,
+complete. A population maps a rank (or `all`) to `[decodes,
+context_tokens]`: each decode is a request with a mock prefix of
+`context_tokens − 1` tokens and 1 new token, so it starts decoding at
+once. An injection is `[rank, history_tokens, chunk_tokens]`: one
+request with a mock prefix of `history_tokens` and `chunk_tokens` new
+tokens, `max_new_tokens` 1. Every injection fits one chunk:
+`chunk_tokens <= per-rank budget − decodes on that rank`, i.e. 504 =
+512 − 8 on `sarathi` and 4088 = 4096 − 8 on `large_chunk`.
 ```yaml
-decode_steps_between_injections: 10
-population_settle_steps: 10
-profiled_window_iterations: 12
+decode_steps_between_injections: 10   # pure decode steps between injections; they double as baselines (PLAN §6.2)
+population_settle_steps: 10           # steps discarded after a population is admitted
+profiled_window_iterations: 12        # traced iterations around each profiled injection (PLAN §6.2)
+population_max_new_tokens: 1024       # outlasts any configuration (<= ~120 iterations); the population is aborted
+                                      # at the end. SGLang reserves it per running request, so keep it modest.
 cells:
-  - name: D
+  - name: D                 # decode law: N and the KV sum vary independently (PLAN §6.5)
     load: sarathi
-    plain_steps: 50
+    plain_steps: 50         # decode-only cells count steps, not repeats
     profiled_steps: 20
     configs:
       - population: {all: [2, 65536]}
       - population: {all: [8, 16384]}
-      # … (8, 49152), (32, 8192)
-  - name: I
+      - population: {all: [8, 49152]}
+      - population: {all: [32, 8192]}
+  - name: D-skew            # hold-out: the max law under KV skew (H6)
+    load: sarathi
+    plain_steps: 50
+    profiled_steps: 20
+    configs:
+      - population: {0: [8, 49152], 1: [8, 16384], 2: [8, 16384], 3: [8, 16384]}
+  - name: D-idle            # the cost of an empty rank, which the simulator charges 0
+    load: sarathi
+    plain_steps: 50
+    profiled_steps: 20
+    configs:
+      - population: {0: [8, 16384]}
+  - name: I                 # one rank chunks: floor_prefill, gamma, alpha, beta; coupling (H2, H5)
+    load: sarathi
+    plain_repeats: 5        # injection cells count repeats
+    profiled_repeats: 2
+    configs:
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 16]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 128]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 256]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 504]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 32768, 128]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 32768, 504]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 131072, 128]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 131072, 504]]}
+  - name: I-alone           # a chunk with no decodes anywhere; eager by construction (PLAN §4)
     load: sarathi
     plain_repeats: 5
     profiled_repeats: 2
     configs:
-      - {population: {all: [8, 16384]}, injections: [[0, 0, 16]]}
-      # … the other 7 configurations
-  # D-skew, D-idle, I-alone, S, I-split (sarathi);
-  # L, I-split-large (large_chunk)
+      - {population: {}, injections: [[0, 0, 504]]}
+      - {population: {}, injections: [[0, 32768, 504]]}
+      - {population: {}, injections: [[0, 131072, 504]]}
+  - name: S                 # hold-out: every rank chunks in the same iteration, max vs sum (H4)
+    load: sarathi
+    plain_repeats: 5
+    profiled_repeats: 2
+    configs:
+      - population: {all: [8, 16384]}
+        injections: [[0, 32768, 504], [1, 32768, 504], [2, 32768, 504], [3, 32768, 504]]
+  - name: I-split           # hold-out: a prefill-only rank next to decoding ranks
+    load: sarathi
+    plain_repeats: 5
+    profiled_repeats: 2
+    configs:
+      - {population: {1: [8, 16384], 2: [8, 16384], 3: [8, 16384]}, injections: [[0, 131072, 504]]}
+  - name: L                 # large chunks, mandatory: alpha from the C^2 term (user; PLAN §6.5)
+    load: large_chunk
+    plain_repeats: 3
+    profiled_repeats: 1
+    configs:
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 1024]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 2040]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 4088]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 131072, 1024]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 131072, 2040]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 131072, 4088]]}
+  - name: I-split-large     # I-split at L's middle chunk size, the baseline's chunk iteration
+    load: large_chunk
+    plain_repeats: 5
+    profiled_repeats: 2
+    configs:
+      - {population: {1: [8, 16384], 2: [8, 16384], 3: [8, 16384]}, injections: [[0, 0, 2040]]}
+      - {population: {1: [8, 16384], 2: [8, 16384], 3: [8, 16384]}, injections: [[0, 131072, 2040]]}
 ```
 
 **`replay.yaml`**: workload, policies, rates and probe (PLAN §6.3).
 ```yaml
-workload:                       # thunderagent-replay distribution strings, D4 caps as hi=
-  prefill_dist: lognormal:mu=7.42,sigma=1.07
-  decode_dist: loglognormal:mu=1.854,sigma=0.174,hi=8192
-  prefix_dist: lognormal:mu=11.156,sigma=0.483,hi=200000
-  decode_estimate: mean
-requests_per_run: 400
-seed: 42
-warmup_fraction: 0.1
-cooldown_fraction: 0.1
-rate_fractions: {nominal: 0.60, high: 0.85}
-ceiling_probe: {seed: 43, warmup_s: 180, window_s: 300, batch_count: 10, confidence: 0.90}
-simulated_ceiling_rate_per_ms: 2.0e-3   # deliberately above any ceiling
-simulator_load_balancer: sglang_total_tokens
-policies:                       # engine load and simulator counterpart (PLAN §6.3 table)
+workload:   # thunderagent-replay distribution strings (tokens), from workloads/agent_70k.yaml with the D4 caps
+  prefill_dist: lognormal:mu=7.42,sigma=1.07                  # n_prefill, the new tokens
+  decode_dist: loglognormal:mu=1.854,sigma=0.174,hi=8192      # n_decode; the file's hi=65536 capped at 8192 (D4)
+  prefix_dist: lognormal:mu=11.156,sigma=0.483,hi=200000      # the cached prefix, made a mock prefix; capped (D4)
+  decode_estimate: mean     # what the simulator assumes per request (~1,430 tokens), as its default
+requests_per_run: 300       # 300-400 (D5); 300 keeps a run near 15-20 min at the nominal rate (PLAN §6.4, estimate)
+seed: 42                    # arrivals and lengths; the simulator's default seed
+warmup_fraction: 0.1        # first 10 % of arrivals, by count, not measured (as the simulator)
+cooldown_fraction: 0.1      # last 10 %
+rate_fractions: {nominal: 0.60, high: 0.85}   # of the lowest measured ceiling (D5)
+
+ceiling_probe:              # closed loop on each policy's load, before any replay (D5, PLAN §6.3)
+  seed: 43                  # its own request draw
+  warmup_s: 180             # skipped: early completions are the short requests (estimate)
+  window_s: 300             # ~150 completions at ~0.5 req/s (estimate)
+  batch_count: 10           # batch means over the window: 30-s batches
+  confidence: 0.90          # rates use the lower end of this interval
+
+simulated_ceiling_rate_per_ms: 2.0e-3   # about 4x the estimated ceiling (~5e-4 req/ms), so the run saturates
+simulated_ceiling_requests: 1000
+simulator_load_balancer: sglang_total_tokens   # SGLang's rule (PLAN §6.3)
+simulator_reference_load_balancer: total_tokens  # also run: the simulator's idealized rule, to show the difference
+
+policies:   # engine load and simulator counterpart (PLAN §6.3 table)
   baseline:
     load: baseline
     simulator_args: [--policy, default, --chunk-sizes, "2048", --max-num-batched-tokens, "2048",
-                     --no-local-mixed, --global-mixed, --prefill-priority, --max-batch-size, "128",
-                     --no-preemption]
+                     --no-local-mixed, --global-mixed, --prefill-priority,
+                     --max-batch-size, "128", --no-preemption]
   prefill_delayer:
     load: prefill_delayer
-    simulator_args: [--policy, prefill-delayer, …same base…, --max-delay-passes, "30",
-                     --token-usage-low-watermark, "0", --queue-min-ratio, "0"]
+    simulator_args: [--policy, prefill-delayer, --chunk-sizes, "2048", --max-num-batched-tokens, "2048",
+                     --no-local-mixed, --global-mixed, --prefill-priority,
+                     --max-batch-size, "128", --no-preemption,
+                     --max-delay-passes, "30", --token-usage-low-watermark, "0", --queue-min-ratio, "0"]
   sarathi:
     load: sarathi
     simulator_args: [--policy, sarathi, --token-budget, "512", --max-batch-size, "128"]
 ```
+`compare.py` adds the rest of each simulator command from other
+values: the workload arguments of `client/requests.py`, `--workers 4`,
+`--memory-capacity <kv_pool_tokens>`, `--warmup`, `--cooldown`, `--lb`,
+and `--config <fitted cost file>`. The default policy's `max_tokens`
+(65536 per iteration) is left at its default: it never binds, since 4
+ranks × 2048 = 8192.
 
 **`stages.yaml`**: the run order of PLAN §6.1, 2 → 1 → 3 → 4 → 3 → 1.
+`run_stages` starts the stage's load (none for the first), runs its
+steps in order, then stops it. A step that finished leaves a marker, so
+a rerun resumes after the last one.
 ```yaml
-- {load: null,            steps: [hardware_checks]}      # PF1-PF3
+- {load: null,            steps: [hardware_checks]}
 - {load: large_chunk,     steps: [readback, cells]}
-- {load: sarathi,         steps: [readback, routing_check, census, cells, overhead_check, ceiling_probe]}
+- {load: sarathi,         steps: [readback, routing_check, census, cells, overhead_check, peak_memory,
+                                  fit, ceiling_probe]}
 - {load: baseline,        steps: [readback, peak_memory, ceiling_probe]}
 - {load: prefill_delayer, steps: [readback, ceiling_probe, choose_rates, replays]}
 - {load: baseline,        steps: [readback, replays]}
 - {load: sarathi,         steps: [readback, replays]}
 ```
-`cells` runs every cell whose `load` is the stage's; `replays` runs
-every policy of `replay.yaml` on that load, at the platform's
-`replay_rates`.
+The steps:
+- `hardware_checks`: PF1 topology, PF2 nccl-tests, PF3 MoE tuning
+  (`pod/hardware_checks.sh`).
+- `readback`: PF4, the engine's realised settings against the configs.
+- `routing_check`: PF5, routing, plugins and mock prefixes.
+- `census`: one profiled window with decode-only, mixed, chunk-alone and
+  idle steps, for PF6 (every kernel classified) and PF8 (clocks).
+- `cells`: every cell of `cells.yaml` whose `load` is the stage's.
+- `overhead_check`: PF7, on the D cells just run.
+- `peak_memory`: PF4's memory check at the load's worst iterations (the S
+  cell and full decode batches on `sarathi`; 2048-token chunks on all
+  ranks on `baseline`). On failure, the stage stops and proposes the pool
+  32K lower; after the platform file is edited, a rerun resumes.
+- `fit`: the cost fit and the three simulated ceilings, started on the
+  CPU while the GPUs run the probes.
+- `ceiling_probe`: the policy of this load, closed loop.
+- `choose_rates`: waits for the three probes and `fit`, then writes the
+  rates.
+- `replays`: every policy of `replay.yaml` on this load, at the
+  platform's `replay_rates`.
 
 **`preflight.yaml`**: the gates' thresholds (PLAN §9).
 ```yaml
-link_law_tokens: [1, 4, 16, 64, 256, 1024, 4096, 16384]
-min_free_gib_at_peak: 2
-pool_step_tokens: 32768
-traced_vs_plain_tolerance: 0.03
-clock_skew_tolerance_us: 20
+link_law_tokens: [1, 4, 16, 64, 256, 1024, 4096, 16384]  # PF2 message sizes, x 4 KiB per token (hidden 2048, bf16)
+min_free_gib_at_peak: 2            # PF4: free GPU memory required at the worst iterations
+pool_step_tokens: 32768            # PF4: how much lower the proposed pool is on failure
+max_unclassified_kernels: 0        # PF6
+moe_tokens_per_rank_tolerance: 1   # PF7: per-rank MoE token counts differ by at most one slot
+traced_vs_plain_tolerance: 0.03    # PF7: traced and plain step times on the D cells; decides D14
+clock_skew_tolerance_us: 20        # PF8: one collective's end across ranks
 ```
 
-**`kernel_classes.yaml`**: kernel-name patterns per group of PLAN §7.2,
-in match order, finalised by the PF6 census.
+**`kernel_classes.yaml`**: the groups of PLAN §7.2, each with
+kernel-name regexes; the first matching group wins.
+```yaml
+attention:            [flashinfer, BatchPrefill, BatchDecode, set_kv_buffer, rotary, qk_norm]
+moe_compute:          [fused_moe_kernel, topk, moe_align, act_and_mul, moe_sum_reduce, round_robin]
+moe_communication:    [ncclDevKernel_AllReduce, ncclDevKernel_AllGather, ncclDevKernel_ReduceScatter,
+                       ncclDevKernel_Reduce, cross_device_reduce]
+other:                [rmsnorm, embedding, sampling, argmax]
+```
+These are starting patterns: the PF6 census on the pod lists every
+kernel name and fixes them before any measurement. GEMMs cannot be told
+apart by name, so `traces.py` classes them by position in the layer:
+before the MoE gather they are attention projections, and right after
+it the router.
 
 ## ivsg/: the SGLang plugins
 
@@ -571,3 +715,21 @@ has uncommitted edits, so they wait for those edits to land.
   `attn_max + moe` directly (timeline_focus, attention_slack, memory,
   stalls, usage grid, `parts`, `unserved`) use `dt`, with a `host` entry
   in PARTS.
+
+## Handoff to the implementing session
+
+- **Read first:** PLAN.md §10.1, the guidelines, which are binding; this
+  outline; then the PLAN sections each file cites.
+- **Order:** PLAN §10.3, B1 to B7. B0 is this outline, approved. The
+  `configs/` files come first and are copied from the blocks above.
+- **Size check:** if a file grows well past its estimate in the size
+  table, stop and agree a change with the user rather than letting the
+  total grow.
+- **Repositories:**
+  - `~/interference-validation` (main, commit directly);
+  - thunderagent-replay for `sglang_total_tokens` and `steps.host`, only
+    after the user's uncommitted edits to `simulator.py` and
+    `visualize.py` have landed;
+  - `~/sglang-v0.5.22`, read only.
+- **First engine contact** is the 1-GPU bring-up pod (D8). The local
+  GPU cannot run the CUDA 13.0 image.

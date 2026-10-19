@@ -897,6 +897,10 @@ The user insists strongly on these. Code is read by a human first.
 
 ### 10.2 Repository layout
 
+**`OUTLINE.md` (B0, approved 2026-10-19) supersedes this sketch:** it
+gives every file, its signatures, its size and the documented config
+values.
+
 ```
 ~/interference-validation/
   PLAN.md
