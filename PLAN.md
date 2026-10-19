@@ -27,6 +27,9 @@ and request counts (D5), and the choice of KV pool (D6).
   load, never a preprocessing effect such as instantiating the mock KV
   prefixes.
 - Objective: the fewest GPU hours that still reach the conclusions of §2.
+- **Implementation guidelines** (§10.1): explicit names, documented
+  signatures, concise human-readable code, no hardcoded parameters,
+  and an outline of modest size confirmed before implementation.
 
 Markers: *(source)* = read in SGLang v0.5.22 (`~/sglang-v0.5.22`, tag
 v0.5.22, baa9befa38, 2026-10-13; paths below are under
@@ -57,12 +60,13 @@ cluster with one barrier per iteration:
 `step = max_w attention_w + max(moe_floor, moe_per_token · Σ_w tokens_w) / W`,
 per-worker `gamma · tokens_w`, a per-worker floor that is
 `floor_prefill` only on workers whose batch holds a prefill chunk, and
-zero cost for an empty worker (`simulator.py:101-158, 569-576`). Its
+zero cost for an empty worker (`simulator.py:101-156, 562-569`; line
+numbers in this plan are at thunderagent-replay `34c1868`). Its
 attention constants come from Qwen3.5-9B on one GPU; its MoE and
 communication constants are guesses; its replayed workload is agent_70k
 (Poisson arrivals; i.i.d. cached `prefix`, uncached `n_prefill`,
 `n_decode`; metrics skip the first and last 10 % of arrivals,
-`simulator.py:249-267, 581-619`).
+`simulator.py:247-265, 574-612`).
 
 This study measures the same cluster for real, on two interconnects, and
 checks the simulator at two levels: the per-iteration cost law
@@ -264,9 +268,15 @@ uses **`total_tokens`** (user, 2026-10-19).
 
 **This is not the simulator's `total_tokens`.** The simulator ranks
 workers by the expected *final* context of all their requests, read live
-(`simulator.py:171-174`): it counts decode tokens not produced yet, and
+(`simulator.py:169-172`): it counts decode tokens not produced yet, and
 its loads are never stale. C3 therefore needs a simulator method that
-reproduces SGLang's rule (§6.3).
+reproduces SGLang's rule (§6.3). The difference is documented, with
+both versions' line numbers and its size on the existing
+`agent_70k_least_loaded` runs, in thunderagent-replay's
+`LB_TOTAL_TOKENS_VS_SGLANG.md` (branch `worktree-lb-total-tokens-doc`,
+`6799f77`): re-scoring those runs' picks, SGLang's rule changes 6, 15
+and 27 % of them at light, nominal and high load, mostly through
+staleness rather than the definition (2, 4, 9 %).
 
 **Observability.**
 - `--enable-metrics` adds queue_time, forward_entry_time,
@@ -553,7 +563,17 @@ All three also get:
   SGLang's rule (§4). Tokens are the current KV in use plus waiting
   lengths, from a snapshot taken every 15 decode iterations and after
   prefill or idle iterations, with `len(input_ids)` added per dispatch
-  in between and ties going to fewer requests.
+  in between and ties going to fewer requests. Details the method must
+  copy (`LB_TOTAL_TOKENS_VS_SGLANG.md`):
+  - it picks **at arrival**, from the latest snapshot published by
+    then, not at the next iteration boundary with live state;
+  - `len(input_ids)` is the whole prompt, cached prefix included;
+  - KV in use excludes the evictable radix cache, so finished requests
+    leave no residue after the next snapshot;
+  - a rank's chunk-prefilling request counts only the KV allocated so
+    far;
+  - a snapshot still counts the requests that the batch it closes
+    finished.
 
 The new method, like the `steps.host` field of §7.4, is a change in
 thunderagent-replay. The simulator's existing `total_tokens` (expected
@@ -708,7 +728,7 @@ SGLang version, the image digest, and the simulator commit.
 ### 7.4 The simulator's graphs, for real runs
 
 Every run, controlled and replay, is also written in the simulator's own
-trace schema (`Trace.write`, `simulator.py:446-510`). `visualize.py` then
+trace schema (`Trace.write`, `simulator.py:444-505`). `visualize.py` then
 draws real runs with its own code, side by side with the simulated run
 of the same request list. The views: timeline_focus, attention_slack,
 load, worktime, memory, latency, stalls, waste_by_iteration,
@@ -797,11 +817,51 @@ are drawn on the sampled iterations only.
 - **PF8 clock alignment:** the ends of one collective agree across ranks
   within ~20 µs.
 
-## 10. Repository layout and build order (dev box first, offline tests)
+## 10. Implementation (dev box first, offline tests)
+
+### 10.1 Guidelines *(user, 2026-10-19; binding for all code here and in thunderagent-replay)*
+
+The user insists strongly on these. Code is read by a human first.
+
+- **Names.** Clear, explicit names that say what the value is, with its
+  unit when it has one: `chunk_tokens`, `history_tokens`,
+  `kv_pool_tokens`, `step_ms`, `rank`. The vocabulary is this plan's,
+  SGLang's and the simulator's, and a quantity the simulator also has
+  keeps the simulator's name, so the comparison reads directly. No
+  generic names (`data`, `info`, `result`, `obj`, `manager`, `handler`,
+  `helper`, `utils`, `process_*`, `do_*`), no filler adjectives
+  (`enhanced`, `robust`, `smart`, `advanced`, `comprehensive`, `final`,
+  `new`), and no abbreviation the plan does not define (DP, EP, KV, TTFT
+  and TPOT are defined).
+- **Documentation.** Every module says in its docstring which section
+  of this plan it implements. Every function has type hints and a
+  docstring stating what it does, each parameter with its unit, what it
+  returns, and any side effect (files written, engine state changed).
+  Comments say *why*, not what; code that relies on an SGLang behaviour
+  cites the v0.5.22 source line.
+- **Concise.** Straight to the point, readable by a human:
+  - a function, not a class, unless state must persist;
+  - no abstraction with a single user, no option nothing uses yet, no
+    dead or commented-out code;
+  - no defensive layers for cases that cannot happen; unexpected input
+    fails loudly instead of falling back silently;
+  - reuse thunderagent-replay (`RequestGenerator`, the trace schema)
+    instead of copying it.
+- **No hardcoded parameters or configuration.** Every run parameter
+  lives in `configs/` and is copied into each run's directory with its
+  provenance: model, image digest, engine flags, pool size, chunk sizes,
+  cells, rates, seeds, caps, paths. Scripts take a config path as
+  argument. Defaults live in the config files only, never duplicated in
+  code. Code holds no numbers except unit conversions.
+- **Outline before code.** B0 lays down the code's outline and has the
+  user confirm its modest size before any implementation (§10.3).
+
+### 10.2 Repository layout
 
 ```
 ~/interference-validation/
   PLAN.md
+  configs/         every run parameter (§10.1): platforms, engine loads, cells, replay
   ivsg/            pip package; entry point sglang.srt.plugins
     mock_prefix.py   §5
     steplog.py       §7.1
@@ -821,6 +881,19 @@ are drawn on the sampled iterations only.
   tests/           CPU-only tests: client timing, join, trace classes, fit, plugin bookkeeping with fakes
 ```
 
+### 10.3 Build order
+
+- **B0 Outline, confirmed with the user before any code.** For each
+  file of §10.2:
+  - its purpose and plan section;
+  - its public functions, with signatures and one-line docstrings;
+  - the config keys it reads;
+  - an estimated line count.
+
+  Plus the `configs/` files with their keys and the thunderagent-replay
+  changes. Indicative target *(estimate)*: about 1,500 lines of Python
+  and 200 of shell, tests excluded. The outline may move a file or
+  merge two; it is reviewed for size and clarity first.
 - **B1** `client/requests.py` + `compare.py` skeleton: generate the list,
   run the simulator on it. In thunderagent-replay: the
   `sglang_total_tokens` load-balancing method (§6.3) and the `steps.host`
