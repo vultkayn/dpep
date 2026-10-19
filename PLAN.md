@@ -184,9 +184,31 @@ gives a chunk to every ongoing prefill.
 under overlap, NCCL without (`dp_attn.py:556-568`).
 
 **Routing.** `routed_dp_rank` in the `/generate` body pins a request
-(`managers/io_struct.py:298-303`). Default load balancing is round_robin;
-`total_tokens` = KV in use + waiting sequence lengths, from a snapshot
-every 15 decode steps (`managers/scheduler_components/load_inquirer.py:128-133`).
+(`managers/io_struct.py:298-303`). Pinned requests bypass load
+balancing, and every controlled cell pins. Unpinned requests are routed
+by `--load-balance-method`: the default is round_robin, and this study
+uses **`total_tokens`** (user, 2026-10-19).
+- **The rule.** SGLang's `total_tokens` picks the rank with the fewest
+  tokens, ties going to fewer requests
+  (`managers/data_parallel_controller.py:114-138`). A rank's tokens are
+  its KV tokens in use plus the current lengths of its waiting requests
+  (`managers/scheduler_components/load_inquirer.py:128-133`).
+- **When it is read.** From a shared-memory snapshot each scheduler
+  publishes every 15 decode iterations, and immediately after prefill or
+  idle iterations (`--load-snapshot-publish-interval`,
+  `arg_groups/fields/observability.py:86-89`). Between snapshots the
+  controller adds each dispatched request's `len(input_ids)`.
+- **Mock prefixes in admission mode** do not distort it: a waiting
+  request already counts at its full length through its sequence length.
+- **Logging.** Plugins load in the DP controller too
+  (`data_parallel_controller.py:882`), so every pick can be logged
+  exactly.
+
+**This is not the simulator's `total_tokens`.** The simulator ranks
+workers by the expected *final* context of all their requests, read live
+(`simulator.py:171-174`): it counts decode tokens not produced yet, and
+its loads are never stale. C3 therefore needs a simulator method that
+reproduces SGLang's rule (§6.3).
 
 **Observability.**
 - `--enable-metrics` adds queue_time, forward_entry_time,
@@ -305,7 +327,7 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-30B-A3B-Instruct-2507 \
   --chunked-prefill-size 2048 --enable-mixed-chunk \
   --max-running-requests 512 --max-total-tokens 524288 \
   --mem-fraction-static <PF4> --context-length 262144 \
-  --enable-dp-lm-head \
+  --enable-dp-lm-head --load-balance-method total_tokens \
   --enable-metrics --export-metrics-to-file --export-metrics-to-file-dir <run>/req \
   --skip-tokenizer-init
 # env: SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1
@@ -314,9 +336,9 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-30B-A3B-Instruct-2507 \
 #      + the cache directories below
 ```
 
-The overlap scheduler stays on, radix cache on, round_robin load
-balancing: the production defaults except the Sarathi budget and the
-balanced routing (D2, D12). `--enable-dp-lm-head` keeps the LM head on
+The overlap scheduler and the radix cache stay on, as in production. The
+departures from SGLang's defaults are the Sarathi budget, the balanced
+routing and `total_tokens` load balancing (D2, D5, D12). `--enable-dp-lm-head` keeps the LM head on
 each rank's own tokens (no extra end-of-step gather), so it is worker
 work, as in the simulator (D13). **Two engine loads per platform:**
 - **Load 2, which runs first:** this command with `--chunked-prefill-size
@@ -412,8 +434,7 @@ decode would keep a run alive for ~40 min.
   (random distinct prefix ids + new tokens), the `kv_hints` mock prefix,
   `max_new_tokens = n_decode`, `ignore_eos`, greedy sampling and
   streaming;
-- does not pin ranks: the DP controller routes, round_robin as in the
-  simulator;
+- does not pin ranks: the DP controller routes them with `total_tokens`;
 - records each token's arrival time (TTFT, every TBT gap) and the
   server-side meta_info.
 
@@ -426,8 +447,8 @@ then. Each run starts after a fresh-load warm-up (a few requests, not
 measured), and the radix cache is flushed between runs.
 
 **Runs per platform** (D5):
-- Sarathi + round_robin at two rates: **nominal ≈ 60 %** and **high ≈ 85 %**
-  of the capacity the calibrated simulator predicts.
+- Sarathi + `total_tokens` at two rates: **nominal ≈ 60 %** and **high ≈
+  85 %** of the capacity the calibrated simulator predicts.
 - 300-400 requests each, ~15-20 min each *(estimate: capacity ~4.8e-4
   req/ms from ~6 resident requests per rank and a ~50 s mean service time)*.
 - The rates are chosen on the pod: run the controlled stage, fit costs
@@ -437,10 +458,26 @@ measured), and the radix cache is flushed between runs.
   after its controlled cells.
 - Optional, nominal rate only, +1 engine load each (these are server
   arguments):
-  - `total_tokens` load balancing (the simulator's least-loaded result
-    was its largest single effect);
+  - round_robin load balancing, as a contrast: the simulator's
+    least-loaded result was its largest single effect, and this run
+    measures it for real;
   - the prefill delayer;
   - natural routing (D12).
+
+**Simulator side.** The simulator runs on the same request list with:
+- `--workers 4 --memory-capacity 524288`;
+- the Sarathi policy (`token_budget 512`, `max_batch_size 128`);
+- the C2 costs, and warmup and cooldown of 0.1;
+- a **new load-balancing method, `sglang_total_tokens`**, that replays
+  SGLang's rule (§4). Tokens are the current KV in use plus waiting
+  lengths, from a snapshot taken every 15 decode iterations and after
+  prefill or idle iterations, with `len(input_ids)` added per dispatch
+  in between and ties going to fewer requests.
+
+The new method, like the `steps.host` field of §7.4, is a change in
+thunderagent-replay. The simulator's existing `total_tokens` (expected
+final context, read live) is also run and reported, to show what the
+difference in definition changes.
 
 **Traces during the replay:** continuous, GPU kernels only, reduced on
 the pod (§7.4), so that every iteration carries the per-worker cost the
@@ -589,10 +626,10 @@ unserved_tokens, requests_in_system, arrivals, load_balance.
 | steps.prefill_tokens, decode_tokens | step log |
 | workers.cost | A_w per rank (traces) |
 | workers.prefill_tokens, decode_tokens, prefill_reqs | step log |
-| workers.kv, waiting, usage | step log: KV tokens of resident requests, queue length, SGLang's total_tokens load |
+| workers.kv, waiting, usage | step log: KV tokens of resident requests, queue length; usage = SGLang's total_tokens load (KV in use + waiting lengths) |
 | workers.prefill_share | **modelled**: the fitted constants applied to the logged batch. A mixed batch's attention is one kernel, so the split cannot be measured |
 | workers.decision | prefill-delayer runs only (the plugin logs its decision), else null |
-| requests.* | client timestamps + meta_info: arrival, admit (first scheduled iteration), first_token, completion, lengths, worker = dp_rank; lb_* from the routing and the nearest load snapshot |
+| requests.* | client timestamps + meta_info: arrival, admit (first scheduled iteration), first_token, completion, lengths, worker = dp_rank; lb_* from the plugin's hook on the DP controller's `DPBudget.dispatch`: every rank's tokens and requests at the pick, and the winner |
 | steps.host *(new)* | launch-to-launch − (attn_max + moe): host and sync time the overlap scheduler leaves exposed. visualize.py takes dt = attn_max + moe; a backward-compatible change in thunderagent-replay adds host when the field is present |
 
 **workers.cost needs a trace of every iteration.** Replay iterations are
@@ -687,7 +724,9 @@ are drawn on the sampled iterations only.
 ```
 
 - **B1** `client/requests.py` + `compare.py` skeleton: generate the list,
-  run the simulator on it.
+  run the simulator on it. In thunderagent-replay: the
+  `sglang_total_tokens` load-balancing method (§6.3) and the `steps.host`
+  trace field (§7.4).
 - **B2** `ivsg.mock_prefix` + unit tests of the gate and lock bookkeeping
   against fakes.
 - **B3** `ivsg.steplog`.
@@ -706,8 +745,9 @@ first engine contact is the bring-up pod.
   rows of §6.2 and their repeat counts. The proposal keeps D, D-skew,
   D-idle, I, I-alone and S, each with its profiled repeats.
 - **D2 one configuration for everything: DECIDED as recommended** (user,
-  2026-10-19). Overlap scheduler on, radix cache on, round_robin. These
-  are production defaults; the prefill delayer needs overlap, and overlap
+  2026-10-19). Overlap scheduler on, radix cache on, and **`total_tokens`
+  load balancing** (the user changed this from round_robin the same day).
+  Overlap and radix cache are production defaults; the prefill delayer needs overlap, and overlap
   hides the hook's CPU time. Attribution uses device timers and traces.
 - **D3 when a mock prefix appears: DECIDED** (user, 2026-10-19). At
   admission, just in time, for now; this matches the simulator's memory
@@ -720,8 +760,11 @@ first engine contact is the bring-up pod.
   (`hi=200000`, clips ~1.5 %) and n_decode ≤ 8192 (`hi=8192`, clips
   ~2.4 %), applied identically to the simulator and the replay; each run
   stops at the last measured completion.
-- **D5 replays:** 2 rates × Sarathi + round_robin per platform; optional
-  total_tokens and prefill-delayer runs at nominal.
+- **D5 replays:** load balancing **DECIDED: `total_tokens`** (user,
+  2026-10-19), with the simulator's matching `sglang_total_tokens`
+  method (§6.3). Still as proposed: 2 rates × Sarathi per platform,
+  300-400 requests each. Optional runs at the nominal rate: round_robin
+  (contrast), the prefill delayer, natural routing.
 - **D6 KV pool:** 512K tokens per rank on both platforms (fallback 384K).
 - **D7 MoE config:** tune `E=32,N=768` at pod start on each platform
   (recommended: neither has one, and the default config would inflate
