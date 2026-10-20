@@ -32,7 +32,7 @@ cells:
     profiled_steps: 20
     configs:
       - population: {0: [8, 16384]}
-  - name: I                 # one rank chunks: floor_prefill, gamma, alpha, beta; coupling (H2, H5)
+  - name: I                 # one rank chunks: latency_prefill, gamma, alpha, beta; coupling (H2, H5)
     load: sarathi
     plain_repeats: 5        # injection cells count repeats
     profiled_repeats: 2
