@@ -1,0 +1,16 @@
+# The SGLang plugins (PLAN §4), installed into the engine image's Python by pod/bootstrap.sh.
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ivsg"
+version = "0.1.0"
+description = "SGLang v0.5.22 plugins of the interference validation: mock KV prefixes"
+requires-python = ">=3.10"
+
+[project.entry-points."sglang.srt.plugins"]
+ivsg = "ivsg:register_hooks"
+
+[tool.setuptools]
+packages = ["ivsg"]

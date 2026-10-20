@@ -15,12 +15,12 @@ from pathlib import Path
 import numpy
 import simulator
 
+from ivsg import MOCK_PREFIX_ACTION_TYPE, MOCK_PREFIX_ACTION_VERSION
+
 # The kv_hints envelope (SGLang v0.5.22 managers/kv_hints.py:16-40). The protocol version is the one
-# of SGLang's own test (test/registered/unit/managers/test_io_struct.py:1171); ivsg.mock_prefix reads
-# the action type below.
+# of SGLang's own test (test/registered/unit/managers/test_io_struct.py:1171); the action's type and
+# version are ivsg's, which reads them.
 KV_HINTS_PROTOCOL_VERSION = "0.1"
-MOCK_PREFIX_ACTION_TYPE = "mock_prefix"
-MOCK_PREFIX_ACTION_VERSION = "1"
 
 # The workload keys that are RequestGenerator's length distributions, in its argument order.
 DISTRIBUTION_KEYS = ("prefill_dist", "decode_dist", "prefix_dist")

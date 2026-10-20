@@ -26,8 +26,8 @@ Three facts shape the whole outline:
 
 | Path | Purpose | Plan § | Lines |
 |---|---|---|---|
-| `ivsg/__init__.py` | plugin entry point: registers the hooks | 4 | 20 |
-| `ivsg/mock_prefix.py` | KV prefixes without compute, at admission | 5 | 110 |
+| `ivsg/__init__.py` | plugin entry point: registers the hooks | 4 | 20 (B2: 23) |
+| `ivsg/mock_prefix.py` | KV prefixes without compute, at admission | 5 | 110 (B2: 118) |
 | `ivsg/steplog.py` | one row per rank and iteration, device time, delayer decisions | 7.1 | 150 |
 | `ivsg/dispatch_log.py` | every load-balancer pick, in the DP controller | 7.4 | 40 |
 | `client/requests.py` | the request list, from thunderagent-replay's generator | 6.3 | 50 |
@@ -361,34 +361,30 @@ def register_hooks() -> None:
 
 **`mock_prefix.py`** (PLAN §5). Admission mode only. The later arrival
 mode adds one hook that calls the same `instantiate_mock_prefix`.
+*Implemented in B2 with one hook instead of three:* the prefix is
+inserted unlocked, and `add_one_req`'s own pin and admission lock protect
+it, so the two lock-release hooks of this outline are not needed (PLAN §5).
 ```python
+def write_log_record(record: dict) -> None:
+    """One JSON line in this rank's log; the first call opens it and writes the hooks record."""
+
 def mock_prefix_tokens(req: Req) -> int:
     """H from the request's kv_hints action "mock_prefix", 0 if it has none."""
 
-def instantiate_mock_prefix(req: Req, adder: PrefillAdder) -> bool:
+def instantiate_mock_prefix(req: Req, adder: PrefillAdder, prefix_tokens: int) -> bool:
     """If adder.rem_total_tokens >= H: allocate H KV slots (alloc_token_slots,
-    which evicts if needed), insert origin_input_ids[:H] into the radix tree
-    and lock the leaf, keeping the lock on the request. Returns whether the
-    prefix now exists."""
+    which evicts if needed), insert origin_input_ids[:H] into the radix tree,
+    unlocked, and re-match the request. Returns whether the prefix now exists."""
 
 def around_add_one_req(add_one_req, adder: PrefillAdder, req: Req,
                        has_chunked_req: bool, truncation_align_size: int | None) -> AddReqResult:
-    """AROUND PrefillAdder.add_one_req: instantiate once per request, re-match
-    it (init_next_round_input ran before this call), then admit as usual. If
-    the prefix cannot exist yet, turn the request away without admitting it,
-    so the prefix is never computed."""
-
-def after_commit_prefill_admission(result: None, adder: PrefillAdder, req: Req,
-                                   admission, mamba_gap_reserve: int) -> None:
-    """AFTER PrefillAdder._commit_prefill_admission: admission now locks the
-    path, so release the mock lock."""
-
-def after_release_aborted_request(result: None, scheduler: Scheduler, req: Req) -> None:
-    """AFTER Scheduler._release_aborted_request: release an aborted request's
-    mock lock, if it still holds one."""
+    """AROUND PrefillAdder.add_one_req: instantiate the prefix if the tree does
+    not hold it, then admit as usual. If it cannot exist yet, return NO_TOKEN
+    without admitting the request, so the prefix is never computed."""
 ```
-Log `mock_prefix/rank<r>.jsonl`: rid, prefix_tokens, start_ns, end_ns,
-outcome (`instantiated` or `turned_away`).
+Log `mock_prefix/rank<r>.jsonl`: a `hooks` record, then rid,
+prefix_tokens, start_ns, end_ns, outcome (`instantiated` or
+`turned_away`).
 
 **`steplog.py`** (PLAN §7.1). Under the overlap scheduler a batch's
 result is processed after the next batch has launched, so rows are keyed
@@ -686,9 +682,9 @@ def write_trace(trace: dict, path: Path) -> None:
 - the request list equals the simulator's own draw for the same
   arguments;
 - `build_server_command` against both platform files and all four loads;
-- mock-prefix gate and lock bookkeeping against fake adder, allocator
-  and tree objects: one instantiation per request, the lock released on
-  admission and on abort, a turned-away request never admitted;
+- mock-prefix gate against fake adder, allocator and tree objects: one
+  instantiation while the tree holds the prefix, again once evicted, no
+  lock taken by the plugin, a turned-away request never admitted (B2);
 - every hook target string resolves in the pinned SGLang source (runs
   where SGLang imports, else on the bring-up pod);
 - `iteration_table` on synthetic step logs (missing and IDLE rows);

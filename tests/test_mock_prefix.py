@@ -1,0 +1,206 @@
+"""ivsg.mock_prefix (PLAN §5) against fake SGLang objects: the budget gate, one instantiation while
+the tree holds the prefix, a turned-away request never admitted, no lock taken by the plugin (the
+fake tree has no lock method). CPU only, no SGLang needed; from the repository root:
+    PYTHONPATH=~/thunderagent-replay python3 -m unittest discover -s tests
+The hook's target and parameters are checked against the real SGLang where it imports (the pod).
+"""
+import enum
+import importlib
+import importlib.util
+import inspect
+import json
+import os
+import pkgutil
+import sys
+import tempfile
+import types
+import unittest
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from client import requests
+
+
+class FakeAddReqResult(enum.Enum):
+    CONTINUE = enum.auto()
+    NO_TOKEN = enum.auto()
+    OTHER = enum.auto()
+
+
+@dataclass
+class FakeRadixKey:
+    token_ids: list
+    extra_key: str | None = None
+    is_bigram: bool = False
+    limit: int | None = None
+    cache_salt: str | None = None
+
+
+@dataclass
+class FakeInsertParams:
+    key: FakeRadixKey
+    value: list
+
+
+class FakeTreeCache:
+    """Inserted prefixes (key token ids → slots) and a count of allocated slots. Requests share no
+    token (D10), so a request can only match a prefix inserted for itself."""
+
+    def __init__(self):
+        self.prefixes: dict[tuple, list] = {}
+        self.allocated_slots = 0
+
+    def insert(self, params: FakeInsertParams) -> None:
+        assert len(params.value) == len(params.key.token_ids)
+        self.prefixes[tuple(params.key.token_ids)] = params.value
+
+    def matched_tokens(self, token_ids: list, max_prefix_len: int) -> int:
+        """The longest held prefix of token_ids, at most max_prefix_len tokens."""
+        return max((len(p) for p in self.prefixes if len(p) <= max_prefix_len and tuple(token_ids[:len(p)]) == p),
+                   default=0)
+
+
+def fake_alloc_token_slots(tree_cache: FakeTreeCache, num_tokens: int) -> list:
+    tree_cache.allocated_slots += num_tokens
+    return list(range(num_tokens))
+
+
+class FakeReq:
+    """A waiting request with the client's kv_hints envelope (as Req.kv_hints holds it, attributes)."""
+
+    def __init__(self, rid: str, n_tokens: int, prefix_tokens: int | None, action_version: str = "1"):
+        self.rid, self.extra_key, self.cache_salt, self.prefix_len = rid, None, None, 0
+        self.origin_input_ids = list(range(n_tokens))   # one request per test, on a fresh tree
+        self.kv_hints = None
+        if prefix_tokens is not None:
+            hints = requests.mock_prefix_hints(rid, prefix_tokens)
+            hints["actions"][0]["action_version"] = action_version
+            self.kv_hints = SimpleNamespace(actions=[SimpleNamespace(**a) for a in hints["actions"]])
+
+    def init_next_round_input(self, tree_cache: FakeTreeCache) -> None:
+        """As match_kv_cache: the longest held prefix, at most the input length - 1."""
+        self.prefix_len = tree_cache.matched_tokens(self.origin_input_ids, len(self.origin_input_ids) - 1)
+
+
+def fake_module(name: str, **attributes) -> types.ModuleType:
+    module = types.ModuleType(name)
+    module.__dict__.update(attributes)
+    return module
+
+
+FAKE_SGLANG = {name: fake_module(name) for name in ("sglang", "sglang.srt", "sglang.srt.managers",
+                                                     "sglang.srt.mem_cache")}
+FAKE_SGLANG |= {
+    "sglang.srt.managers.schedule_policy": fake_module("schedule_policy", AddReqResult=FakeAddReqResult),
+    "sglang.srt.mem_cache.allocation": fake_module("allocation", alloc_token_slots=fake_alloc_token_slots),
+    "sglang.srt.mem_cache.base_prefix_cache": fake_module("base_prefix_cache", InsertParams=FakeInsertParams),
+    "sglang.srt.mem_cache.radix_cache": fake_module("radix_cache", RadixKey=FakeRadixKey),
+    "sglang.srt.runtime_context": fake_module("runtime_context",
+                                              get_parallel=lambda: SimpleNamespace(attn_dp_rank=2)),
+}
+with mock.patch.dict(sys.modules, FAKE_SGLANG):
+    sys.modules.pop("ivsg.mock_prefix", None)
+    mock_prefix = importlib.import_module("ivsg.mock_prefix")
+
+
+class AroundAddOneReqTest(unittest.TestCase):
+    def setUp(self):
+        self.log_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.log_dir.cleanup)
+        environment = mock.patch.dict(os.environ, {"IVSG_LOG_DIR": self.log_dir.name})
+        environment.start()
+        self.addCleanup(environment.stop)
+        mock_prefix._log_file = None
+        self.addCleanup(lambda: mock_prefix._log_file and mock_prefix._log_file.close())
+        self.tree = FakeTreeCache()
+        self.adder = SimpleNamespace(page_size=1, tree_cache=self.tree, rem_total_tokens=10 ** 6)
+        self.admissions = []                        # (request, its prefix_len) per add_one_req call
+        self.admission_result = FakeAddReqResult.CONTINUE
+
+    def add_one_req(self, adder, req, has_chunked_req, truncation_align_size):
+        assert adder is self.adder and has_chunked_req is False and truncation_align_size is None
+        self.admissions.append((req, req.prefix_len))
+        return self.admission_result
+
+    def walk_pass(self, req: FakeReq) -> FakeAddReqResult:
+        """One pass of the waiting-queue walk over req: match it, then call the hooked add_one_req."""
+        req.init_next_round_input(self.tree)
+        return mock_prefix.around_add_one_req(self.add_one_req, self.adder, req, has_chunked_req=False,
+                                              truncation_align_size=None)
+
+    def mock_prefix_records(self) -> list[dict]:
+        path = Path(self.log_dir.name) / "mock_prefix" / "rank2.jsonl"
+        hooks, *records = map(json.loads, path.read_text().splitlines())
+        self.assertEqual(hooks, {"record": "hooks", "rank": 2, "targets": [mock_prefix.ADD_ONE_REQ_TARGET]})
+        return records
+
+    def test_request_without_mock_prefix_is_untouched(self):
+        req = FakeReq("plain", 100, prefix_tokens=None)
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.CONTINUE)
+        self.assertEqual(self.admissions, [(req, 0)])
+        self.assertEqual(self.tree.allocated_slots, 0)
+        self.assertFalse((Path(self.log_dir.name) / "mock_prefix").exists())
+
+    def test_instantiated_then_admitted_as_a_cache_hit(self):
+        req = FakeReq("hit", 610, prefix_tokens=600)
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.CONTINUE)
+        self.assertEqual(self.admissions, [(req, 600)])
+        self.assertEqual(self.tree.allocated_slots, 600)
+        self.assertIn(tuple(req.origin_input_ids[:600]), self.tree.prefixes)
+        [record] = self.mock_prefix_records()
+        self.assertLessEqual(record.pop("start_ns"), record.pop("end_ns"))
+        self.assertEqual(record, {"record": "mock_prefix", "rid": "hit", "prefix_tokens": 600,
+                                  "outcome": "instantiated"})
+
+    def test_one_instantiation_while_the_tree_holds_the_prefix(self):
+        req = FakeReq("refused", 610, prefix_tokens=600)
+        self.admission_result = FakeAddReqResult.NO_TOKEN   # admission turns it away once
+        self.walk_pass(req)
+        self.admission_result = FakeAddReqResult.CONTINUE
+        self.walk_pass(req)
+        self.assertEqual(self.admissions, [(req, 600), (req, 600)])
+        self.assertEqual(self.tree.allocated_slots, 600)
+        self.assertEqual(len(self.mock_prefix_records()), 1)
+
+    def test_instantiated_again_once_evicted_or_partly_evicted(self):
+        req = FakeReq("evicted", 610, prefix_tokens=600)
+        self.walk_pass(req)
+        self.tree.prefixes = {tuple(req.origin_input_ids[:300]): list(range(300))}  # its tail evicted
+        self.walk_pass(req)
+        self.assertEqual(self.admissions, [(req, 600), (req, 600)])
+        self.assertEqual([r["outcome"] for r in self.mock_prefix_records()], ["instantiated"] * 2)
+
+    def test_turned_away_while_the_budget_cannot_hold_the_prefix(self):
+        req = FakeReq("waits", 610, prefix_tokens=600)
+        self.adder.rem_total_tokens = 599
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.NO_TOKEN)
+        self.assertEqual((self.admissions, self.tree.allocated_slots, self.tree.prefixes), ([], 0, {}))
+        self.adder.rem_total_tokens = 600
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.CONTINUE)
+        self.assertEqual(self.admissions, [(req, 600)])
+        self.assertEqual([r["outcome"] for r in self.mock_prefix_records()], ["turned_away", "instantiated"])
+
+    def test_prefix_rounded_down_to_the_page_size(self):
+        self.adder.page_size = 16
+        req = FakeReq("paged", 610, prefix_tokens=600)
+        self.walk_pass(req)
+        self.assertEqual(self.admissions, [(req, 592)])
+        self.assertEqual(self.mock_prefix_records()[0]["prefix_tokens"], 592)
+
+    def test_unknown_action_version_fails(self):
+        with self.assertRaises(AssertionError):
+            self.walk_pass(FakeReq("future", 610, prefix_tokens=600, action_version="2"))
+
+
+@unittest.skipUnless(importlib.util.find_spec("sglang"), "SGLang does not import here; runs on the pod")
+class HookTargetTest(unittest.TestCase):
+    def test_target_resolves_with_the_hooks_parameters(self):
+        target_parameters = list(inspect.signature(pkgutil.resolve_name(mock_prefix.ADD_ONE_REQ_TARGET)).parameters)
+        hook_parameters = list(inspect.signature(mock_prefix.around_add_one_req).parameters)
+        self.assertEqual(target_parameters[1:], hook_parameters[2:])   # after (self) and (original, self)
+
+
+if __name__ == "__main__":
+    unittest.main()

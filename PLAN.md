@@ -234,9 +234,12 @@ That is the simulator's Sarathi rule (budget includes decodes,
 `policies/sarathi_greedy_policy.py`). Decodes join only if a prefill
 batch formed and `check_decode_mem()` passes; otherwise they sit out the
 step (`scheduler.py:4252-4285`). Differences from the simulator's
-SarathiServe that the comparison must carry *(assumed, check in B2)*: SGLang
+SarathiServe that the comparison must carry (checked in B2): SGLang
 holds one partially prefilled request per rank at a time; the simulator
-gives a chunk to every ongoing prefill.
+gives a chunk to every ongoing prefill. Each pass continues the rank's
+single `chunked_req` first (`scheduler.py:4053-4061`); a new request is
+cut into a chunk only from the pass's remaining budget, and adopting it
+asserts that no other is pending (`:4200-4203`).
 
 - `--chunked-prefill-size` is divided by the attention-DP size: **2048 →
   512 per rank** (`parallel_hook.py:315-324`).
@@ -338,23 +341,30 @@ existing no-compute paths do not fit either *(source)*:
   each request (`scheduler.py:4146-4150`). It allocates H KV slots
   (`alloc` is a free-list slice, no kernel), inserts `ids[:H] → slots`
   into the radix tree (`UnifiedRadixCache.insert`,
-  `mem_cache/unified_radix_cache.py:614-640`) and locks the leaf
-  (`tree_cache.lock`). The walk matched the request against the tree
-  just before this call (`Req.init_next_round_input`,
-  `scheduler.py:4136`), so the hook re-matches it; admission then sees
-  an H-token hit and charges only `n_prefill + max_new`
-  (`schedule_policy.py:1346-1372`). The insert page-aligns its key, so
-  H is rounded to the page size (1 here). The mock lock is released
-  right after admission locks the path (AFTER
-  `_commit_prefill_admission`, `:1586-1607`), and on the abort paths
-  (AFTER `Scheduler._release_aborted_request`, `scheduler.py:3418-3423`).
-  A request that admission turns away keeps its mock until a later pass.
+  `mem_cache/unified_radix_cache.py:614-640`), unlocked. The walk
+  matched the request against the tree just before this call
+  (`Req.init_next_round_input`, `scheduler.py:4136`), so the hook
+  re-matches it; admission then sees an H-token hit and charges only
+  `n_prefill + max_new` (`schedule_policy.py:1346-1372`). H is rounded
+  down to the page size (1 here).
+- **No lock of its own** (B2, simpler than the B0 outline's lock
+  bookkeeping). `add_one_req` pins `req.last_node` while it selects the
+  admission (`schedule_policy.py:1372`) and, on admission, locks it for
+  the request (`:1591`), so the inserted prefix is protected from the
+  insert to the request's end, and no abort path needs a hook. A
+  request that admission turns away leaves its prefix in the tree as an
+  ordinary evictable entry, which the budget counts as free, as the
+  simulator charges no memory before admission. The next pass matches
+  it again, or instantiates it again if it was evicted meanwhile (one
+  more log record). The insert frees the slots of any part the tree
+  still holds (`unified_tree_core.py:1333-1350`).
 - **Gate.** Instantiate only if `adder.rem_total_tokens ≥ H`: available
   + evictable − the adder's reserve for running and already admitted
-  requests (`memory_budget.total_offset`, `prefill_budget.py:62-100`).
-  Otherwise the hook turns the request away without calling admission,
-  so it waits as it would anyway and never falls back to computing the
-  prefix.
+  requests (`memory_budget.total_offset`, `prefill_budget.py:62-102`,
+  computed live, so admission sees the new slots). Otherwise the hook
+  returns `NO_TOKEN` without calling admission: the walk stops as on any
+  memory shortage (`scheduler.py:4155-4176`), and the request waits and
+  never falls back to computing the prefix.
 - **Mode switch, for the later policy.** Admission, just in time, is the
   mode for now (D3, decided). A later version will make prefixes
   evictable cache entries: inserted unlocked at arrival (hook on
@@ -372,7 +382,7 @@ existing no-compute paths do not fit either *(source)*:
   by every chunk and decode. After the request finishes it becomes
   evictable. The request-to-token row is written at schedule time by the
   same Triton kernel as for any real cache hit.
-- **What is excluded.** The hook's CPU time: alloc + insert + lock, one
+- **What is excluded.** The hook's CPU time: alloc + insert + re-match, one
   ~1 MB device-to-device clone of the indices, under 1 ms *(estimate)*.
   It is timed with the host monotonic clock and logged with that time,
   which places it before the rank's next launch, so any iteration it
@@ -384,8 +394,6 @@ existing no-compute paths do not fit either *(source)*:
   to an exact balance (§4), so neither KV contents nor token ids change
   the MoE load.
 - **Risks:**
-  - a lock leak on an unlisted abort path (the tree sanity check catches
-    locks held when idle);
   - a reserve that is too small causing retraction;
   - internal API drift (UnifiedRadixCache and TreeCore). The plugin pins
     v0.5.22.
@@ -1009,7 +1017,15 @@ values.
   - the PrefillDelayer recheck and the semantic gaps (§6.3) led to D15,
     decided the same day.
 - **B2** `ivsg.mock_prefix` + unit tests of the gate and lock bookkeeping
-  against fakes.
+  against fakes. **Done 2026-10-20:**
+  - `ivsg/__init__.py` (entry point, the action names the client
+    imports), `ivsg/mock_prefix.py` (one AROUND hook, no lock of its
+    own, §5), `pyproject.toml` (the `sglang.srt.plugins` entry point);
+  - `tests/test_mock_prefix.py`: 7 tests against fake SGLang modules;
+    the hook-target test runs where SGLang imports (the pod). Every
+    SGLang name and signature the plugin uses was checked against the
+    pinned source;
+  - §4's one-partial-prefill claim checked.
 - **B3** `ivsg.steplog`.
 - **B4** `client/inject.py`, `client/replay.py`.
 - **B5** `analysis/` + tests on synthetic traces and logs.
