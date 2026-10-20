@@ -339,7 +339,8 @@ These are starting patterns: the PF6 census on the pod lists every
 kernel name and fixes them before any measurement. GEMMs cannot be told
 apart by name, so `traces.py` classes them by position in the layer:
 before the MoE gather they are attention projections, and right after
-it the router.
+it the router, which counts as MoE compute: it runs on the gathered
+tokens (PLAN §4).
 
 ## ivsg/: the SGLang plugins
 
@@ -632,8 +633,8 @@ def split_iterations(kernels: list[dict], forward_cts: list[int]) -> dict[int, l
     """Kernels per iteration, delimited by each iteration's first kernel, matched in order."""
 def iteration_costs(kernels_by_rank: dict[int, list[dict]],
                     kernel_classes: list[tuple[str, re.Pattern]]) -> dict:
-    """Per rank: worker cost A_w and time per kernel group; the MoE phase M; per
-    collective, wait and transfer (PLAN §7.2)."""
+    """Per rank: worker cost A_w and time per kernel group; the transfer phase X and the
+    MoE phase M; per collective, wait and transfer (PLAN §6.5, §7.2)."""
 def reduce_rolling_traces(trace_dir: Path, run_dir: Path, output_path: Path) -> None:
     """Pod side: rolling-window traces → one row per iteration and rank, then delete the
     raw files (PLAN §7.4)."""
@@ -654,9 +655,10 @@ def fit_moe_staircase_width(scan_rows: list[dict], width_candidates: range) -> d
 def fit_moe_law(iterations: list[dict], moe_staircase_width: int, n_workers: int) -> dict:
     """moe_intercept, moe_per_token of the MoE expert compute M_i with the scan's width, in the
     simulator's single-GPU convention (x n_workers); the residuals at the cells' Σ."""
-def transfer_and_router_law(iterations: list[dict]) -> dict:
-    """Per rank, transfer and router time against its own tokens n_w and against Σ (the I
-    cells separate them): which law holds, before gamma absorbs them (PLAN §6.5)."""
+def fit_ep_transfer_law(iterations: list[dict]) -> dict:
+    """ep_transfer_intercept, ep_transfer_per_token from the transfer phase X_i against Σ; and
+    the check that transfer and router times are equal across the ranks of an I iteration
+    (PLAN §6.5)."""
 def coupling_residuals(iterations: list[dict], constants: dict) -> dict:
     """The four coupling terms of PLAN §6.5 (a)-(d)."""
 def holdout_errors(iterations: list[dict], constants: dict) -> dict:
@@ -734,7 +736,7 @@ def write_trace(trace: dict, path: Path) -> None:
 ## thunderagent-replay changes (~100 lines)
 
 Landed on thunderagent-replay main on 2026-10-20, after the user's
-edits (2ec3f46, ca97df7, fabbb77, 8152ccd, bf39439).
+edits (2ec3f46, ca97df7, fabbb77, 8152ccd, bf39439, e146515).
 - **`--lb sglang_total_tokens`** (~70 lines): the rule of
   `LB_TOTAL_TOKENS_VS_SGLANG.md`. `LoadBalancer.assign` picks each
   request from the latest snapshot published before its arrival_time,
@@ -749,6 +751,10 @@ edits (2ec3f46, ca97df7, fabbb77, 8152ccd, bf39439).
 - **MoE staircase** (user, 2026-10-20): `moe_floor` becomes
   `moe_intercept`, added rather than maxed, and `moe_staircase_width`
   joins: `moe = (moe_intercept + moe_per_token · ⌈Σ / w⌉ · w) / W`.
+- **EP transfer** (user, 2026-10-20): `ep_transfer_intercept +
+  ep_transfer_per_token · Σ`, once per iteration outside the max over
+  workers, for a gathered dispatch; `StepLog.ep_transfer`,
+  `steps.ep_transfer`, and its share in the report.
 - **`steps.host`** (~30 lines): optional in the trace; `visualize.Trace`
   takes `dt = attn_max + moe + host`, and the views that add
   `attn_max + moe` directly (timeline_focus, attention_slack, memory,

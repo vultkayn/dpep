@@ -63,13 +63,16 @@ cluster with one barrier per iteration:
 per-worker `gamma · tokens_w`, a per-worker floor that is
 `floor_prefill` only on workers whose batch holds a prefill chunk, and
 zero cost for an empty worker (`simulator.py:101-156, 562-569`; line
-numbers in this plan are at thunderagent-replay `34c1868`). Two
+numbers in this plan are at thunderagent-replay `34c1868`). Three
 changes of 2026-10-20 (user; thunderagent-replay main `8152ccd`,
-`bf39439`) replace the per-worker floors with one cost per iteration,
-and the MoE roofline with an intercept plus a per-token staircase:
+`bf39439`, `e146515`) replace the per-worker floors with one cost per
+iteration, replace the MoE roofline with an intercept plus a per-token
+staircase, and add gathered EP's transfers as a per-iteration term:
 `step = latency (+ latency_prefill if any worker prefills) + max_w
-attention_w + (moe_intercept + moe_per_token · ⌈Σ / w⌉ · w) / W`, w
-being `moe_staircase_width` (1: no steps). Its
+attention_w + ep_transfer(Σ) + (moe_intercept + moe_per_token ·
+⌈Σ / w⌉ · w) / W`, where `ep_transfer(Σ) = ep_transfer_intercept +
+ep_transfer_per_token · Σ` and w is `moe_staircase_width` (1: no
+steps). Its
 attention constants come from Qwen3.5-9B on one GPU; its MoE and
 communication constants are guesses; its replayed workload is agent_70k
 (Poisson arrivals; i.i.d. cached `prefix`, uncached `n_prefill`,
@@ -198,6 +201,20 @@ and runs its **32 local experts over all gathered tokens**
   `layers/moe/utils.py:754-772`).
 - MAX_LEN pad rows run through the MoE unless
   `SGLANG_OPT_MASK_DP_PAD_MOE` (`standard.py:43, 232-233`).
+- **What scales with what** (checked 2026-10-20). Every rank's gather
+  buffer holds all ranks' rows: Σ under SUM_LEN, W · max under MAX_LEN
+  (`model_executor/forward_batch_info.py:1724-1733`; the all-reduce
+  `layers/dp_attention.py:616-665`, the all-gather `:668-686`). The
+  combine is one `ncclReduce` per rank's slice, grouped, and every rank
+  takes part in all of them (`distributed/parallel_state.py:1261-1295`,
+  `distributed/device_communicators/pynccl.py:254-273`). The router
+  (gate and top-k) runs on the gathered rows: with `a2a none` the MoE
+  input is not scattered across DP ranks (`models/qwen3_moe.py:335-347`,
+  `layers/moe/utils.py:745-751`). The transfers and the router therefore
+  cost the same on every rank and scale with the system's tokens, not
+  with the rank's own. The simulator charges the transfers as
+  `ep_transfer`, once per iteration outside the max over ranks, and
+  counts the router in `moe` (user, 2026-10-20).
 
 **Balanced routing (user, 2026-10-19): `SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1`.**
 After the router and top-k, one fused Triton kernel overwrites every
@@ -732,19 +749,24 @@ meter runs.
 ### 6.5 Deriving the simulator's constants
 
 **What is measured.** From each profiled iteration i (§7.2), per rank w:
-- the **worker cost** `A_{w,i}`: everything the rank does outside the
-  MoE compute. Per layer, it runs from the layer's first kernel to the
-  start of its MoE gather, plus the transfer part (xfer, §7.2) of the
-  gather and of the combine; it is summed over the 48 layers, plus
-  embedding, LM head and sampling;
-- the **MoE phase** `M_i` = Σ_ℓ (combine start − gather end): the MoE
-  expert compute, from the end of the dispatch sync to the start of the
-  combine, common to all ranks (user, 2026-10-20);
+- the **worker cost** `A_{w,i}`: the rank's own work. Per layer, it
+  runs from the layer's first kernel to the start of its MoE gather; it
+  is summed over the 48 layers, plus embedding, LM head (D13) and
+  sampling. The transfers and the router are not in it: they cost the
+  same on every rank (§4);
+- the **transfer phase** `X_i` = Σ_ℓ (the transfer part of the gather
+  + that of the combine, xfer of §7.2, waits excluded), common to all
+  ranks;
+- the **MoE phase** `M_i` = Σ_ℓ (combine start − gather end): the
+  router, top-k and expert compute on the gathered tokens, from the end
+  of the dispatch to the start of the combine, common to all ranks
+  (user, 2026-10-20);
 - the **wait** `max_w' A_{w',i} − A_{w,i}`.
 
-Closure check per iteration: `max_w A_{w,i} + M_i + wait at the combine
-+ host_i` must equal the measured launch-to-launch time. The simulator's
-step is `latency (+ latency_prefill) + max_w cost_w + moe`: the fit
+Closure check per iteration: `max_w A_{w,i} + X_i + M_i + host_i`, plus
+any wait at the combine (reported), must equal the measured
+launch-to-launch time. The simulator's step is `latency
+(+ latency_prefill) + max_w cost_w + ep_transfer(Σ) + moe(Σ)`: the fit
 splits `max_w A_{w,i}` into the iteration's fixed latency, the intercept
 every rank pays, and the per-rank cost. Plain iterations only give the
 step time; they check that profiling changed nothing (PF7).
@@ -762,6 +784,7 @@ records which ran.
 | gamma, alpha | chunk worker: alpha · C(C+1)/2 + beta · C · H + gamma · (C + N) + its decodes | H = 0: I at C ∈ {16, 128, 256, 504} and L at C ∈ {1024, 2040, 4088}; rank 0's A minus its decodes' part (known from D) | A' as above, jointly over I and L |
 | beta | per (new, cached) token pair | I at H ∈ {32K, 128K} × C ∈ {128, 504}; I-alone; L at H = 128K | slope of A' in C · H |
 | moe_intercept, moe_per_token, moe_staircase_width | MoE expert compute: (moe_intercept + moe_per_token · ⌈Σ / w⌉ · w) / W, w = moe_staircase_width (user, 2026-10-20) | w: the staircase scan (below); the other two: M_i over all cells, Σ = 8 … 128 (D), ~536 (I), ~2,050 (S), up to ~4,100 (L), w fixed | least squares on relative error, w by trying each candidate on the scan; intercept and slope × W = 4 for the simulator's single-GPU-equivalent convention, w as is (Σ is the cluster's total) |
+| ep_transfer_intercept, ep_transfer_per_token | gathered EP's dispatch and combine transfers: ep_transfer_intercept + ep_transfer_per_token · Σ, once per iteration, outside the max (user, 2026-10-20; §4) | X_i over all cells, Σ = 8 … ~4,100; checked against PF2's link law at the same message sizes | least squares on relative error; not × W: every rank moves all Σ tokens |
 | memory_capacity | KV tokens per worker | configuration | the platform's pinned pool (D6) |
 | attn_scale | | | 1: the constants are measured on this model |
 
@@ -773,7 +796,7 @@ records which ran.
   per realised graph mode, since L's chunks above 2048 per rank always
   run eager.
 - **The MoE staircase** (user, 2026-10-20; how it is measured: D16,
-  proposed). The expert GEMMs run in tiles: `moe_align_block_size` pads
+  decided). The expert GEMMs run in tiles: `moe_align_block_size` pads
   each expert's tokens to a multiple of the tuned config's
   BLOCK_SIZE_M. Under round-robin routing each of the 128 experts gets
   Σ · 8 / 128 = Σ / 16 tokens (§4), so the time rises in steps of
@@ -796,24 +819,28 @@ records which ran.
   differs from the chunk-fitted alpha, the difference is a per-request
   decode cost. It is reported as a proposed constant `delta_decode`. The
   9B fit found 0.086 ms and dropped it (`fit_costs.py:19`).
-- **gamma carries the dispatch and combine transfers** (user,
-  2026-10-20). moe is the expert compute only, so the transfer time
-  (xfer, §7.2) is part of each rank's A, with the attention projections
-  and the router. `rtx6000_8w.yaml` put a guessed 0.0018 ms/token into
-  gamma for it. The transfer time is also reported on its own, for C4.
-- **Check, before gamma absorbs them: per-rank tokens or Σ?** Under D9
-  (`--moe-a2a-backend none`, gathered EP, §4) the gather is an
-  all-reduce of a Σ-row buffer (an all_gather padded to W · max under
-  MAX_LEN), the combine a reduce-scatter of Σ rows, and the router runs
-  after the gather on all Σ tokens (inside M_i's interval as defined
-  above, unless its kernel class moves it to A). Their cost may then
-  scale with Σ, the same on every rank, rather than with the rank's own
-  tokens n_w as `gamma · n_w` assumes. The fit regresses each rank's
-  transfer and router time on n_w and on Σ; the I cells separate the
-  two (rank 0 holds C + 8 tokens, the others 8, all see Σ = C + 32). It
-  reports which law holds; a Σ law is a per-iteration term, outside the
-  max over ranks, to be agreed with the user before it enters the
-  simulator.
+- **The transfers are `ep_transfer`, the router is MoE** (user,
+  2026-10-20, after §4's source check). Both scale with Σ on every
+  rank, so they sit outside the max over ranks, and gamma keeps only
+  each rank's own linear work (projections, norms, LM head).
+  `rtx6000_8w.yaml`'s guessed 0.0018 ms/token of all-to-all in gamma
+  belongs to an all-to-all dispatch, not to this deployment. The I cells
+  check the source reading on the hardware: rank 0 holds C + 8 tokens
+  and the others 8, so a transfer or router time that differs between
+  the ranks of one iteration reveals a per-rank part, which then
+  returns to gamma. MAX_LEN iterations move W · max rows instead of Σ:
+  coupling term (d) covers the transfers as well as the MoE. The
+  transfer time is also reported on its own, for C4.
+- **Its contribution** *(estimate, until PF2 measures the links)*. Per
+  layer and rank, the SUM_LEN all-reduce moves 2 (W − 1) / W = 1.5
+  times the Σ × 4 KiB buffer, and the combine about one more: ~2.4 ×
+  4 KiB × 48 layers ≈ 0.47 MB per token per iteration. At ~25 GB/s of
+  bus bandwidth over PCIe (P1) that is ~0.019 ms per token: ~10 ms per
+  iteration at Σ = 512 and ~40 ms at Σ = 2,050 (S), plus the latency of
+  96 collectives in the intercept. NVLink (P2) should be about 10×
+  lower. On P1 the transfers may therefore rival the MoE compute. The
+  simulator reports their total and share of time next to MoE's
+  (`EP transfer share`).
 - **Coupling terms the simulator lacks.** Each is measured as a residual
   of the fitted law, and proposed as an extension only if it is not
   negligible:
@@ -891,6 +918,7 @@ unserved_tokens, requests_in_system, arrivals, load_balance.
 | steps.start | cluster iteration launch (step log), ms from the first arrival |
 | steps.attn_max, attn_mean | max and mean over ranks of the worker cost A_w (traces, §6.5) |
 | steps.moe | M_i (traces) |
+| steps.ep_transfer | X_i (traces): the transfer parts of the gathers and combines |
 | steps.latency | **modelled**: the fitted latency (+ latency_prefill in a chunk iteration), taken out of every rank's A_w, so that attn_max and workers.cost are the simulator's per-worker cost |
 | steps.prefill_tokens, decode_tokens | step log |
 | workers.cost | A_w per rank (traces) |
@@ -899,7 +927,7 @@ unserved_tokens, requests_in_system, arrivals, load_balance.
 | workers.prefill_share | **modelled**: the fitted constants applied to the logged batch. A mixed batch's attention is one kernel, so the split cannot be measured |
 | workers.decision | prefill-delayer runs only (the plugin logs its decision), else null |
 | requests.* | client timestamps + meta_info: arrival, admit (first scheduled iteration), first_token, completion, lengths, worker = dp_rank; lb_* from the plugin's hook on the DP controller's `DPBudget.dispatch`: every rank's tokens and requests at the pick, and the winner |
-| steps.host *(new)* | launch-to-launch − (latency + attn_max + moe): host and sync time the overlap scheduler leaves exposed. visualize.py takes dt = latency + attn_max + moe; a backward-compatible change in thunderagent-replay adds host when the field is present |
+| steps.host *(new)* | launch-to-launch − (latency + attn_max + ep_transfer + moe): host and sync time the overlap scheduler leaves exposed. visualize.py takes dt = latency + attn_max + ep_transfer + moe + host; a backward-compatible change in thunderagent-replay adds host when the field is present |
 
 **workers.cost needs a trace of every iteration.** Replay iterations are
 therefore traced continuously, GPU kernels only (no CPU ops, stacks or
@@ -1177,10 +1205,11 @@ first engine contact is the bring-up pod.
   **Recommended:** (b) now, since it is a config value; the Sarathi
   reservation as a thunderagent-replay change before C3; (c) only if
   C3 shows preemptions.
-- **D16 measuring the MoE staircase: PROPOSED, open.** The law is the
+- **D16 measuring the MoE staircase: DECIDED as recommended** (user,
+  2026-10-20: the one-GPU scan). The law is the
   user's (2026-10-20): `moe_intercept + moe_per_token · ⌈Σ / w⌉ · w`,
   divided by W, measured during the validation and written into the
-  cost file. **Recommended:** the one-GPU kernel scan after PF3 (§6.5;
+  cost file. **Decided:** the one-GPU kernel scan after PF3 (§6.5;
   ~2 min, no engine) gives the width, and the cells' M_i give the
   intercept and the slope. The alternative is an in-system cell that
   scans Σ every 16-64 tokens with traced injections. It sees the whole
