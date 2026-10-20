@@ -1,0 +1,10 @@
+# P2: what differs from platform_rtx6000.yaml (PLAN §3, §6.1).
+name: a100
+gpu: A100-SXM4-80GB             # PF1 checks the SKU
+gpu_count: 4
+interconnect: nvlink            # PF1 checks the topology matches
+cache_dir: /workspace/cache/sm_80    # every JIT cache and the tuned MoE config (PLAN §6.1)
+kv_pool_tokens: 524288          # KV tokens per rank: 512K, shared by the three replay loads (D6, PLAN §3)
+mem_fraction_static: null       # written by PF4: the fraction that holds kv_pool_tokens
+replay_rates: [nominal]         # names from replay.yaml rate_fractions (D5)
+probe_requests_in_system: 48    # about twice what the pool holds: ~6 resident per rank x 4 ranks x 2 (PLAN §6.3, estimate)

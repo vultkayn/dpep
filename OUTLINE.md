@@ -227,7 +227,7 @@ workload:   # thunderagent-replay distribution strings (tokens), from workloads/
   prefill_dist: lognormal:mu=7.42,sigma=1.07                  # n_prefill, the new tokens
   decode_dist: loglognormal:mu=1.854,sigma=0.174,hi=8192      # n_decode; the file's hi=65536 capped at 8192 (D4)
   prefix_dist: lognormal:mu=11.156,sigma=0.483,hi=200000      # the cached prefix, made a mock prefix; capped (D4)
-  decode_estimate: mean     # what the simulator assumes per request (~1,430 tokens), as its default
+  decode_estimate: mean     # what the simulator assumes per request: 1,207 tokens with hi=8192, as its default (D15)
 requests_per_run: 300       # 300-400 (D5); 300 keeps a run near 15-20 min at the nominal rate (PLAN §6.4, estimate)
 seed: 42                    # arrivals and lengths; the simulator's default seed
 warmup_fraction: 0.1        # first 10 % of arrivals, by count, not measured (as the simulator)

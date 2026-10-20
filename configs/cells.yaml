@@ -1,0 +1,86 @@
+# The eight controlled cells of PLAN §6.2 (D1): 27 configurations.
+# A population maps a rank (or `all`) to [decodes, context_tokens]: each decode is a request with a
+# mock prefix of context_tokens - 1 tokens and 1 new token, so it starts decoding at once.
+# An injection is [rank, history_tokens, chunk_tokens]: one request with a mock prefix of
+# history_tokens and chunk_tokens new tokens, max_new_tokens 1. Every injection fits one chunk:
+# chunk_tokens <= per-rank budget - decodes on that rank, i.e. 504 = 512 - 8 on `sarathi` and
+# 4088 = 4096 - 8 on `large_chunk`.
+decode_steps_between_injections: 10   # pure decode steps between injections; they double as baselines (PLAN §6.2)
+population_settle_steps: 10           # steps discarded after a population is admitted
+profiled_window_iterations: 12        # traced iterations around each profiled injection (PLAN §6.2)
+population_max_new_tokens: 1024       # outlasts any configuration (<= ~120 iterations); the population is aborted
+                                      # at the end. SGLang reserves it per running request, so keep it modest.
+cells:
+  - name: D                 # decode law: N and the KV sum vary independently (PLAN §6.5)
+    load: sarathi
+    plain_steps: 50         # decode-only cells count steps, not repeats
+    profiled_steps: 20
+    configs:
+      - population: {all: [2, 65536]}
+      - population: {all: [8, 16384]}
+      - population: {all: [8, 49152]}
+      - population: {all: [32, 8192]}
+  - name: D-skew            # hold-out: the max law under KV skew (H6)
+    load: sarathi
+    plain_steps: 50
+    profiled_steps: 20
+    configs:
+      - population: {0: [8, 49152], 1: [8, 16384], 2: [8, 16384], 3: [8, 16384]}
+  - name: D-idle            # the cost of an empty rank, which the simulator charges 0
+    load: sarathi
+    plain_steps: 50
+    profiled_steps: 20
+    configs:
+      - population: {0: [8, 16384]}
+  - name: I                 # one rank chunks: floor_prefill, gamma, alpha, beta; coupling (H2, H5)
+    load: sarathi
+    plain_repeats: 5        # injection cells count repeats
+    profiled_repeats: 2
+    configs:
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 16]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 128]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 256]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 504]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 32768, 128]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 32768, 504]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 131072, 128]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 131072, 504]]}
+  - name: I-alone           # a chunk with no decodes anywhere; eager by construction (PLAN §4)
+    load: sarathi
+    plain_repeats: 5
+    profiled_repeats: 2
+    configs:
+      - {population: {}, injections: [[0, 0, 504]]}
+      - {population: {}, injections: [[0, 32768, 504]]}
+      - {population: {}, injections: [[0, 131072, 504]]}
+  - name: S                 # hold-out: every rank chunks in the same iteration, max vs sum (H4)
+    load: sarathi
+    plain_repeats: 5
+    profiled_repeats: 2
+    configs:
+      - population: {all: [8, 16384]}
+        injections: [[0, 32768, 504], [1, 32768, 504], [2, 32768, 504], [3, 32768, 504]]
+  - name: I-split           # hold-out: a prefill-only rank next to decoding ranks
+    load: sarathi
+    plain_repeats: 5
+    profiled_repeats: 2
+    configs:
+      - {population: {1: [8, 16384], 2: [8, 16384], 3: [8, 16384]}, injections: [[0, 131072, 504]]}
+  - name: L                 # large chunks, mandatory: alpha from the C^2 term (user; PLAN §6.5)
+    load: large_chunk
+    plain_repeats: 3
+    profiled_repeats: 1
+    configs:
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 1024]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 2040]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 4088]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 131072, 1024]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 131072, 2040]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 131072, 4088]]}
+  - name: I-split-large     # I-split at L's middle chunk size, the baseline's chunk iteration
+    load: large_chunk
+    plain_repeats: 5
+    profiled_repeats: 2
+    configs:
+      - {population: {1: [8, 16384], 2: [8, 16384], 3: [8, 16384]}, injections: [[0, 0, 2040]]}
+      - {population: {1: [8, 16384], 2: [8, 16384], 3: [8, 16384]}, injections: [[0, 131072, 2040]]}

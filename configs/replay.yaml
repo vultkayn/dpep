@@ -1,0 +1,40 @@
+# Workload, policies, rates and probe of the agent_70k replay (PLAN §6.3).
+
+workload:   # thunderagent-replay distribution strings (tokens), from workloads/agent_70k.yaml with the D4 caps
+  prefill_dist: lognormal:mu=7.42,sigma=1.07                  # n_prefill, the new tokens
+  decode_dist: loglognormal:mu=1.854,sigma=0.174,hi=8192      # n_decode; the file's hi=65536 capped at 8192 (D4)
+  prefix_dist: lognormal:mu=11.156,sigma=0.483,hi=200000      # the cached prefix, made a mock prefix; capped (D4)
+  decode_estimate: mean     # what the simulator assumes per request: 1,207 tokens with hi=8192, as its default (D15)
+requests_per_run: 300       # 300-400 (D5); 300 keeps a run near 15-20 min at the nominal rate (PLAN §6.4, estimate)
+seed: 42                    # arrivals and lengths; the simulator's default seed
+warmup_fraction: 0.1        # first 10 % of arrivals, by count, not measured (as the simulator)
+cooldown_fraction: 0.1      # last 10 %
+rate_fractions: {nominal: 0.60, high: 0.85}   # of the lowest measured ceiling (D5)
+
+ceiling_probe:              # closed loop on each policy's load, before any replay (D5, PLAN §6.3)
+  seed: 43                  # its own request draw
+  warmup_s: 180             # skipped: early completions are the short requests (estimate)
+  window_s: 300             # ~150 completions at ~0.5 req/s (estimate)
+  batch_count: 10           # batch means over the window: 30-s batches
+  confidence: 0.90          # rates use the lower end of this interval
+
+simulated_ceiling_rate_per_ms: 2.0e-3   # about 4x the estimated ceiling (~5e-4 req/ms), so the run saturates
+simulated_ceiling_requests: 1000
+simulator_load_balancer: sglang_total_tokens   # SGLang's rule (PLAN §6.3)
+simulator_reference_load_balancer: total_tokens  # also run: the simulator's idealized rule, to show the difference
+
+policies:   # engine load and simulator counterpart (PLAN §6.3 table)
+  baseline:
+    load: baseline
+    simulator_args: [--policy, default, --chunk-sizes, "2048", --max-num-batched-tokens, "2048",
+                     --no-local-mixed, --global-mixed, --prefill-priority,
+                     --max-batch-size, "128", --no-preemption]
+  prefill_delayer:
+    load: prefill_delayer
+    simulator_args: [--policy, prefill-delayer, --chunk-sizes, "2048", --max-num-batched-tokens, "2048",
+                     --no-local-mixed, --global-mixed, --prefill-priority,
+                     --max-batch-size, "128", --no-preemption,
+                     --max-delay-passes, "30", --token-usage-low-watermark, "0", --queue-min-ratio, "0"]
+  sarathi:
+    load: sarathi
+    simulator_args: [--policy, sarathi, --token-budget, "512", --max-batch-size, "128"]

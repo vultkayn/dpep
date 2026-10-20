@@ -1,9 +1,10 @@
 # Interference validation: chunked prefill across DP-attention ranks under EP
 
-**Status: PLAN, draft for discussion, 2026-10-19.** Nothing is implemented
-or run. Decided with the user on 2026-10-19 (§11):
+**Status: PLAN, 2026-10-19; B1 implemented 2026-10-20 (§10.3).** Nothing
+has run on a GPU yet. Decided with the user on 2026-10-19 (§11):
 - D1-D14: every decision of §11, including the controlled cells of
   §6.2, the mandatory cell L, the replay grid and the KV pools.
+- D15 (the simulator's decode reservation, found in B1) is open.
 
 The replay rates are set on the pod: they start from the simulator and
 are revised from each policy's measured ceiling before the long runs
@@ -609,25 +610,80 @@ All three also get:
   - a rank's chunk-prefilling request counts only the KV allocated so
     far;
   - a snapshot still counts the requests that the batch it closes
-    finished.
+    finished;
+  - *(source, found in B1)* a decoding rank publishes too when another
+    rank extends: DP attention then converts its decodes to a 1-token
+    extend (`managers/scheduler_components/dp_attn.py:729-759`,
+    `schedule_batch.py:3225`), unless a rank is idle or the prefill CUDA
+    graphs cannot replay. The method assumes the conversion whenever no
+    rank is idle; the step log's `forward_mode` per rank checks it.
 
 The new method, like the `steps.host` field of §7.4, is a change in
 thunderagent-replay. The simulator's existing `total_tokens` (expected
 final context, read live) is also run and reported, to show what the
-difference in definition changes.
+difference in definition changes. **Both are implemented (B1,
+2026-10-20) on thunderagent-replay's branch `worktree-sglang-total-tokens`
+(1445c9d, 0af493f), not merged:** they wait for the user's uncommitted
+edits to `simulator.py` and `visualize.py`, with which a test merge is
+clean.
 
 - **The PrefillDelayer copy is still current.** The simulator's version
   was copied from sglang@2f5c9ac. Between 2f5c9ac and v0.5.22,
   `managers/prefill_delayer.py` changed only in plumbing and in the
   queue trigger's `max_delay_ms` timeout, which ranks now agree on. The
-  queue trigger is off here, so the algorithm is the same (to recheck
-  in B1).
-- **Known semantic gaps to carry into C3** *(assumed, to check in B1)*:
-  - SGLang keeps one partially prefilled request per rank, while the
-    simulator's default packs prefills FIFO and its Sarathi gives a
-    chunk to every ongoing prefill;
-  - SGLang reserves decode memory through `new_token_ratio`, while the
-    simulator reserves each request's expected final KV.
+  queue trigger is off here, so the algorithm is the same. *Rechecked in
+  B1 (2026-10-20, source):* five commits touch the file, and none
+  changes a decision with the watermark and the queue trigger off; the
+  call sites and the flag defaults are unchanged; the port matches
+  v0.5.22, the user's uncommitted edits to it included (they only record
+  decision codes).
+- **Semantic gaps to carry into C3** *(source, checked in B1 on
+  2026-10-20)*:
+  - **Prefill batch shape: not a gap.** SGLang continues its chunked
+    request first, then admits whole requests in FIFO order and cuts the
+    last one into the next chunked request (`schedule_policy.py`
+    `add_chunked_req`, `add_one_req`; `scheduler.py:4053-4176`). A rank
+    therefore holds at most one partial prefill. The simulator's FIFO
+    packing builds the same batches, and so does its Sarathi, which
+    serves ongoing prefills before admitting new ones. With mixed
+    chunk, the running decodes count against the 512-token budget in
+    both.
+  - **Decode reservation: a gap, but not the one assumed (D15).**
+    - With `ignore_eos`, SGLang reserves each request's true remaining
+      output capped at 4,096 tokens, so `new_token_ratio` plays no part
+      (`schedule_policy.py:754-763`, `:1346-1353`; the cap is
+      `SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION`).
+    - SGLang retracts only when the next decode step does not fit in
+      memory. It retracts the request with the fewest output tokens,
+      requeues it at the tail, and recomputes it without its mock
+      prefix, which stays in the radix tree.
+    - The simulator's default reserves `decode_est` tokens: 1,207, the
+      mean with hi = 8192, not ~1,430. 27 % of requests outgrow it. It
+      preempts as soon as the reservations overflow, and requeues the
+      latest admitted request at the head. That request then recomputes
+      its whole context: ~80K tokens, ~40 iterations at 2048.
+    - The simulator's Sarathi reserves no decode memory at all: it
+      admits while Σ context ≤ 0.99 of the pool
+      (`policies/sarathi_greedy_policy.py`). It preempts only on
+      exhaustion, with the same full recompute (~160 iterations at
+      512). It over-admits and could flip the policy ranking at high
+      load.
+    - Compare each run's simulated `preemptions` with SGLang's
+      retractions (`num_retracted_reqs`).
+  - **The overlap scheduler's lag.** Batch N+1 is scheduled before the
+    results of batch N are processed (`scheduler.py:1975-2045`):
+    - an arrival waits ~1.5 iterations for its first chunk (simulator:
+      ~0.5), so the real TTFT is about one iteration higher;
+    - memory freed by batch N is first seen when batch N+2 is scheduled.
+  - **The decode→extend conversion** (above) also changes cost: the
+    decoding ranks of the baseline's prefill iterations, which set its
+    TBT, run extend graphs, while the simulator charges them
+    `floor_decode`. The fit (§6.5) sees the conversion through
+    `graph_mode`.
+  - **The PrefillDelayer amplifies the reservation gap.** At normal
+    load it delays only when some ranks can admit their head request
+    and others cannot. The reservation rule therefore decides between
+    allowing a prefill and delaying it for up to 29 passes.
 
 **Traces during the replay:** continuous, GPU kernels only, reduced on
 the pod (§7.4), so that every iteration carries the per-worker cost the
@@ -940,7 +996,14 @@ values.
 - **B1** `client/requests.py` + `compare.py` skeleton: generate the list,
   run the simulator on it. In thunderagent-replay: the
   `sglang_total_tokens` load-balancing method (§6.3) and the `steps.host`
-  trace field (§7.4).
+  trace field (§7.4). **Done 2026-10-20:**
+  - `configs/` (8 files, from OUTLINE.md), `client/requests.py`, and
+    `analysis/compare.py` (`simulator_system_args`, `simulate`; the
+    rest comes in B5);
+  - `tests/`: 6 tests, `PYTHONPATH=~/thunderagent-replay python3 -m
+    unittest discover -s tests`;
+  - the thunderagent-replay changes are on an unmerged branch (§6.3);
+  - the PrefillDelayer recheck and the semantic gaps (§6.3) led to D15.
 - **B2** `ivsg.mock_prefix` + unit tests of the gate and lock bookkeeping
   against fakes.
 - **B3** `ivsg.steplog`.
@@ -1016,3 +1079,22 @@ first engine contact is the bring-up pod.
   in the simulator's terms.
 - **D14 replay tracing: DECIDED** (user, 2026-10-19). Continuous kernel
   tracing reduced on the pod if PF7 passes, sampled windows otherwise.
+- **D15 the simulator's decode reservation: OPEN** (found in B1,
+  2026-10-20; §6.3 semantic gaps). The options:
+  - (a) keep `decode_estimate: mean` (`configs/replay.yaml`): 1,207
+    tokens, off by 1,066 on average. Long requests then outgrow their
+    reservation and the simulator preempts them with a full
+    recompute, which SGLang rarely does;
+  - (b) `decode_estimate: oracle`: exact for the 93.6 % of requests
+    with n_decode ≤ 4,096. It over-reserves the other 6.4 % by 2,497
+    tokens on average, against footprints of ~83K;
+  - (c) SGLang's rule in thunderagent-replay: a 4,096 cap on the oracle
+    reservation, plus SGLang's retraction (a physical trigger, the
+    fewest-output victim, a tail requeue, a recompute without the
+    prefix).
+
+  Separately, the simulator's Sarathi needs the default policy's
+  admission reservation before its replay can be compared (C3).
+  **Recommended:** (b) now, since it is a config value; the Sarathi
+  reservation as a thunderagent-replay change before C3; (c) only if
+  C3 shows preemptions.

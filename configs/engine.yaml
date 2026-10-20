@@ -1,0 +1,45 @@
+# The software and the server, identical on both platforms (PLAN §6.1).
+
+# Software (D11). PF4 refuses to run if the engine reports another version.
+image: lmsysorg/sglang:v0.5.22
+image_digest_amd64: sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e
+sglang_version: 0.5.22
+sglang_commit: baa9befa381511cd4d56f83980951e5a45fffc6d   # tag v0.5.22, release/v0.5.22 branch
+
+model_path: Qwen/Qwen3-30B-A3B-Instruct-2507
+random_token_id_range: [0, 151643]   # half-open; Qwen3's regular tokens, the specials start at 151643 (D10)
+server_url: http://127.0.0.1:30000   # SGLang's default port
+ready_timeout_s: 1800                # first boot: weight load + JIT compiles + graph capture (estimate)
+profile_activities: [GPU]            # GPU kernels only; "GPU" maps to the CUDA activity, "CUDA" is ignored (PLAN §4)
+
+server_flags:            # common to every load; keys are launch_server flags with underscores
+  tp: 4                  # with attn_dp_size 4: attention TP 1 per rank (PLAN §4)
+  attn_dp_size: 4        # DP attention over 4 ranks (user)
+  ep: 4                  # 32 of the 128 experts per rank (user)
+  moe_a2a_backend: none  # gather-based EP, no DeepEP, on both platforms (D9)
+  attention_backend: flashinfer
+  max_running_requests: 512        # global; 128 per rank, the simulator's max_batch_size (PLAN §4)
+  context_length: 262144           # the model's maximum; prefix <= 200K + new tokens fits (D4)
+  enable_dp_lm_head: true          # LM head on each rank's own tokens, worker work (D13)
+  load_balance_method: total_tokens  # SGLang's default "auto" is round_robin (D2, D5)
+  enable_metrics: true             # per-request timestamps in meta_info (PLAN §4)
+  export_metrics_to_file: true     # one JSON line per request; the directory is per run, added by the code
+  skip_tokenizer_init: true        # the client sends token ids
+
+server_env:
+  SGLANG_PLUGINS: ivsg                        # allow-list of plugin entry points
+  SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS: "1"    # exact per-rank expert balance (D12)
+  SGLANG_ENABLE_METRICS_DEVICE_TIMER: "1"     # GPU time per forward, read by the step log
+  SGLANG_ENABLE_METRICS_DP_ATTENTION: "1"     # global_num_tokens and sync wait in the metrics
+
+loads:   # flag overrides per engine load (PLAN §6.1); an absent flag keeps SGLang's default
+  large_chunk:       # cell L and I-split-large
+    chunked_prefill_size: 16384    # global, divided by attn_dp_size: 4096 per rank
+    enable_mixed_chunk: true
+    pin_kv_pool: false             # not a flag: keep SGLang's default pool (its reserve is ~27 GB here)
+  sarathi:           # controlled cells, then the Sarathi replays
+    chunked_prefill_size: 2048     # 512 per rank: the simulator's sarathi token_budget
+    enable_mixed_chunk: true       # running decodes count against the chunk budget (the Sarathi rule)
+  baseline: {}       # SGLang's default scheduling: 8192 -> 2048 per rank, prefill-only batches
+  prefill_delayer:   # baseline + the delayer, with its defaults (30 delay passes, watermark and queue trigger off)
+    enable_prefill_delayer: true

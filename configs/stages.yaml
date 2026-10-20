@@ -1,0 +1,11 @@
+# The run order of PLAN §6.1, loads 2 -> 1 -> 3 -> 4 -> 3 -> 1. run_stages starts the stage's load
+# (none for the first), runs its steps in order, then stops it. A finished step leaves a marker, so a
+# rerun resumes after the last one. The steps are described in OUTLINE.md (configs/, stages.yaml).
+- {load: null,            steps: [hardware_checks]}
+- {load: large_chunk,     steps: [readback, cells]}
+- {load: sarathi,         steps: [readback, routing_check, census, cells, overhead_check, peak_memory,
+                                  fit, ceiling_probe]}
+- {load: baseline,        steps: [readback, peak_memory, ceiling_probe]}
+- {load: prefill_delayer, steps: [readback, ceiling_probe, choose_rates, replays]}
+- {load: baseline,        steps: [readback, replays]}
+- {load: sarathi,         steps: [readback, replays]}
