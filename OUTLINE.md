@@ -36,13 +36,14 @@ Three facts shape the whole outline:
 | `client/replay.py` | open-loop replay and closed-loop ceiling probe | 6.3 | 150 |
 | `client/preflight.py` | PF2 and PF4-PF8 checks | 9 | 100 |
 | `client/run_stages.py` | the ordered stages of one platform, resumable | 6.1, 6.4 | 100 |
+| `client/moe_scan.py` | the MoE staircase: one rank's expert compute over Σ, one GPU | 6.5 | 50 |
 | `analysis/join.py` | step log rows → one row per cluster iteration | 7.1 | 60 |
 | `analysis/traces.py` | kernel classes, worker cost, MoE phase, wait and transfer | 6.5, 7.2 | 200 |
-| `analysis/fit.py` | the simulator's constants, residuals, hold-outs, transfer law | 6.5 | 145 |
+| `analysis/fit.py` | the simulator's constants, residuals, hold-outs, transfer law, MoE staircase | 6.5 | 160 |
 | `analysis/ceiling.py` | measured ceiling and replay rates | 6.3 | 40 |
 | `analysis/compare.py` | simulator runs and real metrics, side by side (C3) | 6.3 | 110 |
 | `analysis/to_sim_trace.py` | real runs in the simulator's trace schema | 7.4 | 120 |
-| **Python** | | | **~1,655** |
+| **Python** | | | **~1,720** |
 | `pod/bootstrap.sh` | stock image → ready pod; caches on the volume | 6.1 | 80 |
 | `pod/hardware_checks.sh` | PF1 topology, PF2 nccl-tests, PF3 MoE tuning | 9 | 60 |
 | `pod/stages.sh` | tmux wrapper around `run_stages`, EXIT lines | 6.4 | 40 |
@@ -285,8 +286,9 @@ a rerun resumes after the last one.
 - {load: sarathi,         steps: [readback, replays]}
 ```
 The steps:
-- `hardware_checks`: PF1 topology, PF2 nccl-tests, PF3 MoE tuning
-  (`pod/hardware_checks.sh`).
+- `hardware_checks`: PF1 topology, PF2 nccl-tests, PF3 MoE tuning,
+  then the MoE staircase scan (`pod/hardware_checks.sh`,
+  `client/moe_scan.py`).
 - `readback`: PF4, the engine's realised settings against the configs.
 - `routing_check`: PF5, routing, plugins and mock prefixes.
 - `census`: one profiled window with decode-only, mixed, chunk-alone and
@@ -305,7 +307,8 @@ The steps:
 - `replays`: every policy of `replay.yaml` on this load, at the
   platform's `replay_rates`.
 
-**`preflight.yaml`**: the gates' thresholds (PLAN §9).
+**`preflight.yaml`**: the gates' thresholds (PLAN §9), and the MoE
+staircase scan run after PF3 (§6.5, D16).
 ```yaml
 link_law_tokens: [1, 4, 16, 64, 256, 1024, 4096, 16384]  # PF2 message sizes, x 4 KiB per token (hidden 2048, bf16)
 min_free_gib_at_peak: 2            # PF4: free GPU memory required at the worst iterations
@@ -314,6 +317,13 @@ max_unclassified_kernels: 0        # PF6
 moe_tokens_per_rank_tolerance: 1   # PF7: per-rank MoE token counts differ by at most one slot
 traced_vs_plain_tolerance: 0.03    # PF7: traced and plain step times on the D cells; decides D14
 clock_skew_tolerance_us: 20        # PF8: one collective's end across ranks
+
+moe_scan:   # after PF3's tuning, on one GPU: the staircase of the MoE expert compute (PLAN §6.5, D16)
+  iteration_tokens_range: [16, 8720, 16]   # Σ, all ranks' tokens in one iteration: start, stop (exclusive), step.
+                                           # Up to the baseline's largest iteration, 4 x (2048 chunk + 128 decodes)
+                                           # = 8,704; a stair is 16 x BLOCK_SIZE_M >= 256 tokens: >= 16 points each
+  repeats: 20                              # timed runs per point, the median kept (estimate)
+  staircase_width_candidates: [16, 2064, 16]  # the widths the fit tries (tokens): start, stop (exclusive), step
 ```
 
 **`kernel_classes.yaml`**: the groups of PLAN §7.2, each with
@@ -548,6 +558,22 @@ async def probe_ceiling(server_url: str, requests: list[dict], requests_in_syste
     recording every completion time."""
 ```
 
+**`moe_scan.py`** (PLAN §6.5, D16). Runs on one GPU after PF3, before
+any engine load.
+```python
+def time_expert_compute_ms(iteration_tokens: int, model_config: dict, ep_size: int,
+                           repeats: int) -> float:
+    """Median time of one rank's MoE expert compute in one iteration (all MoE layers) over
+    iteration_tokens gathered tokens: SGLang's fused MoE with the tuned config
+    (SGLANG_MOE_CONFIG_DIR) over the rank's local experts, round-robin top-k ids from SGLang's
+    own kernel, the other ranks' experts masked as the standard dispatcher does
+    (--moe-a2a-backend none)."""
+
+def run_moe_scan(engine_config: dict, preflight_config: dict, output_path: Path) -> None:
+    """time_expert_compute_ms at every iteration_tokens of preflight.yaml moe_scan; writes a
+    CSV of iteration_tokens, expert_compute_ms."""
+```
+
 **`preflight.py`** (PLAN §9). Each check returns the list of its
 failures, empty when it passes; `run_stages` stops on any failure.
 ```python
@@ -621,9 +647,13 @@ def fit_decode_law(iterations: list[dict]) -> dict:
 def fit_chunk_law(iterations: list[dict], decode_law: dict) -> dict:
     """latency_prefill (the intercept minus latency, per realised graph mode), gamma, alpha,
     beta from I, I-alone, L."""
-def fit_moe_law(iterations: list[dict], n_workers: int) -> dict:
-    """moe_floor, moe_per_token of the MoE expert compute M_i, in the simulator's single-GPU
-    convention."""
+def fit_moe_staircase_width(scan_rows: list[dict], width_candidates: range) -> dict:
+    """moe_staircase_width: the candidate whose law (intercept + slope x the tokens padded up to
+    a multiple of it) fits the moe_scan CSV best, by relative error; with the scan's own intercept,
+    slope and residual."""
+def fit_moe_law(iterations: list[dict], moe_staircase_width: int, n_workers: int) -> dict:
+    """moe_intercept, moe_per_token of the MoE expert compute M_i with the scan's width, in the
+    simulator's single-GPU convention (x n_workers); the residuals at the cells' Σ."""
 def transfer_and_router_law(iterations: list[dict]) -> dict:
     """Per rank, transfer and router time against its own tokens n_w and against Σ (the I
     cells separate them): which law holds, before gamma absorbs them (PLAN §6.5)."""
@@ -678,7 +708,7 @@ def write_trace(trace: dict, path: Path) -> None:
   sshd, and logs `du` of every cache.
 - **`hardware_checks.sh`**: PF1 topology dump, PF2 nccl-tests sweep
   (sizes from `preflight.yaml`), PF3 MoE tuning with SGLang's tuning
-  script, all into the run directory.
+  script, then `python -m client.moe_scan`, all into the run directory.
 - **`stages.sh`**: starts `python -m client.run_stages --platform <name>`
   in a tmux session and writes an EXIT line with the status.
 
@@ -694,7 +724,8 @@ def write_trace(trace: dict, path: Path) -> None:
   where SGLang imports, else on the bring-up pod);
 - `iteration_table` on synthetic step logs (missing and IDLE rows);
 - `split_iterations` and `iteration_costs` on a synthetic trace;
-- `fit.py` recovers known constants from synthetic iterations;
+- `fit.py` recovers known constants from synthetic iterations, and a
+  known staircase width from a synthetic scan;
 - `measured_ceiling` on a synthetic completion stream;
 - `real_metrics` equals `System.metrics` on a simulated run converted to
   client records;
@@ -702,8 +733,8 @@ def write_trace(trace: dict, path: Path) -> None:
 
 ## thunderagent-replay changes (~100 lines)
 
-These touch `simulator.py` and `visualize.py`, where your working copy
-has uncommitted edits, so they wait for those edits to land.
+Landed on thunderagent-replay main on 2026-10-20, after the user's
+edits (2ec3f46, ca97df7, fabbb77, 8152ccd, bf39439).
 - **`--lb sglang_total_tokens`** (~70 lines): the rule of
   `LB_TOTAL_TOKENS_VS_SGLANG.md`. `LoadBalancer.assign` picks each
   request from the latest snapshot published before its arrival_time,
@@ -712,9 +743,12 @@ has uncommitted edits, so they wait for those edits to land.
   loop and in the idle branch, publishes snapshots after prefill or idle
   iterations and every 15 decode iterations. `picks` records the loads
   actually used.
-- **fixed latency** (user, 2026-10-20; branch `worktree-fixed-latency`):
+- **fixed latency** (user, 2026-10-20):
   `CostModel.latency` + `latency_prefill` replace the per-worker floors;
   `StepLog.dt = latency + attn_max + moe`, written as `steps.latency`.
+- **MoE staircase** (user, 2026-10-20): `moe_floor` becomes
+  `moe_intercept`, added rather than maxed, and `moe_staircase_width`
+  joins: `moe = (moe_intercept + moe_per_token · ⌈Σ / w⌉ · w) / W`.
 - **`steps.host`** (~30 lines): optional in the trace; `visualize.Trace`
   takes `dt = attn_max + moe + host`, and the views that add
   `attn_max + moe` directly (timeline_focus, attention_slack, memory,

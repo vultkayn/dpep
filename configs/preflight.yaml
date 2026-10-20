@@ -1,4 +1,4 @@
-# The thresholds of the preflight gates (PLAN §9).
+# The thresholds of the preflight gates (PLAN §9), and the MoE staircase scan run after PF3 (§6.5).
 link_law_tokens: [1, 4, 16, 64, 256, 1024, 4096, 16384]  # PF2 message sizes, x 4 KiB per token (hidden 2048, bf16)
 min_free_gib_at_peak: 2            # PF4: free GPU memory required at the worst iterations
 pool_step_tokens: 32768            # PF4: how much lower the proposed pool is on failure
@@ -6,3 +6,10 @@ max_unclassified_kernels: 0        # PF6
 moe_tokens_per_rank_tolerance: 1   # PF7: per-rank MoE token counts differ by at most one slot
 traced_vs_plain_tolerance: 0.03    # PF7: traced and plain step times on the D cells; decides D14
 clock_skew_tolerance_us: 20        # PF8: one collective's end across ranks
+
+moe_scan:   # after PF3's tuning, on one GPU: the staircase of the MoE expert compute (PLAN §6.5, D16)
+  iteration_tokens_range: [16, 8720, 16]   # Σ, all ranks' tokens in one iteration: start, stop (exclusive), step.
+                                           # Up to the baseline's largest iteration, 4 x (2048 chunk + 128 decodes)
+                                           # = 8,704; a stair is 16 x BLOCK_SIZE_M >= 256 tokens: >= 16 points each
+  repeats: 20                              # timed runs per point, the median kept (estimate)
+  staircase_width_candidates: [16, 2064, 16]  # the widths the fit tries (tokens): start, stop (exclusive), step

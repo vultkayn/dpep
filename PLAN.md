@@ -63,11 +63,13 @@ cluster with one barrier per iteration:
 per-worker `gamma · tokens_w`, a per-worker floor that is
 `floor_prefill` only on workers whose batch holds a prefill chunk, and
 zero cost for an empty worker (`simulator.py:101-156, 562-569`; line
-numbers in this plan are at thunderagent-replay `34c1868`). The
-fixed-latency change (user, 2026-10-20; branch `worktree-fixed-latency`,
-not merged) replaces the per-worker floors with one cost per iteration:
+numbers in this plan are at thunderagent-replay `34c1868`). Two
+changes of 2026-10-20 (user; thunderagent-replay main `8152ccd`,
+`bf39439`) replace the per-worker floors with one cost per iteration,
+and the MoE roofline with an intercept plus a per-token staircase:
 `step = latency (+ latency_prefill if any worker prefills) + max_w
-attention_w + moe`. Its
+attention_w + (moe_intercept + moe_per_token · ⌈Σ / w⌉ · w) / W`, w
+being `moe_staircase_width` (1: no steps). Its
 attention constants come from Qwen3.5-9B on one GPU; its MoE and
 communication constants are guesses; its replayed workload is agent_70k
 (Poisson arrivals; i.i.d. cached `prefix`, uncached `n_prefill`,
@@ -497,7 +499,7 @@ iteration (1-token extends) plus 10 settle steps, which are discarded.
 
 | Cell | Setup | Configs | Repeats, plain + profiled | Iterations (traced) | Feeds |
 |---|---|---|---|---|---|
-| **D** decode law | populations (N, K) ∈ {(2, 64K), (8, 16K), (8, 48K), (32, 8K)} on all ranks | 4 | 50 + 20 steps each | 324 (80) | latency, beta_decode, per-decode term, MoE floor at Σ = 8 … 128 |
+| **D** decode law | populations (N, K) ∈ {(2, 64K), (8, 16K), (8, 48K), (32, 8K)} on all ranks | 4 | 50 + 20 steps each | 324 (80) | latency, beta_decode, per-decode term, moe_intercept at Σ = 8 … 128 |
 | **D-skew** | rank 0 at (8, 48K), ranks 1-3 at (8, 16K) | 1 | 50 + 20 steps | 81 (20) | hold-out: the max law under KV skew; H6 |
 | **D-idle** | rank 0 at (8, 16K), ranks 1-3 empty | 1 | 50 + 20 steps | 81 (20) | idle-worker cost (the simulator charges 0) |
 | **I** one rank chunks | population (8, 16K) everywhere; rank 0 injects (H, C): H = 0 × C ∈ {16, 128, 256, 504}, and H ∈ {32K, 128K} × C ∈ {128, 504} | 8 | 5 + 2 injections each | 627 (192) | latency_prefill, gamma, alpha, beta; coupling on the decode ranks (H2, H5) |
@@ -636,10 +638,8 @@ The new method, like the `steps.host` field of §7.4, is a change in
 thunderagent-replay. The simulator's existing `total_tokens` (expected
 final context, read live) is also run and reported, to show what the
 difference in definition changes. **Both are implemented (B1,
-2026-10-20) on thunderagent-replay's branch `worktree-sglang-total-tokens`
-(1445c9d, 0af493f), not merged:** they wait for the user's uncommitted
-edits to `simulator.py` and `visualize.py`, with which a test merge is
-clean.
+2026-10-20), on thunderagent-replay main since the user's edits landed
+(2ec3f46, ca97df7).**
 
 - **The PrefillDelayer copy is still current.** The simulator's version
   was copied from sglang@2f5c9ac. Between 2f5c9ac and v0.5.22,
@@ -711,6 +711,7 @@ simulator's views need. Sampled windows replace them if PF7 fails.
 | boot, bootstrap; the first boot also downloads the weights (61 GB, ~10 min) and fills the caches | 20 min first, ~5 min after |
 | PF1-PF8 incl. nccl-tests | 15 min |
 | MoE Triton tuning, E=32 N=768, one GPU per batch-size slice (D7) | 20-30 min |
+| MoE staircase scan, one GPU, 544 values of Σ (§6.5, D16) | ~2 min *(estimate)* |
 | load 2: engine load + graph capture, cell L and I-split's C = 2040 points (8 configurations, ~430 group iterations) | 15 min |
 | load 1: engine load + graph capture | 5 min |
 | controlled cells on load 1: 19 configurations, ~1,300 group iterations | 15 min |
@@ -760,7 +761,7 @@ records which ran.
 | beta_decode, per-decode coefficient c_d | decode worker: Σ_decodes (alpha + beta_decode · KV) + gamma · N | D, 4 configs: N and Σ KV vary independently. (2, 128K) vs (8, 128K) separates per-request from per-KV cost, (8, 128K) vs (8, 384K) gives the slope, (32, 256K) checks both | A = latency + c_d · N + beta_decode · ΣKV |
 | gamma, alpha | chunk worker: alpha · C(C+1)/2 + beta · C · H + gamma · (C + N) + its decodes | H = 0: I at C ∈ {16, 128, 256, 504} and L at C ∈ {1024, 2040, 4088}; rank 0's A minus its decodes' part (known from D) | A' as above, jointly over I and L |
 | beta | per (new, cached) token pair | I at H ∈ {32K, 128K} × C ∈ {128, 504}; I-alone; L at H = 128K | slope of A' in C · H |
-| moe_floor, moe_per_token | MoE expert compute: max(floor, slope · Σ) / W | M_i over all cells: Σ = 8 … 128 (D), ~536 (I), ~2,050 (S), up to ~4,100 (L) | piecewise; × W = 4 for the simulator's single-GPU-equivalent convention |
+| moe_intercept, moe_per_token, moe_staircase_width | MoE expert compute: (moe_intercept + moe_per_token · ⌈Σ / w⌉ · w) / W, w = moe_staircase_width (user, 2026-10-20) | w: the staircase scan (below); the other two: M_i over all cells, Σ = 8 … 128 (D), ~536 (I), ~2,050 (S), up to ~4,100 (L), w fixed | least squares on relative error, w by trying each candidate on the scan; intercept and slope × W = 4 for the simulator's single-GPU-equivalent convention, w as is (Σ is the cluster's total) |
 | memory_capacity | KV tokens per worker | configuration | the platform's pinned pool (D6) |
 | attn_scale | | | 1: the constants are measured on this model |
 
@@ -771,6 +772,26 @@ records which ran.
   constants are fitted jointly over I and L. latency_prefill is fitted
   per realised graph mode, since L's chunks above 2048 per rank always
   run eager.
+- **The MoE staircase** (user, 2026-10-20; how it is measured: D16,
+  proposed). The expert GEMMs run in tiles: `moe_align_block_size` pads
+  each expert's tokens to a multiple of the tuned config's
+  BLOCK_SIZE_M. Under round-robin routing each of the 128 experts gets
+  Σ · 8 / 128 = Σ / 16 tokens (§4), so the time rises in steps of
+  16 · BLOCK_SIZE_M tokens of Σ, at least 256. The cells give ~12
+  distinct Σ, too few to place the steps, so the width comes from a
+  scan. On one GPU, right after PF3's tuning, `client/moe_scan.py`
+  times one rank's expert compute at every Σ of `preflight.yaml`
+  `moe_scan`: every 16 tokens up to 8,704, the baseline's largest
+  iteration. It runs SGLang's fused MoE with the tuned config over the
+  rank's 32 local experts, with round-robin top-8 ids from SGLang's own
+  kernel and the other ranks' experts masked as the standard
+  dispatcher does under `--moe-a2a-backend none`. The fit keeps the
+  candidate width that fits the scan best. The intercept and the slope
+  then come from the cells' M_i with that width, so they include the
+  kernels the scan leaves out (top-k, round-robin, alignment,
+  reduction); the scan's own intercept and slope are reported next to
+  them. The tuned config can change BLOCK_SIZE_M between batch-size
+  buckets: the scan's residual shows whether one width suffices.
 - **The simulator's per-decode term is alpha (+ gamma).** If c_d − gamma
   differs from the chunk-fitted alpha, the difference is a per-request
   decode cost. It is reported as a proposed constant `delta_decode`. The
@@ -930,7 +951,8 @@ are drawn on the sampled iterations only.
   reduce_scatter on 4 GPUs at 4 KiB × {1 … 16384} tokens. Fit
   `t = a + bytes / B`.
 - **PF3 MoE config:** tune or confirm the `E=32,N=768` Triton config
-  (D7); log which file the engine loads.
+  (D7); log which file the engine loads. Then the MoE staircase scan
+  with that config, on one GPU (§6.5, D16).
 - **PF4 boot readback:** attn-dp/ep/tp sizes, a2a backend, attention
   backend, KV pool per rank (`KV Cache is allocated … #tokens`), max
   running requests per rank, capture sizes, and the peak memory over the
@@ -1040,7 +1062,8 @@ values.
     rest comes in B5);
   - `tests/`: 6 tests, `PYTHONPATH=~/thunderagent-replay python3 -m
     unittest discover -s tests`;
-  - the thunderagent-replay changes are on an unmerged branch (§6.3);
+  - the thunderagent-replay changes landed on its main the same day
+    (§6.3);
   - the PrefillDelayer recheck and the semantic gaps (§6.3) led to D15,
     decided the same day.
 - **B2** `ivsg.mock_prefix` + unit tests of the gate and lock bookkeeping
@@ -1131,7 +1154,7 @@ first engine contact is the bring-up pod.
   - `decode_estimate: oracle` in `configs/replay.yaml`, option (b)
     below;
   - the Sarathi reservation: thunderagent-replay's `--reserve-decode`
-    (d6c0865, on the unmerged branch), in the Sarathi policy's
+    (fabbb77 on thunderagent-replay main), in the Sarathi policy's
     `simulator_args`.
 
   In the check of §6.3, the default policy preempted 1-2 times per
@@ -1154,3 +1177,12 @@ first engine contact is the bring-up pod.
   **Recommended:** (b) now, since it is a config value; the Sarathi
   reservation as a thunderagent-replay change before C3; (c) only if
   C3 shows preemptions.
+- **D16 measuring the MoE staircase: PROPOSED, open.** The law is the
+  user's (2026-10-20): `moe_intercept + moe_per_token · ⌈Σ / w⌉ · w`,
+  divided by W, measured during the validation and written into the
+  cost file. **Recommended:** the one-GPU kernel scan after PF3 (§6.5;
+  ~2 min, no engine) gives the width, and the cells' M_i give the
+  intercept and the slope. The alternative is an in-system cell that
+  scans Σ every 16-64 tokens with traced injections. It sees the whole
+  MoE phase, but costs ~250 more traced iterations, ~+50 % of the
+  controlled stage's, ~15 min per platform *(estimate)*.
