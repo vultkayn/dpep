@@ -4,7 +4,8 @@
 has run on a GPU yet. Decided with the user on 2026-10-19 (§11):
 - D1-D14: every decision of §11, including the controlled cells of
   §6.2, the mandatory cell L, the replay grid and the KV pools.
-- D15 (the simulator's decode reservation, found in B1) is open.
+- D15 (the simulator's decode reservation, found in B1): decided on
+  2026-10-20.
 
 The replay rates are set on the pod: they start from the simulator and
 are revised from each policy's measured ceiling before the long runs
@@ -591,11 +592,12 @@ measured), and the radix cache is flushed between runs.
 |---|---|---|
 | **Baseline** (3) | default scheduling: 8192 → 2048 per rank; no mixed chunk, so a rank with a prefill batch runs it alone and its decodes wait; prefill has priority | `--policy default`, `chunk_sizes (2048,)`, `max_num_batched_tokens 2048`, `allow_local_mixed_pd_batches False`, `allow_global_mixed_pd_batches True`, `prefill_priority True`, `max_batch_size 128`, `allow_preemption False`, `max_tokens` non-binding |
 | **PrefillDelayer** (4) | baseline + `--enable-prefill-delayer` (30 delay passes; watermark and queue trigger off) | `--policy prefill-delayer`, the same base options, `max_delay_passes 30`, `token_usage_low_watermark 0`, `queue_min_ratio 0` |
-| **Sarathi** (1) | 2048 → 512 per rank, mixed chunk (the budget includes decodes) | `--policy sarathi`, `token_budget 512`, `max_batch_size 128` |
+| **Sarathi** (1) | 2048 → 512 per rank, mixed chunk (the budget includes decodes) | `--policy sarathi`, `token_budget 512`, `max_batch_size 128`, `reserve_decode` (D15) |
 
 All three also get:
 - `--workers 4 --memory-capacity <the platform's pool, D6>`;
 - the C2 costs, and warmup and cooldown of 0.1;
+- `--decode-estimate oracle` (D15);
 - a **new load-balancing method, `sglang_total_tokens`**, that replays
   SGLang's rule (§4). Tokens are the current KV in use plus waiting
   lengths, from a snapshot taken every 15 decode iterations and after
@@ -666,8 +668,9 @@ clean.
       admits while Σ context ≤ 0.99 of the pool
       (`policies/sarathi_greedy_policy.py`). It preempts only on
       exhaustion, with the same full recompute (~160 iterations at
-      512). It over-admits and could flip the policy ranking at high
-      load.
+      512). In a check with thunderagent-replay's `costs.yaml` (300
+      requests at 3e-4 and 5e-4 req/ms, both pools), it never preempted;
+      reserving the final KV raised its TTFT p50 by 2-11 %.
     - Compare each run's simulated `preemptions` with SGLang's
       retractions (`num_retracted_reqs`).
   - **The overlap scheduler's lag.** Batch N+1 is scheduled before the
@@ -1003,7 +1006,8 @@ values.
   - `tests/`: 6 tests, `PYTHONPATH=~/thunderagent-replay python3 -m
     unittest discover -s tests`;
   - the thunderagent-replay changes are on an unmerged branch (§6.3);
-  - the PrefillDelayer recheck and the semantic gaps (§6.3) led to D15.
+  - the PrefillDelayer recheck and the semantic gaps (§6.3) led to D15,
+    decided the same day.
 - **B2** `ivsg.mock_prefix` + unit tests of the gate and lock bookkeeping
   against fakes.
 - **B3** `ivsg.steplog`.
@@ -1079,8 +1083,17 @@ first engine contact is the bring-up pod.
   in the simulator's terms.
 - **D14 replay tracing: DECIDED** (user, 2026-10-19). Continuous kernel
   tracing reduced on the pod if PF7 passes, sampled windows otherwise.
-- **D15 the simulator's decode reservation: OPEN** (found in B1,
-  2026-10-20; §6.3 semantic gaps). The options:
+- **D15 the simulator's decode reservation: DECIDED as recommended**
+  (user, 2026-10-20; found in B1, §6.3 semantic gaps):
+  - `decode_estimate: oracle` in `configs/replay.yaml`, option (b)
+    below;
+  - the Sarathi reservation: thunderagent-replay's `--reserve-decode`
+    (d6c0865, on the unmerged branch), in the Sarathi policy's
+    `simulator_args`.
+
+  In the check of §6.3, the default policy preempted 1-2 times per
+  300-request run with `mean`, and never with `oracle`. Option (c)
+  stays in reserve, for if C3 shows preemptions. The options were:
   - (a) keep `decode_estimate: mean` (`configs/replay.yaml`): 1,207
     tokens, off by 1,066 on average. Long requests then outgrow their
     reservation and the simulator preempts them with a full
