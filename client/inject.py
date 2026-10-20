@@ -10,11 +10,13 @@ start at an absolute forward_ct. Request indices run over the whole engine load,
 requests share a radix-tree prefix (D10) without a cache flush between configurations: a flush also
 empties the device allocator cache, which would weigh on the next eager forward (engine.flush_cache).
 
-Appends to <run_dir>/cells.jsonl, one JSON object per line with a `record` key, the records of each
-configuration once it has passed its checks:
-- injection: cell, config_index, repeat, profile_id (None for a plain repeat), rid, rank,
+Appends to a records file (<run_dir>/cells.jsonl for the cells of cells.yaml), one JSON object per line
+with a `record` key, the records of each configuration once it has passed its checks:
+- injection: cell, config_index, repeat, attempt, profile_id (None for a plain repeat), rid, rank,
   history_tokens, chunk_tokens, send_ns and response_ns (host monotonic clock, as the plugins' logs),
-  meta_info, forward_ct (the iteration that ran its chunk, from the step log);
+  meta_info, forward_ct (the iteration that ran its chunk, from the step log). A repeat of several
+  injections (cell S) is attempted again until their chunks run in one iteration; every attempt is
+  recorded, each a valid measurement of the batches it ran;
 - profile_window: cell, config_index, profile_id, trace_dir, num_steps (None: an idle engine's window,
   stopped after its injection), first_forward_ct and last_forward_ct (traced, both included);
 - config: cell, config_index, load, population ([decodes, context_tokens] per rank), injections (as in
@@ -39,18 +41,19 @@ from client.replay import client_session
 class StepLogFollower:
     """An engine load's step log (ivsg.steplog), read as the ranks write it: each rank's latest step
     row, and the chunks each request ran. A class because the read positions persist from one wait to
-    the next, as does the running population, which every wait checks."""
+    the next, as do the running population and the pending injections, which every wait checks."""
 
     def __init__(self, steplog_dir: Path, n_ranks: int, poll_s: float, timeout_s: float):
         """steplog_dir: <IVSG_LOG_DIR>/steplog. n_ranks: the attention-DP ranks. poll_s: seconds between
-        two reads while waiting. timeout_s: seconds after which a wait fails."""
+        two reads while waiting. timeout_s: seconds after which a wait on the engine fails."""
         self.log_paths = [steplog_dir / f"rank{rank}.jsonl" for rank in range(n_ranks)]
         self.read_offsets = [0] * n_ranks
         self.latest_steps: list[dict | None] = [None] * n_ranks
-        self.chunks: dict[str, list[dict]] = {}  # rid → {forward_ct, prefix_tokens, chunk_tokens} of each chunk
+        self.chunks: dict[str, list[dict]] = {}  # rid → {rank, forward_ct, prefix_tokens, chunk_tokens} of each chunk
         self.poll_s = poll_s
         self.timeout_s = timeout_s
         self.population: dict[str, asyncio.Task] = {}  # rid → task of the running population's requests
+        self.injection_tasks: list[asyncio.Task] = []  # the injections sent and not yet answered
 
     def read_new_rows(self) -> None:
         """Read the rows the ranks have written since the last call; a line still being written is read
@@ -68,7 +71,7 @@ class StepLogFollower:
                     self.latest_steps[rank] = row
                     for chunk in row["chunks"]:
                         self.chunks.setdefault(chunk["rid"], []).append({
-                            "forward_ct": row["forward_ct"], "prefix_tokens": chunk["prefix_tokens"],
+                            "rank": rank, "forward_ct": row["forward_ct"], "prefix_tokens": chunk["prefix_tokens"],
                             "chunk_tokens": chunk["chunk_tokens"]})
 
     def logged_forward_cts(self) -> list[int]:
@@ -89,20 +92,26 @@ class StepLogFollower:
         return max((chunk["prefix_tokens"] + chunk["chunk_tokens"] for chunk in self.chunks.get(rid, ())),
                    default=0)
 
-    def check_population(self) -> None:
-        """Fail if a request of the running population has ended, re-raising its error if it failed: a
-        population decodes until its abort, and one that ended early would leave the engine idle and
-        every wait stalled until its timeout."""
-        for task in self.population.values():
+    def check_requests(self) -> None:
+        """Fail if a request of the running population has ended (re-raising its error if it failed) or
+        was retracted, or if a pending injection failed. A population decodes until its abort: one that
+        ended early would leave the engine idle and every wait stalled until its timeout. A retracted
+        request releases its KV and is prefilled again (schedule_batch.py:2242-2277, 3298), a second
+        chunk in the step log: its rank's decodes, and the configuration's measurement, changed."""
+        for rid, task in self.population.items():
             assert not task.done(), ("population request ended before its abort", task.result())
+            assert len(self.chunks.get(rid, ())) <= 1, ("population request retracted", rid, self.chunks[rid])
+        for task in self.injection_tasks:
+            if task.done():
+                task.result()   # re-raises its error
 
     async def wait_until(self, condition: Callable[[], bool], description: str) -> None:
         """Read new rows until condition() holds. Fails after timeout_s, description naming what was
-        waited for, or as soon as check_population fails."""
+        waited for, or as soon as check_requests fails."""
         deadline = time.monotonic() + self.timeout_s
         self.read_new_rows()
         while not condition():
-            self.check_population()
+            self.check_requests()
             assert time.monotonic() < deadline, f"step log: no {description} after {self.timeout_s} s"
             await asyncio.sleep(self.poll_s)
             self.read_new_rows()
@@ -163,14 +172,17 @@ async def post_timed(session: aiohttp.ClientSession, body: bytes, record: dict) 
     record["response_ns"] = time.monotonic_ns()
 
 
-async def send_injections(session: aiohttp.ClientSession, run_name: str, injections: list[list[int]],
-                          request_indices: Iterator[int], token_id_range: tuple[int, int],
-                          token_id_seed: int) -> list[dict]:
+async def run_injections(session: aiohttp.ClientSession, follower: StepLogFollower, run_name: str,
+                         injections: list[list[int]], request_indices: Iterator[int],
+                         token_id_range: tuple[int, int], token_id_seed: int) -> list[dict]:
     """Send the injections, [rank, history_tokens, chunk_tokens] each, together: each pinned to its
     rank, with a mock prefix of history_tokens, chunk_tokens new tokens and max_new_tokens 1. The bodies
     are encoded before any is sent (~10 ms per 128K ids), so that the requests of cell S reach the
-    engine as close together as they can. Returns, once all have completed, one record each: rid, rank,
-    history_tokens, chunk_tokens, send_ns, meta_info, response_ns. Other parameters: start_population's.
+    engine as close together as they can; they still reach their ranks a few ms apart, since a batch
+    request cannot pin its items to different ranks (io_struct.py:298, 1031). Returns, once every chunk
+    is logged and every response has come, one record each: rid, rank, history_tokens, chunk_tokens,
+    send_ns, meta_info, response_ns. Fails, after the follower's timeout, if a chunk is not logged or a
+    response does not follow; at once if a request fails. Other parameters: start_population's.
     """
     records, bodies = [], []
     for rank, history_tokens, chunk_tokens in injections:
@@ -181,7 +193,16 @@ async def send_injections(session: aiohttp.ClientSession, run_name: str, injecti
         bodies.append(client_requests.generate_request_body(rid, token_ids, history_tokens, 1, stream=False,
                                                             routed_dp_rank=rank))
         records.append({"rid": rid, "rank": rank, "history_tokens": history_tokens, "chunk_tokens": chunk_tokens})
-    await asyncio.gather(*(post_timed(session, body, record) for body, record in zip(bodies, records)))
+    follower.injection_tasks = [asyncio.create_task(post_timed(session, body, record))
+                                for body, record in zip(bodies, records)]
+    # Its last chunk logged, an injection is over: the engine runs nothing more for it. The step log
+    # first, which the follower checks against a timeout: a request never scheduled sends no response.
+    await follower.wait_until(lambda: all(follower.prefilled_tokens(record["rid"])
+                                          == record["history_tokens"] + record["chunk_tokens"]
+                                          for record in records), f"chunk of {records[0]['rid']}")
+    # The response leaves once the chunk's result is processed, as its step row closes.
+    await asyncio.wait_for(asyncio.gather(*follower.injection_tasks), follower.timeout_s)
+    follower.injection_tasks = []
     return records
 
 
@@ -230,10 +251,11 @@ async def close_profile_window(follower: StepLogFollower, server_url: str, windo
 
 def check_injection_chunks(injections: list[dict], windows: list[dict], follower: StepLogFollower) -> None:
     """Add each injection record's forward_ct, the iteration that ran its chunk. Fails if an injection
-    did not run as one chunk of chunk_tokens after its mock prefix, if a profiled injection's chunk is
-    outside its window, or if an idle engine's window holds any other forward."""
+    did not run as one chunk of chunk_tokens after its mock prefix, or was retracted, if a profiled
+    injection's chunk is outside its window, or if an idle engine's window holds any other forward."""
     windows_by_id = {window["profile_id"]: window for window in windows}
     for injection in injections:
+        assert injection["meta_info"]["num_retractions"] == 0, injection
         chunks = follower.chunks[injection["rid"]]
         assert [(chunk["prefix_tokens"], chunk["chunk_tokens"]) for chunk in chunks] == [
             (injection["history_tokens"], injection["chunk_tokens"])], (injection["rid"], chunks)
@@ -254,16 +276,18 @@ def append_records(path: Path, records: list[dict]) -> None:
 
 async def run_cell_config(session: aiohttp.ClientSession, follower: StepLogFollower, request_indices: Iterator[int],
                           engine_config: dict, cells_config: dict, cell: dict, config_index: int,
-                          run_dir: Path) -> None:
+                          run_dir: Path, records_path: Path) -> None:
     """One configuration of a cell: its population, admitted then settled; its plain then profiled
     repeats (injection cells) or steps (decode-only cells), injections separated by
-    decode_steps_between_injections steps; then the population's abort.
+    decode_steps_between_injections steps, a repeat attempted again (up to injection_attempts times)
+    until its injections' chunks run in one iteration; then the population's abort.
 
-    engine_config, cells_config: engine.yaml, cells.yaml. cell: one of cells_config's cells.
+    engine_config, cells_config: engine.yaml, cells.yaml. cell: in cells.yaml's notation.
     request_indices: the load's request counter (run_cells).
-    Appends the configuration's records to <run_dir>/cells.jsonl once its checks pass (module
-    docstring); its windows' traces go to <run_dir>/traces/<profile_id>/. Fails if the population does
-    not decode whole from its admission to its abort, or on a check of check_injection_chunks.
+    Appends the configuration's records to records_path once its checks pass (module docstring); its
+    windows' traces go to <run_dir>/traces/<profile_id>/. Fails if the population does
+    not decode whole from its admission to its abort, if a request was retracted, if a repeat's
+    injections never ran in one iteration, or on a check of check_injection_chunks.
     """
     config = cell["configs"][config_index]
     run_name = f"{cell['name']}-c{config_index}"
@@ -291,23 +315,25 @@ async def run_cell_config(session: aiohttp.ClientSession, follower: StepLogFollo
     windows, injections = [], []
     if "injections" in config:
         for repeat in range(cell["plain_repeats"] + cell["profiled_repeats"]):
-            profile_id = f"{run_name}-r{repeat}" if repeat >= cell["plain_repeats"] else None
-            if profile_id is not None:
-                trace_dir = run_dir / engine.TRACES_SUBDIR / profile_id
-                window = await open_profile_window(follower, engine_config, trace_dir, profile_id, window_steps,
-                                                   lead_iterations)
-            sent = await send_injections(session, run_name, config["injections"], request_indices, token_id_range,
-                                         cells_config["token_id_seed"])
-            # Its last chunk logged, an injection is over: the engine runs nothing more for it.
-            await follower.wait_until(lambda: all(follower.prefilled_tokens(injection["rid"])
-                                                  == injection["history_tokens"] + injection["chunk_tokens"]
-                                                  for injection in sent), f"chunk of {sent[0]['rid']}")
-            if profile_id is not None:
-                windows.append(await close_profile_window(follower, server_url, window))
-            injections += [{"record": "injection", **labels, "repeat": repeat, "profile_id": profile_id,
-                            **injection} for injection in sent]
-            if any(population_decodes):
-                await follower.wait_for_iterations(cells_config["decode_steps_between_injections"])
+            for attempt in range(cells_config["injection_attempts"]):
+                profile_id = f"{run_name}-r{repeat}-a{attempt}" if repeat >= cell["plain_repeats"] else None
+                if profile_id is not None:
+                    trace_dir = run_dir / engine.TRACES_SUBDIR / profile_id
+                    window = await open_profile_window(follower, engine_config, trace_dir, profile_id, window_steps,
+                                                       lead_iterations)
+                sent = await run_injections(session, follower, run_name, config["injections"], request_indices,
+                                            token_id_range, cells_config["token_id_seed"])
+                if profile_id is not None:
+                    windows.append(await close_profile_window(follower, server_url, window))
+                injections += [{"record": "injection", **labels, "repeat": repeat, "attempt": attempt,
+                                "profile_id": profile_id, **injection} for injection in sent]
+                if any(population_decodes):
+                    await follower.wait_for_iterations(cells_config["decode_steps_between_injections"])
+                if len({follower.chunks[injection["rid"]][0]["forward_ct"] for injection in sent}) == 1:
+                    break
+            else:
+                raise AssertionError((run_name, repeat, "injections never ran in one iteration",
+                                      "attempts:", cells_config["injection_attempts"]))
     else:
         await follower.wait_for_iterations(cell["plain_steps"])
         profile_id = f"{run_name}-steps"
@@ -316,44 +342,54 @@ async def run_cell_config(session: aiohttp.ClientSession, follower: StepLogFollo
         windows.append(await close_profile_window(follower, server_url, window))
 
     last_forward_ct = follower.latest_forward_ct()
-    follower.check_population()
+    follower.check_requests()
     assert follower.decodes_per_rank() == population_decodes, (run_name, follower.decodes_per_rank())
     population_tasks, follower.population = list(follower.population.values()), {}
     engine.abort_all_requests(server_url)
-    await asyncio.gather(*population_tasks)
+    population_responses = await asyncio.wait_for(asyncio.gather(*population_tasks), follower.timeout_s)
+    # A retraction between two waits, its request admitted again before the next read, shows only here.
+    assert all(response["meta_info"]["num_retractions"] == 0 for response in population_responses), run_name
     check_injection_chunks(injections, windows, follower)
     config_record = {"record": "config", **labels, "load": cell["load"], "population": population,
                      "injections": config.get("injections", []), "first_forward_ct": first_forward_ct,
                      "settled_forward_ct": settled_forward_ct, "last_forward_ct": last_forward_ct}
     window_records = [{**labels, **window} for window in windows]
-    append_records(run_dir / "cells.jsonl", [*injections, *window_records, config_record])
+    append_records(records_path, [*injections, *window_records, config_record])
 
 
-async def run_cells(engine_config: dict, cells_config: dict, load_name: str, run_dir: Path) -> None:
-    """Every configuration of every cell whose load is load_name, in cells.yaml order (run_cell_config),
-    on the running, idle engine of that load, whose run directory is run_dir.
+async def run_cells(engine_config: dict, cells_config: dict, cells: list[dict], run_dir: Path,
+                    records_path: Path) -> None:
+    """Every configuration of every cell of cells, in order (run_cell_config), on the running, idle engine
+    whose run directory is run_dir, the records appended to records_path.
+
+    cells_config: cells.yaml, whose keys other than its cells pace every cell. cells: in cells.yaml's
+    notation, all of the running engine's load (cells.yaml's own, or preflight.yaml's).
 
     Flushes the radix cache first, so that the load's request indices can start at 0 (D10). The
     flush's allocator cost (engine.flush_cache) falls on the first configuration's population
-    admission, which is discarded: fails if that configuration has no population.
+    admission, which is discarded: fails if that configuration has no population. Fails at once if
+    records_path exists: its cells already ran on this engine, and their rids and step log rows would
+    repeat (client/run_stages.py starts each engine load in a run directory of its own).
     """
+    assert not records_path.exists(), (records_path, "cells already run in this run directory")
     n_ranks = engine_config["server_flags"]["attn_dp_size"]
-    cells = [cell for cell in cells_config["cells"] if cell["load"] == load_name]
     first_population = rank_populations(cells[0]["configs"][0]["population"], n_ranks)
     assert any(decodes for decodes, _ in first_population), (cells[0]["name"],
                                                               "the load's first cell needs a population")
     engine.flush_cache(engine_config["server_url"], engine_config["flush_timeout_s"])
     follower = StepLogFollower(run_dir / engine.PLUGIN_LOGS_SUBDIR / "steplog", n_ranks,
-                               cells_config["step_log_poll_s"], cells_config["step_log_timeout_s"])
+                               cells_config["step_log_poll_s"], cells_config["engine_wait_timeout_s"])
     request_indices = itertools.count()
     async with client_session(engine_config["server_url"]) as session:
         try:
             for cell in cells:
                 for config_index in range(len(cell["configs"])):
                     await run_cell_config(session, follower, request_indices, engine_config, cells_config, cell,
-                                          config_index, run_dir)
+                                          config_index, run_dir, records_path)
         finally:
-            # After a failure, end the population's requests, so that their errors are not reported over it.
-            for task in follower.population.values():
+            # After a failure, end the population's and the injections' requests, so that their errors are
+            # not reported over it.
+            pending = [*follower.population.values(), *follower.injection_tasks]
+            for task in pending:
                 task.cancel()
-            await asyncio.gather(*follower.population.values(), return_exceptions=True)
+            await asyncio.gather(*pending, return_exceptions=True)

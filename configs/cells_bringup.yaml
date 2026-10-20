@@ -1,0 +1,85 @@
+# The bring-up's cells (platform_bringup.yaml): the eight cells of cells.yaml at two ranks, contexts within
+# its 448K pool, fewer repeats, still enough configurations for every law of the fit (PLAN §6.5) to be
+# determined. Notation and pacing as cells.yaml; the large_chunk load's budget is 8192 per rank here.
+decode_steps_between_injections: 10   # pure decode steps between injections; they double as baselines (PLAN §6.2)
+population_settle_steps: 10           # steps discarded after a population is admitted
+profiled_window_iterations: 12        # traced iterations around each profiled injection (PLAN §6.2)
+population_max_new_tokens: 1024       # outlasts any configuration (<= ~120 iterations); the population is aborted
+                                      # at the end. SGLang reserves it per running request, so keep it modest.
+token_id_seed: 0                      # the random input ids of every population and injection request (D10)
+profile_lead_iterations: 4            # a window starts this many forwards past the step log's latest, so that every
+                                      # rank has the request before (checked; estimate: the call takes ~1 forward)
+step_log_poll_s: 0.005                # how often the client reads the step log while waiting, ~1/6 of a decode step
+engine_wait_timeout_s: 600            # a wait on the engine (step log rows, an injection's response once its chunk
+                                      # is logged, a population's end after its abort) fails after this long; covers
+                                      # first-use JIT compiles (estimate)
+injection_attempts: 10                # attempts at running a repeat's injections in one iteration (cell S): the four
+                                      # requests reach their ranks a few ms apart and can straddle two iterations
+                                      # (estimate: under half the attempts at a ~20 ms decode step). Each attempt
+                                      # costs its injection and the decode steps after it; at most 10 x 7 repeats x
+                                      # 11 = 770 iterations, under population_max_new_tokens
+cells:
+  - name: D
+    load: sarathi
+    plain_steps: 30
+    profiled_steps: 12
+    configs:
+      - population: {all: [2, 32768]}
+      - population: {all: [8, 8192]}
+      - population: {all: [8, 32768]}
+      - population: {all: [32, 4096]}
+  - name: D-skew
+    load: sarathi
+    plain_steps: 30
+    profiled_steps: 12
+    configs:
+      - population: {0: [8, 32768], 1: [8, 8192]}
+  - name: D-idle
+    load: sarathi
+    plain_steps: 30
+    profiled_steps: 12
+    configs:
+      - population: {0: [8, 8192]}
+  - name: I
+    load: sarathi
+    plain_repeats: 3
+    profiled_repeats: 1
+    configs:
+      - {population: {all: [8, 8192]}, injections: [[0, 0, 128]]}
+      - {population: {all: [8, 8192]}, injections: [[0, 0, 504]]}
+      - {population: {all: [8, 8192]}, injections: [[0, 32768, 128]]}
+      - {population: {all: [8, 8192]}, injections: [[0, 32768, 504]]}
+  - name: I-alone
+    load: sarathi
+    plain_repeats: 3
+    profiled_repeats: 1
+    configs:
+      - {population: {}, injections: [[0, 0, 504]]}
+      - {population: {}, injections: [[0, 32768, 504]]}
+  - name: S
+    load: sarathi
+    plain_repeats: 3
+    profiled_repeats: 1
+    configs:
+      - {population: {all: [8, 8192]}, injections: [[0, 32768, 504], [1, 32768, 504]]}
+  - name: I-split
+    load: sarathi
+    plain_repeats: 3
+    profiled_repeats: 1
+    configs:
+      - {population: {1: [8, 8192]}, injections: [[0, 32768, 504]]}
+  - name: L
+    load: large_chunk
+    plain_repeats: 2
+    profiled_repeats: 1
+    configs:
+      - {population: {all: [8, 8192]}, injections: [[0, 0, 1024]]}
+      - {population: {all: [8, 8192]}, injections: [[0, 0, 4088]]}
+      - {population: {all: [8, 8192]}, injections: [[0, 32768, 1024]]}
+      - {population: {all: [8, 8192]}, injections: [[0, 32768, 4088]]}
+  - name: I-split-large
+    load: large_chunk
+    plain_repeats: 2
+    profiled_repeats: 1
+    configs:
+      - {population: {1: [8, 8192]}, injections: [[0, 0, 2040]]}

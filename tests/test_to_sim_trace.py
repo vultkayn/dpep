@@ -77,6 +77,9 @@ class BuildTraceTest(unittest.TestCase):
              "tokens_per_rank": [index, 0], "requests_per_rank": [index, 0], "estimated_tokens": 0,
              "winner": [0, 1, 0][index]}
             for index, (rid, request) in enumerate(zip(rids, self.request_list))])
+        self.windows_path = directory / "nominal-prefill_delayer.windows.jsonl"
+        write_jsonl(self.windows_path, [{"record": "profile_window", "profile_id": "w0", "first_forward_ct": 1,
+                                         "last_forward_ct": 3}])
         token_ms = [[30, 50, 80], [50, 80], [80]]
         self.replay_records_path = directory / "nominal-prefill_delayer.jsonl"
         write_jsonl(self.replay_records_path, [{"record": "replay", "start_ns": START_NS}] + [
@@ -89,7 +92,7 @@ class BuildTraceTest(unittest.TestCase):
         self.directory.cleanup()
 
     def test_fields(self):
-        trace = to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.simulator_args, self.cost_file)
+        trace = to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.windows_path, self.simulator_args, self.cost_file)
         latency_ms = COSTS["latency"] + COSTS["latency_prefill"]
         self.assertEqual(trace["steps"]["start"], [0, 30, 50])
         self.assertEqual(trace["steps"]["latency"], [latency_ms] * 3)
@@ -105,9 +108,26 @@ class BuildTraceTest(unittest.TestCase):
         self.assertEqual(trace["preemptions"], [1, 0])
         self.assertEqual(trace["options"]["workers"], 2)
 
+    def test_iterations_outside_the_sampled_windows(self):
+        # Forward 2 untraced (D17): no measured cost, its step past the latency in host.
+        costs_path = self.run_dir / traces.TRACE_COSTS_FILE
+        costs_path.write_text("".join(line + "\n" for line in costs_path.read_text().splitlines()
+                                      if json.loads(line)["forward_ct"] != 2))
+        write_jsonl(self.windows_path, [{"record": "profile_window", "profile_id": "w0", "first_forward_ct": 1,
+                                         "last_forward_ct": 1}, {"record": "profile_window", "profile_id": "w1",
+                                                                 "first_forward_ct": 3, "last_forward_ct": 3}])
+        trace = to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.windows_path, self.simulator_args,
+                                         self.cost_file)
+        latency_ms = COSTS["latency"] + COSTS["latency_prefill"]
+        self.assertEqual(trace["steps"]["traced"], [True, False, True])
+        self.assertEqual([trace["steps"][part][1] for part in ("attn_max", "attn_mean", "moe", "ep_transfer")], [None] * 4)
+        self.assertEqual(trace["steps"]["host"][1], 20 - latency_ms)
+        self.assertEqual(trace["workers"]["cost"][1], [None, None])
+        self.assertEqual(trace["steps"]["attn_max"], [10, None, 15])
+
     def test_queue_and_kv_from_the_previous_forwards_close(self):
         # Under the overlap loop forward k - 1's row closes after forward k's admission: k's start.
-        trace = to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.simulator_args, self.cost_file)
+        trace = to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.windows_path, self.simulator_args, self.cost_file)
         self.assertEqual(trace["workers"]["kv"], [[0, 0], [1000, 1000], [2000, 2000]])
         self.assertEqual(trace["workers"]["waiting"], [[0, 0], [1, 1], [2, 2]])
         self.assertEqual(trace["workers"]["usage"], [[0, 0], [1100, 1100], [2200, 2200]])
@@ -115,14 +135,14 @@ class BuildTraceTest(unittest.TestCase):
         steplog_path.write_text("".join(line + "\n" for line in steplog_path.read_text().splitlines()
                                         if json.loads(line).get("forward_ct") != 0))
         with self.assertRaises(AssertionError):
-            to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.simulator_args, self.cost_file)
+            to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.windows_path, self.simulator_args, self.cost_file)
 
     def test_request_without_a_pick(self):
         # A cooldown request the replay cancelled before the controller dispatched it: None, as the
         # simulator's Trace.write for a request never assigned.
         dispatch_path = self.run_dir / engine.PLUGIN_LOGS_SUBDIR / to_sim_trace.DISPATCH_LOG
         dispatch_path.write_text("".join(line + "\n" for line in dispatch_path.read_text().splitlines()[:-1]))
-        requests = to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.simulator_args,
+        requests = to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.windows_path, self.simulator_args,
                                             self.cost_file)["requests"]
         self.assertEqual([requests[name][2] for name in ("lb_time", "lb_candidates", "lb_usage", "lb_winner")],
                          [None] * 4)
@@ -132,7 +152,7 @@ class BuildTraceTest(unittest.TestCase):
     def test_loads_in_visualize(self):
         import visualize
         trace_path = Path(self.directory.name) / "traces" / "nominal_prefill-delayer-real.json.gz"
-        to_sim_trace.write_trace(to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.simulator_args,
+        to_sim_trace.write_trace(to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.windows_path, self.simulator_args,
                                                           self.cost_file), trace_path)
         loaded = visualize.Trace(str(trace_path))
         self.assertEqual(loaded.n, 2)

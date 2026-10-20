@@ -7,6 +7,10 @@ mock prefix as one chunk, which emits its first token; a running request decodes
 iteration; a request ends after max_new_tokens tokens, at an abort, or when its streaming client
 disconnects. Pinned requests run on their rank, the others round-robin. A profile window opens and
 closes as SGLang's do (profiler_manager.py:143-157, 447-457) and writes one trace file per rank.
+Tests can hold an injection back (a straddled or never scheduled chunk) and retract a decode, which
+then runs its input again as a chunk, as SGLang's retract_decode does. The plugins' other logs are
+written as ivsg writes them: a mock_prefix record per request with a prefix, on its rank, and the DP
+controller's pick of every request not pinned.
 """
 import asyncio
 import gzip
@@ -27,6 +31,8 @@ class FakeRequest:
     prefilled: bool = False
     output_tokens: int = 0
     finish_reason: dict | None = None
+    first_forward_ct: int = 0    # not run before this forward
+    retractions: int = 0
     output_events: asyncio.Queue = field(default_factory=asyncio.Queue)  # each output token, then None at the end
 
 
@@ -45,6 +51,10 @@ class FakeEngine:
         self.abort_count = 0
         self.max_requests_in_system = 0
         self.shutting_down = False
+        self.plugin_log_dir = plugin_log_dir
+        self.injections_to_hold = 0          # the next injections pinned to the last rank are held back
+        self.hold_forwards = 1               # by this many forwards past the others
+        self.retract_at_forward_ct: int | None = None   # retract the first decoding population request there
 
     def start(self) -> str:
         """Serve in a new thread; returns the server URL."""
@@ -96,7 +106,7 @@ class FakeEngine:
         prefix_tokens = request.body["kv_hints"]["actions"][0]["payload"]["prefix_tokens"]
         return {"id": request.body["rid"], "finish_reason": request.finish_reason,
                 "prompt_tokens": len(request.body["input_ids"]), "completion_tokens": request.output_tokens,
-                "cached_tokens": prefix_tokens, "dp_rank": request.rank}
+                "cached_tokens": prefix_tokens, "dp_rank": request.rank, "num_retractions": request.retractions}
 
     def end(self, request: FakeRequest, finish_reason: dict) -> None:
         request.finish_reason = finish_reason
@@ -110,6 +120,16 @@ class FakeEngine:
         if rank is None:
             rank, self.next_unpinned_rank = self.next_unpinned_rank, (self.next_unpinned_rank + 1) % self.n_ranks
         request = FakeRequest(body, rank)
+        prefix_tokens = body["kv_hints"]["actions"][0]["payload"]["prefix_tokens"]
+        if prefix_tokens:
+            self.write_plugin_record(f"mock_prefix/rank{rank}.jsonl", {"record": "hooks", "rank": rank, "targets": []},
+                                     {"record": "mock_prefix", "rid": body["rid"], "prefix_tokens": prefix_tokens})
+        if body["routed_dp_rank"] is None:
+            self.write_plugin_record("dispatch.jsonl", {"record": "hooks", "targets": []},
+                                     {"record": "pick", "rid": body["rid"], "winner": rank})
+        if body["sampling_params"]["max_new_tokens"] == 1 and rank == self.n_ranks - 1 and self.injections_to_hold:
+            self.injections_to_hold -= 1
+            request.first_forward_ct = self.forward_ct + 1 + self.hold_forwards
         self.requests.append(request)
         self.max_requests_in_system = max(self.max_requests_in_system, len(self.requests))
         if self.shutting_down:   # its body was still arriving when shut_down ended the others
@@ -131,6 +151,13 @@ class FakeEngine:
                 self.end(request, {"type": "abort", "message": "client disconnected"})
         return response
 
+    def write_plugin_record(self, relative_path: str, hooks_record: dict, record: dict) -> None:
+        path = self.plugin_log_dir / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as log_file:
+            log_file.write("".join(json.dumps(line) + "\n" for line in ([] if path.stat().st_size else [hooks_record])
+                                   + [record]))
+
     async def abort_request(self, http_request: web.Request) -> web.Response:
         assert (await http_request.json()) == {"rid": "", "abort_all": True}
         for request in list(self.requests):
@@ -150,7 +177,8 @@ class FakeEngine:
     async def start_profile(self, http_request: web.Request) -> web.Response:
         body = await http_request.json()
         assert (body["with_stack"], body["record_shapes"], body["activities"]) == (False, False, ["GPU"]), body
-        assert self.profile is None, "Profiling is already in progress"
+        # Only an open window refuses a start; a pending one is replaced (profiler_manager.py:121-160).
+        assert self.profile is None or not self.profile["open"], "Profiling is already in progress"
         start_at_once = body["start_step"] is None
         self.profile = {"profile_id": body["profile_id"], "output_dir": Path(body["output_dir"]),
                         "num_steps": body["num_steps"], "open": start_at_once,
@@ -187,7 +215,13 @@ class FakeEngine:
             self.profile["open"] = True
         rows = [{"record": "step", "rank": rank, "forward_ct": self.forward_ct, "decodes": 0, "chunks": []}
                 for rank in range(self.n_ranks)]
+        if self.retract_at_forward_ct == self.forward_ct:
+            retracted = next(request for request in self.requests
+                             if request.prefilled and request.body["sampling_params"]["max_new_tokens"] > 1)
+            retracted.prefilled, retracted.retractions = False, retracted.retractions + 1
         for request in list(self.requests):
+            if request.first_forward_ct > self.forward_ct:
+                continue
             row = rows[request.rank]
             if request.prefilled:
                 row["decodes"] += 1

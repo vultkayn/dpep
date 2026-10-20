@@ -1,11 +1,13 @@
 # Interference validation: chunked prefill across DP-attention ranks under EP
 
-**Status: PLAN, 2026-10-19; B1-B5 implemented 2026-10-20 (§10.3).** Nothing
+**Status: PLAN, 2026-10-19; B1-B6 implemented 2026-10-20 (§10.3).** Nothing
 has run on a GPU yet. Decided with the user on 2026-10-19 (§11):
 - D1-D14: every decision of §11, including the controlled cells of
   §6.2, the mandatory cell L, the replay grid and the KV pools.
 - D15 (the simulator's decode reservation, found in B1): decided on
   2026-10-20.
+- D17 (sampled replay traces, found in B6) and the revised D8 (a 2-GPU
+  bring-up): decided on 2026-10-20.
 
 The replay rates are set on the pod: they start from the simulator and
 are revised from each policy's measured ceiling before the long runs
@@ -178,7 +180,9 @@ comes first.
 
 ## 4. What SGLang does (source reading, v0.5.22)
 
-**Launch.** `--tp 4 --attn-dp-size 4 --ep 4`; the older
+**Launch.** `--tp-size 4 --attn-dp-size 4 --ep-size 4` (B6: `--tp` is only
+an argparse abbreviation of `--tp-size`, so the configs spell the options out
+for PF4's readback); the older
 `--dp-size 4 --enable-dp-attention` is deprecated and resolves to it
 (`server_args.py:415-423`, `arg_groups/parallel_hook.py:39-61`). attn_tp
 = moe_tp = 1.
@@ -436,7 +440,7 @@ holds an extra state slot (`unified_cache/components/mamba.py:192-231, 506-513`)
 
 ```
 python -m sglang.launch_server --model-path Qwen/Qwen3-30B-A3B-Instruct-2507 \
-  --tp 4 --attn-dp-size 4 --ep 4 --moe-a2a-backend none \
+  --tp-size 4 --attn-dp-size 4 --ep-size 4 --moe-a2a-backend none \
   --attention-backend flashinfer \
   --chunked-prefill-size 2048 --enable-mixed-chunk \
   --max-running-requests 512 --max-total-tokens <D6: 688128 P1, 524288 P2> \
@@ -447,6 +451,7 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-30B-A3B-Instruct-2507 \
   --skip-tokenizer-init
 # env: SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1
 #      SGLANG_ENABLE_METRICS_DEVICE_TIMER=1 SGLANG_ENABLE_METRICS_DP_ATTENTION=1
+#      SGLANG_EXPOSE_OWN_ENV_VARS=1 (B6: each rank reports its SGLANG_* variables to PF4)
 #      SGLANG_TORCH_PROFILER_DIR=<run>/traces  SGLANG_MOE_CONFIG_DIR=<volume, D7>
 #      + the cache directories below
 ```
@@ -718,9 +723,8 @@ difference in definition changes. **Both are implemented (B1,
     and others cannot. The reservation rule therefore decides between
     allowing a prefill and delaying it for up to 29 passes.
 
-**Traces during the replay:** continuous, GPU kernels only, reduced on
-the pod (§7.4), so that every iteration carries the per-worker cost the
-simulator's views need. Sampled windows replace them if PF7 fails.
+**Traces during the replay:** sampled windows, GPU kernels only, reduced
+on the pod (§7.4, D17): a ~30-forward window every ~2 min.
 
 ### 6.4 Pod time *(estimate, per platform)*
 
@@ -743,9 +747,9 @@ simulator's views need. Sampled windows replace them if PF7 fails.
 
 Both platforms: ~8 pod-hours, about 32 GPU-hours. The measured ceilings
 add ~25 min per platform: three probes and two extra engine starts,
-minus the CPU step they hide. A 1-GPU bring-up pod
-before P1 (D8, ~1 h) catches plugin and client bugs before the 4-GPU
-meter runs.
+minus the CPU step they hide. A 2-GPU bring-up pod
+before P1 (D8, revised in B6; ~1 h *(estimate)*) catches plugin, client and
+analysis bugs before the 4-GPU meter runs.
 
 ### 6.5 Deriving the simulator's constants
 
@@ -937,19 +941,27 @@ unserved_tokens, requests_in_system, arrivals, load_balance.
 | requests.* | client timestamps + meta_info: arrival, admit (first scheduled iteration), first_token, completion, lengths, worker = dp_rank; lb_* from the plugin's hook on the DP controller's `total_tokens_scheduler` (`ivsg/dispatch_log.py`): every rank's tokens and requests at the pick, and the winner |
 | steps.host *(new)* | the step time (§7.1) − (latency + attn_max + ep_transfer + moe): host and sync time the overlap scheduler leaves exposed. visualize.py takes dt = latency + attn_max + ep_transfer + moe + host; a backward-compatible change in thunderagent-replay adds host when the field is present |
 
-**workers.cost needs a trace of every iteration.** Replay iterations are
-therefore traced continuously, GPU kernels only (no CPU ops, stacks or
-shapes). Iterations are delimited by the MoE collectives, one gather and
-one combine per layer and forward on every rank, an idle one included
-(B5: a forward's first GPU operation differs between decode, extend and
-IDLE batches), and matched to the step log's `forward_ct` in order. A
-pod-side reducer turns rolling
-windows into per-iteration rows, then deletes the raw files (~0.15 MB
-per iteration per rank *(estimate)*). PF7 gates this: traced and plain
-step times on the D cells must agree within 3 %. If they do not, the
-replay keeps a ~30-iteration window every ~2 min, and the views that
-need cost (attention_slack, waste_by_iteration, unserved_tokens, parts)
-are drawn on the sampled iterations only.
+**workers.cost is measured on sampled iterations (D17).** Replay
+iterations are traced in a ~30-forward window every ~2 min
+(`replay.yaml` sampled_windows), GPU kernels only (no CPU ops, stacks or
+shapes). Continuous tracing, the plan until B6, does not fit SGLang's
+profiler: a window's trace is exported synchronously in the scheduler,
+followed by a barrier on all ranks
+(`scheduler_components/profiler_manager.py:330-342`; the v2 manager
+too), and `/start_profile` is refused while a window is open, so rolling
+windows would leave untraced forwards between them and stall the replay
+at every export. Iterations are delimited by the MoE collectives, one
+gather and one combine per layer and forward on every rank, an idle one
+included (B5: a forward's first GPU operation differs between decode,
+extend and IDLE batches), and matched to the step log's `forward_ct` in
+order; the pod reduces each window to per-iteration rows. The other
+iterations carry null costs in the trace, their step past the fitted
+latency in `steps.host`, and `steps.traced` false; the views that need
+cost (attention_slack, waste_by_iteration, unserved_tokens, parts) use
+the sampled iterations only. That last part is a visualize.py change in
+thunderagent-replay, still to make: today its dt is NaN on an untraced
+step. A window still pending when a replay stops is cleared, so that the
+next replay's forwards do not open it.
 
 ## 8. Hypotheses
 
@@ -1006,8 +1018,11 @@ are drawn on the sampled iterations only.
   unclassified.
 - **PF7 routing and tracing overhead:** per-rank MoE token counts are
   equal (± 1 slot) under the round-robin override. Traced and plain step
-  times on the D cells agree within 3 %; this decides between continuous
-  and sampled replay tracing (§7.4).
+  times on the D cells agree within 3 %, so that the traced decomposition
+  is unbiased. *(B6: the balance is checked through PF4's readback of
+  `SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS` on every rank, since the token
+  counts per rank are in no log; the kernel deals the slots exactly,
+  `layers/moe/topk.py:425-575`. The replay tracing is D17's.)*
 - **PF8 clock alignment:** the ends of one collective agree across ranks
   within ~20 µs.
 
@@ -1166,7 +1181,30 @@ values.
     left out: one AROUND hook on `total_tokens_scheduler`, its
     `dispatch.jsonl` read by `to_sim_trace.py` for the requests' `lb_*`
     (OUTLINE.md); `tests/test_dispatch_log.py`.
-- **B6** `pod/`; first run on the 1-GPU bring-up pod (dp = 1).
+- **B6** `pod/`, the launch half of `client/engine.py`,
+  `client/preflight.py`, `client/run_stages.py`, `client/moe_scan.py`;
+  first run on the bring-up pod. **Done 2026-10-20, on branch `b6-pod`,
+  held for the size check (OUTLINE.md):**
+  - the review's pod-time risks in `client/inject.py`: cell S's injections
+    are checked to run in one iteration and attempted again otherwise
+    (`injection_attempts`); the step log is waited on before the
+    injections' responses, both against `engine_wait_timeout_s`; a
+    retraction fails the configuration (a population request prefilled
+    twice, or `num_retractions` in any response); a run directory that
+    already holds cells is refused;
+  - every stage runs in a run directory of its own, a rerun resumes after
+    the finished steps (`steps.jsonl`), and each replay is a step of its
+    own;
+  - D17: the replay is traced in sampled windows (§7.4); D8 revised: the
+    bring-up has two GPUs, `configs/platform_bringup.yaml` with its own
+    cells and stages files;
+  - checked in the pinned image (pulled locally, no GPU): the test suite
+    (80 tests, the plugins' hook targets against real SGLang among them),
+    every launch command through SGLang's own parser and resolution, the
+    MoE tuning script's CLI, the nccl-tests build against torch's NCCL,
+    the bootstrap up to the weights. Ray, which the tuning script imports,
+    is not in the image; the bootstrap installs it under the image's own
+    pins.
 - **B7** P1, then P2.
 
 The local RTX 4060 (driver 560) cannot run the CUDA 13.0 image, so the
@@ -1218,6 +1256,10 @@ first engine contact is the bring-up pod.
   pod start on each platform, since neither has a config; keep the JSON
   on the volume.
 - **D8 bring-up: DECIDED** (user, 2026-10-19). A 1-GPU pod first.
+  **Revised (user, 2026-10-20, B6): a 2-GPU pod** (attention DP 2, EP 2).
+  At tp = ep = 1 SGLang runs no collectives, and `analysis/traces.py`
+  splits the forwards at the MoE gathers and combines, so one GPU could
+  not test the trace reduction, PF6-PF8 or the fit.
 - **D9 P2 EP backend: DECIDED, no DeepEP** (user, 2026-10-19).
   `--moe-a2a-backend none` on both platforms, so P1 and P2 differ only in
   hardware.
@@ -1236,6 +1278,7 @@ first engine contact is the bring-up pod.
   in the simulator's terms.
 - **D14 replay tracing: DECIDED** (user, 2026-10-19). Continuous kernel
   tracing reduced on the pod if PF7 passes, sampled windows otherwise.
+  **Superseded by D17.**
 - **D15 the simulator's decode reservation: DECIDED as recommended**
   (user, 2026-10-20; found in B1, §6.3 semantic gaps):
   - `decode_estimate: oracle` in `configs/replay.yaml`, option (b)
@@ -1274,3 +1317,9 @@ first engine contact is the bring-up pod.
   scans Σ every 16-64 tokens with traced injections. It sees the whole
   MoE phase, but costs ~250 more traced iterations, ~+50 % of the
   controlled stage's, ~15 min per platform *(estimate)*.
+- **D17 replay tracing: DECIDED** (user, 2026-10-20, found in B6). Sampled
+  windows, ~30 forwards every ~2 min (`replay.yaml` sampled_windows),
+  whatever PF7 finds: SGLang exports a window synchronously in the
+  scheduler and refuses a start while one is open, so continuous tracing
+  would stall the replay and leave gaps (§7.4). `to_sim_trace.py` writes
+  the untraced iterations without cost.

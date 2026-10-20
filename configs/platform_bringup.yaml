@@ -1,0 +1,23 @@
+# The bring-up pod before P1 (D8, revised by the user on 2026-10-20 from one GPU to two): every path of
+# the client, the plugins and the analysis at two attention-DP ranks, before the 4-GPU meter runs. One GPU
+# would run no collectives (tp = ep = 1), which analysis/traces.py needs to split the forwards. RTX PRO
+# 6000s as on P1, so that the JIT caches on the volume carry over.
+name: bringup
+gpu: RTX PRO 6000 Blackwell     # PF1 checks the SKU
+gpu_count: 2
+interconnect: pcie              # PF1 checks the topology matches
+cache_dir: /workspace/cache/sm_120   # shared with P1 (PLAN §6.1)
+moe_config_dir: /workspace/cache/sm_120/moe_configs   # SGLANG_MOE_CONFIG_DIR; EP 2 tunes its own E=64,N=768 file
+kv_pool_tokens: 458752          # KV tokens per rank: 448K, ~44 GB next to ~32 GB of weights per GPU (estimate; PF4)
+mem_fraction_static: null       # null: SGLang's default; raise it if PF4 reports a pool below kv_pool_tokens
+server_flags:                   # overrides of engine.yaml's server_flags: two ranks, still 128 running per rank
+  tp_size: 2
+  attn_dp_size: 2
+  ep_size: 2
+  max_running_requests: 256
+stages_file: stages_bringup.yaml
+cells_file: cells_bringup.yaml
+moe_tuning_batch_sizes: [64, 512, 2048]   # three sizes: the tuning path, not P1's configs (estimate: ~5 min)
+requests_per_run: 40            # one short replay: its path, not a measurement
+replay_rates: [nominal]         # names from replay.yaml rate_fractions
+probe_requests_in_system: 24    # about twice what the pool holds: ~6 resident per rank x 2 ranks x 2 (estimate)

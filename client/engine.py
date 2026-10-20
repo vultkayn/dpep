@@ -1,11 +1,16 @@
-"""The running engine of one load, as the client drives it (PLAN §6.1-6.3): the layout of the load's
-run directory and the HTTP control calls. Line numbers are SGLang v0.5.22's.
+"""The engine of one load (PLAN §6.1-6.3, PF4): its launch command, start, readiness and stop, the
+layout of its run directory, and the HTTP control calls. Line numbers are SGLang v0.5.22's.
 
-B4 part only. The launch command and the start, readiness, readback and stop of the server come with
-the pod stage (OUTLINE.md, client/engine.py). The calls are synchronous: the client makes them only
-while none of its requests is being timed.
+The control calls are synchronous; a caller that times requests meanwhile (the replay's sampled
+profile windows) makes them in a thread.
 """
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -63,3 +68,103 @@ def start_profile(server_url: str, output_dir: Path, start_forward_ct: int | Non
 def stop_profile(server_url: str) -> None:
     """End the trace of a start_profile without num_steps; returns once every rank has written it."""
     post_control(server_url, "/stop_profile")
+
+
+def build_server_command(engine_config: dict, platform_config: dict, load_name: str,
+                         run_dir: Path) -> tuple[list[str], dict[str, str]]:
+    """The launch_server argv and environment of one engine load.
+
+    Flags, later ones winning: engine.yaml's server_flags, the platform's server_flags (the bring-up's
+    single rank), the load's overrides; then the platform's KV pool per rank (--max-total-tokens, which
+    caps each rank's own capacity, mem_cache/kv_cache_configurator.py:2777) and its
+    mem_fraction_static if set, unless the load sets pin_kv_pool: false; then the per-run paths. A
+    flag set to true is passed bare, one set to false is left out (both kinds are store_true flags).
+    Environment: this process's, engine.yaml's server_env, the platform's tuned MoE configs
+    (SGLANG_MOE_CONFIG_DIR), and the run directory's trace and plugin-log directories.
+    """
+    load_flags = {name: value for name, value in engine_config["loads"][load_name].items() if name != "pin_kv_pool"}
+    server_url = urllib.parse.urlsplit(engine_config["server_url"])
+    flags = {"model_path": engine_config["model_path"], "host": server_url.hostname, "port": server_url.port,
+             **engine_config["server_flags"], **platform_config["server_flags"], **load_flags}
+    if pins_kv_pool(engine_config, load_name):
+        flags["max_total_tokens"] = platform_config["kv_pool_tokens"]
+        if platform_config["mem_fraction_static"] is not None:
+            flags["mem_fraction_static"] = platform_config["mem_fraction_static"]
+    flags["export_metrics_to_file_dir"] = run_dir / REQUEST_METRICS_SUBDIR
+    command = [sys.executable, "-m", "sglang.launch_server"]
+    for name, value in flags.items():
+        if value is not False:
+            command += ["--" + name.replace("_", "-")] + ([] if value is True else [str(value)])
+    environment = {**os.environ, **engine_config["server_env"],
+                   "SGLANG_MOE_CONFIG_DIR": platform_config["moe_config_dir"],
+                   "SGLANG_TORCH_PROFILER_DIR": str(run_dir / TRACES_SUBDIR),
+                   "IVSG_LOG_DIR": str(run_dir / PLUGIN_LOGS_SUBDIR)}
+    return command, environment
+
+
+def pins_kv_pool(engine_config: dict, load_name: str) -> bool:
+    """Whether the load runs on the platform's pinned KV pool: all but those setting pin_kv_pool: false."""
+    return engine_config["loads"][load_name].get("pin_kv_pool", True)
+
+
+def start_server(command: list[str], environment: dict[str, str], log_path: Path) -> subprocess.Popen:
+    """Start the server in a process group of its own, its output appended to log_path (created with
+    its directory). Returns the launcher's process; stop_server ends the whole group."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("ab") as log_file:
+        return subprocess.Popen(command, env=environment, stdout=log_file, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+
+
+def wait_until_ready(server_url: str, process: subprocess.Popen, timeout_s: float, poll_s: float) -> None:
+    """Poll /ready every poll_s seconds until it answers 200: weights loaded, graphs captured and the
+    warm-up request done. Never /health, which injects a request into the scheduler. Fails if the
+    server process exits first, or after timeout_s seconds."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        assert process.poll() is None, ("server exited before it was ready", process.returncode)
+        try:
+            with urllib.request.urlopen(server_url + "/ready", timeout=poll_s) as response:
+                if response.status == 200:
+                    return
+        except (urllib.error.URLError, ConnectionError, TimeoutError):
+            pass   # not listening yet, or 503 while starting
+        assert time.monotonic() < deadline, f"server not ready after {timeout_s} s"
+        time.sleep(poll_s)
+
+
+def read_server_info(server_url: str) -> dict:
+    """/server_info: the resolved server arguments, the launch command, the scheduler's startup info
+    (max_total_num_tokens), the version, and internal_states, one per attention-DP rank (its token
+    capacity under memory_usage, its effective_max_running_requests_per_dp;
+    scheduler_components/internal_state.py:45-80)."""
+    with urllib.request.urlopen(server_url + "/server_info") as response:
+        return json.loads(response.read())
+
+
+def stop_server(process: subprocess.Popen, timeout_s: float, poll_s: float) -> None:
+    """End the server's process group: SIGTERM, then SIGKILL if a process of the group still runs after
+    timeout_s seconds, checked every poll_s seconds. Returns once none runs, so that the next load finds
+    the GPUs free."""
+    os.killpg(process.pid, signal.SIGTERM)
+    deadline = time.monotonic() + timeout_s
+    while process.poll() is None or running_group_members(process.pid):
+        if time.monotonic() > deadline:
+            os.killpg(process.pid, signal.SIGKILL)
+        time.sleep(poll_s)
+
+
+def running_group_members(process_group: int) -> list[int]:
+    """The pids of the group's processes that are not zombies. Read from /proc rather than with
+    killpg(group, 0), which zombies also pass: a container's init may never reap the server's
+    orphaned children."""
+    members = []
+    for stat_path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            # pid (comm) state ppid pgrp ...; comm may hold spaces and parentheses.
+            state, _, pgrp = stat_path.read_text().rpartition(")")[2].split()[:3]
+        except FileNotFoundError:   # exited meanwhile
+            continue
+        if int(pgrp) == process_group and state != "Z":
+            members.append(int(stat_path.parent.name))
+    return members

@@ -12,13 +12,17 @@ moe_layers: 48                       # MoE layers of the model (config.json: num
 random_token_id_range: [0, 151643]   # half-open; Qwen3's regular tokens, the specials start at 151643 (D10)
 server_url: http://127.0.0.1:30000   # SGLang's default port
 ready_timeout_s: 1800                # first boot: weight load + JIT compiles + graph capture (estimate)
+server_poll_s: 5                     # how often the client checks the server's readiness, and at a stop whether its
+                                     # processes are gone
+stop_timeout_s: 120                  # a stop sends SIGKILL to the processes still running after this long (estimate)
 flush_timeout_s: 120                 # a cache flush waits this long for every rank to go idle (estimate)
 profile_activities: [GPU]            # GPU kernels only; "GPU" maps to the CUDA activity, "CUDA" is ignored (PLAN §4)
 
 server_flags:            # common to every load; keys are launch_server flags with underscores
-  tp: 4                  # with attn_dp_size 4: attention TP 1 per rank (PLAN §4)
+  tp_size: 4             # with attn_dp_size 4: attention TP 1 per rank (PLAN §4); the exact option names, which
+                         # PF4 matches against the parser (`--tp` is only an abbreviation of --tp-size)
   attn_dp_size: 4        # DP attention over 4 ranks (user)
-  ep: 4                  # 32 of the 128 experts per rank (user)
+  ep_size: 4             # 32 of the 128 experts per rank (user)
   moe_a2a_backend: none  # gather-based EP, no DeepEP, on both platforms (D9)
   attention_backend: flashinfer
   max_running_requests: 512        # global; 128 per rank, the simulator's max_batch_size (PLAN §4)
@@ -35,6 +39,8 @@ server_env:
   SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS: "1"    # exact per-rank expert balance (D12)
   SGLANG_ENABLE_METRICS_DEVICE_TIMER: "1"     # GPU time per forward, read by the step log
   SGLANG_ENABLE_METRICS_DP_ATTENTION: "1"     # global_num_tokens and sync wait in the metrics
+  SGLANG_EXPOSE_OWN_ENV_VARS: "1"             # /server_info reports each rank's SGLANG_* variables, which PF4 reads
+                                              # back (scheduler_components/internal_state.py:139-141)
 
 loads:   # flag overrides per engine load (PLAN §6.1); an absent flag keeps SGLang's default
   large_chunk:       # cell L and I-split-large

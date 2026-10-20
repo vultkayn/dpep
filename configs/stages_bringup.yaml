@@ -1,0 +1,6 @@
+# The bring-up's stages (platform_bringup.yaml): every step of configs/stages.yaml on two loads, with the
+# Sarathi probe as the only one, so that choose_rates and one short replay run on its ceiling.
+- {load: null,        steps: [hardware_checks]}
+- {load: large_chunk, steps: [readback, census, cells]}
+- {load: sarathi,     steps: [readback, routing_check, census, cells, overhead_check, peak_memory, fit,
+                              ceiling_probe, choose_rates, replays]}

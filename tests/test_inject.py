@@ -27,7 +27,7 @@ ITERATION_S = 0.005   # long enough for a control call to return within one forw
 CELLS = {
     "decode_steps_between_injections": 3, "population_settle_steps": 2, "profiled_window_iterations": 6,
     "population_max_new_tokens": 1000, "token_id_seed": 0, "profile_lead_iterations": 4,
-    "step_log_poll_s": 0.001, "step_log_timeout_s": 10,
+    "step_log_poll_s": 0.001, "engine_wait_timeout_s": 10, "injection_attempts": 5,
     "cells": [
         {"name": "D", "load": "sarathi", "plain_steps": 5, "profiled_steps": 4,
          "configs": [{"population": {"all": [2, 64]}}]},
@@ -55,8 +55,10 @@ class RunCellsTest(unittest.TestCase):
         self.directory.cleanup()
 
     def run_cells(self, cells_config: dict) -> list[dict]:
-        asyncio.run(inject.run_cells(self.engine_config, cells_config, "sarathi", self.run_dir))
-        return [json.loads(line) for line in (self.run_dir / "cells.jsonl").read_text().splitlines()]
+        cells = [cell for cell in cells_config["cells"] if cell["load"] == "sarathi"]
+        records_path = self.run_dir / "cells.jsonl"
+        asyncio.run(inject.run_cells(self.engine_config, cells_config, cells, self.run_dir, records_path))
+        return [json.loads(line) for line in records_path.read_text().splitlines()]
 
     def test_runs_every_configuration_of_the_load(self):
         records = self.run_cells(CELLS)
@@ -65,7 +67,14 @@ class RunCellsTest(unittest.TestCase):
         windows = [record for record in records if record["record"] == "profile_window"]
         self.assertEqual([(config["cell"], config["config_index"]) for config in configs],
                          [("D", 0), ("I", 0), ("I", 1), ("S", 0), ("I-alone", 0)])
-        self.assertEqual(len(injections), 3 + 3 + 2 * N_RANKS + 4)
+        # Every repeat ran, the last attempt of each with its injections in one iteration.
+        repeats = {}
+        for injection in injections:
+            repeats.setdefault((injection["cell"], injection["config_index"], injection["repeat"]), {}).setdefault(
+                injection["attempt"], []).append(injection["forward_ct"])
+        self.assertEqual(len(repeats), 3 + 3 + 2 + 4)
+        for attempts in repeats.values():
+            self.assertEqual(len(set(attempts[max(attempts)])), 1, attempts)
 
         # The windows are the engine's, every rank started them on time, and their traces are written.
         self.assertEqual([(window["profile_id"], window["first_forward_ct"], window["last_forward_ct"])
@@ -116,6 +125,41 @@ class RunCellsTest(unittest.TestCase):
     def test_fails_when_the_population_ends_before_its_abort(self):
         cells_config = dict(CELLS, population_max_new_tokens=4, cells=CELLS["cells"][:1])
         with self.assertRaisesRegex(AssertionError, "population request ended"):
+            self.run_cells(cells_config)
+
+    def s_cell_records(self) -> list[dict]:
+        cells_config = dict(CELLS, cells=[cell for cell in CELLS["cells"] if cell["name"] == "S"])
+        return [record for record in self.run_cells(cells_config) if record["record"] == "injection"]
+
+    def test_attempts_a_repeat_again_until_its_injections_run_in_one_iteration(self):
+        self.fake_engine.injections_to_hold = 1   # the first attempt's last rank runs one forward late
+        injections = self.s_cell_records()
+        first_attempt = [injection["forward_ct"] for injection in injections
+                         if (injection["repeat"], injection["attempt"]) == (0, 0)]
+        self.assertEqual(len(set(first_attempt)), 2)
+        self.assertGreaterEqual(max(injection["attempt"] for injection in injections if injection["repeat"] == 0), 1)
+
+    def test_fails_when_injections_never_run_in_one_iteration(self):
+        self.fake_engine.injections_to_hold = 10 ** 6
+        with self.assertRaisesRegex(AssertionError, "never ran in one iteration"):
+            self.s_cell_records()
+
+    def test_fails_when_an_injection_is_never_scheduled(self):
+        self.fake_engine.injections_to_hold, self.fake_engine.hold_forwards = 1, 10 ** 9
+        cells_config = dict(CELLS, engine_wait_timeout_s=0.5,
+                            cells=[cell for cell in CELLS["cells"] if cell["name"] == "S"])
+        with self.assertRaisesRegex(AssertionError, "no chunk of"):
+            self.run_cells(cells_config)
+
+    def test_fails_when_a_population_request_is_retracted(self):
+        self.fake_engine.retract_at_forward_ct = 5   # during the D cell's plain steps
+        with self.assertRaisesRegex(AssertionError, "population request retracted"):
+            self.run_cells(dict(CELLS, cells=CELLS["cells"][:1]))
+
+    def test_refuses_a_run_directory_that_already_holds_cells(self):
+        cells_config = dict(CELLS, cells=CELLS["cells"][:1])
+        self.run_cells(cells_config)
+        with self.assertRaisesRegex(AssertionError, "cells already run"):
             self.run_cells(cells_config)
 
     def test_fails_when_the_first_cell_has_no_population(self):

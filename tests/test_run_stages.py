@@ -1,0 +1,127 @@
+"""client/run_stages.py (PLAN §6.1, §6.4): the resume after a failed step, and the replay's sampled profile
+windows (D17) against tests/fake_engine.py, a window still pending or open when the replay stops
+included. CPU only; needs aiohttp (in the SGLang image), skipped without it; from the repository root:
+    PYTHONPATH=~/thunderagent-replay python3 -m unittest discover -s tests
+"""
+import asyncio
+import json
+import shutil
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+try:
+    import aiohttp  # noqa: F401
+except ModuleNotFoundError:
+    raise unittest.SkipTest("aiohttp is not installed; it is in the SGLang image")
+
+from client import engine, inject, run_stages
+from fake_engine import FakeEngine
+
+CONFIGS = Path(__file__).resolve().parent.parent / "configs"
+N_RANKS = 4
+ITERATION_S = 0.005
+
+
+class ResumeTest(unittest.TestCase):
+    def test_a_rerun_skips_finished_steps_in_a_new_run_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            configs_dir = Path(directory) / "configs"
+            shutil.copytree(CONFIGS, configs_dir)
+            (configs_dir / "stages_test.yaml").write_text(yaml.safe_dump([{"load": None, "steps": ["first", "second"]}]))
+            platform = yaml.safe_load((configs_dir / "platform_rtx6000.yaml").read_text())
+            (configs_dir / "platform_test.yaml").write_text(yaml.safe_dump(dict(platform, stages_file="stages_test.yaml")))
+            calls = []
+
+            def step(name: str, fails: bool):
+                def run(run, stage_index, stage, run_dir):
+                    calls.append((name, run_dir.name))
+                    assert not fails, f"{name} failed"
+                return run
+
+            results_dir = Path(directory) / "results"
+            with mock.patch.dict(run_stages.STEPS, {"first": step("first", False), "second": step("second", True)}):
+                with self.assertRaisesRegex(AssertionError, "second failed"):
+                    run_stages.run_platform(configs_dir, "test", results_dir)
+            with mock.patch.dict(run_stages.STEPS, {"first": step("first", False), "second": step("second", False)}):
+                run_stages.run_platform(configs_dir, "test", results_dir)
+                run_stages.run_platform(configs_dir, "test", results_dir)   # all finished: nothing runs
+            self.assertEqual(calls, [("first", "0-no_engine-1"), ("second", "0-no_engine-1"), ("second", "0-no_engine-2")])
+            finished = [json.loads(line) for line in (results_dir / "test" / "steps.jsonl").read_text().splitlines()]
+            self.assertEqual([(record["step"], Path(record["run_dir"]).name) for record in finished],
+                             [("first", "0-no_engine-1"), ("second", "0-no_engine-2")])
+            self.assertTrue((results_dir / "test" / "0-no_engine-2" / "configs" / "cells.yaml").exists())
+
+
+class SampledWindowsTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.run_dir = Path(self.directory.name) / "run"
+        self.fake_engine = FakeEngine(self.run_dir / engine.PLUGIN_LOGS_SUBDIR, N_RANKS, ITERATION_S)
+        read_config = lambda name: yaml.safe_load((CONFIGS / f"{name}.yaml").read_text())
+        configs = {"engine": dict(read_config("engine"), server_url=self.fake_engine.start()),
+                   "replay": dict(read_config("replay"), sampled_windows={"interval_s": 0.1, "iterations": 6}),
+                   "cells": dict(read_config("cells"), step_log_poll_s=0.001, engine_wait_timeout_s=10)}
+        self.run = run_stages.PlatformRun(configs, CONFIGS, "test", Path(self.directory.name), {})
+        self.follower = inject.StepLogFollower(self.run_dir / engine.PLUGIN_LOGS_SUBDIR / "steplog", N_RANKS, 0.001, 10)
+
+    def tearDown(self):
+        self.fake_engine.stop()
+        self.directory.cleanup()
+
+    def test_windows_during_a_replay(self):
+        request_list = [{"arrival_time": 30.0 * index, "prefix": 16, "n_prefill": 8, "n_decode": 60} for index in range(10)]
+        records_path = self.run_dir / "replays" / "run.jsonl"
+        windows = asyncio.run(run_stages.replay_with_sampled_windows(self.run, self.run_dir, request_list, "run",
+                                                                     records_path))
+        self.assertGreaterEqual(len(windows), 2)
+        # The engine's windows that traced a forward; a window still pending at the stop was cleared by an
+        # empty one, and dropped.
+        self.assertEqual([(window["profile_id"], window["first_forward_ct"], window["last_forward_ct"]) for window in windows],
+                         [traced for traced in self.fake_engine.profile_windows if traced[2] >= traced[1]])
+        self.assertIsNone(self.fake_engine.profile)   # nothing left pending for the next replay
+        self.assertTrue(all(Path(window["trace_dir"]).is_dir() for window in windows))
+
+    def window(self, profile_id: str, first_forward_ct: int, num_steps: int) -> dict:
+        trace_dir = self.run_dir / engine.TRACES_SUBDIR / profile_id
+        engine.start_profile(self.run.configs["engine"]["server_url"], trace_dir, first_forward_ct, num_steps, ["GPU"], profile_id)
+        return {"record": "profile_window", "profile_id": profile_id, "trace_dir": str(trace_dir),
+                "num_steps": num_steps, "first_forward_ct": first_forward_ct, "last_forward_ct": None}
+
+    def test_a_window_open_when_the_replay_stops_is_ended(self):
+        engine_config = self.run.configs["engine"]
+        body = json.dumps({"rid": "r", "input_ids": [1, 2], "stream": False, "routed_dp_rank": 0,
+                           "sampling_params": {"max_new_tokens": 10_000},
+                           "kv_hints": {"actions": [{"payload": {"prefix_tokens": 0}}]}}).encode()
+
+        async def decode_then_abort() -> list[dict]:
+            async with aiohttp.ClientSession(engine_config["server_url"]) as session:
+                request = asyncio.create_task(session.post("/generate", data=body))
+                await asyncio.sleep(0.05)
+                windows = [self.window("open", self.fake_engine.forward_ct + 2, 1000)]
+                await asyncio.sleep(0.05)
+                engine.abort_all_requests(engine_config["server_url"])
+                (await request).close()
+                return windows
+
+        windows = asyncio.run(decode_then_abort())
+        time.sleep(0.05)
+        run_stages.end_profile_windows(self.follower, engine_config, windows)
+        self.assertEqual(windows[0]["last_forward_ct"], self.fake_engine.profile_windows[0][2])
+        self.assertIsNone(self.fake_engine.profile)
+
+    def test_a_window_pending_when_the_replay_stops_is_dropped(self):
+        engine_config = self.run.configs["engine"]
+        windows = [self.window("pending", 1000, 6)]
+        run_stages.end_profile_windows(self.follower, engine_config, windows)
+        self.assertEqual(windows, [])
+        self.assertIsNone(self.fake_engine.profile)
+        self.assertFalse((self.run_dir / engine.TRACES_SUBDIR / "pending").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

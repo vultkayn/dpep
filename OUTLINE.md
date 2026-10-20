@@ -32,22 +32,22 @@ Three facts shape the whole outline:
 | `ivsg/steplog.py` | one row per rank and iteration, device time, delayer decisions | 7.1 | 150 (B3: 194, 98 of code) |
 | `ivsg/dispatch_log.py` | every load-balancer pick, in the DP controller | 7.4 | 40 (B5: 51, 22 of code) |
 | `client/requests.py` | the request list, from thunderagent-replay's generator | 6.3 | 50 (B1: 121, B4: 147) |
-| `client/engine.py` | launch command from configs, start, readback, profile, abort, stop | 6.1, PF4 | 110 (B4 part: 65, 24 of code) |
-| `client/inject.py` | populations and injections of the controlled cells | 6.2 | 150 (B4: 359, 222 of code) |
+| `client/engine.py` | launch command from configs, start, readback, profile, abort, stop | 6.1, PF4 | 110 (B4 part: 65, 24 of code; B6: 170, 89 of code) |
+| `client/inject.py` | populations and injections of the controlled cells | 6.2 | 150 (B4: 359, 222 of code; B6: 395, 240 of code) |
 | `client/replay.py` | open-loop replay and closed-loop ceiling probe | 6.3 | 150 (B4: 176, 92 of code) |
-| `client/preflight.py` | PF2 and PF4-PF8 checks | 9 | 100 |
-| `client/run_stages.py` | the ordered stages of one platform, resumable | 6.1, 6.4 | 100 |
-| `client/moe_scan.py` | the MoE staircase: one rank's expert compute over Σ, one GPU | 6.5 | 50 |
+| `client/preflight.py` | PF1, PF2 and PF4-PF8 checks | 9 | 100 (B6: 252, 171 of code) |
+| `client/run_stages.py` | the ordered stages of one platform, resumable; the replay's sampled windows (B6) | 6.1, 6.4 | 100 (B6: 390, 269 of code) |
+| `client/moe_scan.py` | the MoE staircase: one rank's expert compute over Σ, one GPU | 6.5 | 50 (B6: 91, 61 of code) |
 | `analysis/join.py` | step log rows → one row per cluster iteration | 7.1 | 60 (B5: 86, 52 of code) |
 | `analysis/traces.py` | kernel classes, worker cost, MoE phase, wait and transfer | 6.5, 7.2 | 200 (B5: 174, 98 of code) |
 | `analysis/fit.py` | the simulator's constants, residuals, hold-outs, transfer law, MoE staircase | 6.5 | 160 (B5: 289, 177 of code) |
 | `analysis/ceiling.py` | measured ceiling and replay rates | 6.3 | 40 (B5: 49, 22 of code) |
 | `analysis/compare.py` | simulator runs and real metrics, side by side (C3) | 6.3 | 110 (B5: 148, 82 of code) |
-| `analysis/to_sim_trace.py` | real runs in the simulator's trace schema | 7.4 | 120 (B5: 138, 93 of code) |
+| `analysis/to_sim_trace.py` | real runs in the simulator's trace schema | 7.4 | 120 (B5: 138, 93 of code; B6: 173, 113 of code) |
 | **Python** | | | **~1,720** |
-| `pod/bootstrap.sh` | stock image → ready pod; caches on the volume | 6.1 | 80 |
-| `pod/hardware_checks.sh` | PF1 topology, PF2 nccl-tests, PF3 MoE tuning | 9 | 60 |
-| `pod/stages.sh` | tmux wrapper around `run_stages`, EXIT lines | 6.4 | 40 |
+| `pod/bootstrap.sh` | stock image → ready pod; caches on the volume | 6.1 | 80 (B6: 88, 65 of code) |
+| `pod/hardware_checks.sh` | PF1 topology, PF2 nccl-tests, PF3 MoE tuning | 9 | 60 (B6: 67, 52 of code) |
+| `pod/stages.sh` | tmux wrapper around `run_stages`, EXIT lines | 6.4 | 40 (B6: 18, 12 of code) |
 | **Shell** | | | **~180** |
 | `configs/*.yaml` | 7 files, documented as below | | ~300 |
 | thunderagent-replay | `sglang_total_tokens`, `steps.host` | 6.3, 7.4 | ~100 |
@@ -55,6 +55,10 @@ Three facts shape the whole outline:
 The Python total is ~10 % over PLAN §10.3's indicative 1,500. The two
 largest files, `traces.py` and `inject.py`, are where a review would
 look for cuts first.
+
+*B6 (2026-10-20): `run_stages.py` and `preflight.py` grew well past their
+estimates; their notes below say what the outline had not foreseen. The
+Python of client/ and analysis/ is now 2,574 lines, 1,543 of code (ivsg/ not counted).*
 
 ## configs/
 
@@ -272,6 +276,16 @@ values: the workload arguments of `client/requests.py`, `--workers 4`,
 and `--config <fitted cost file>`. The default policy's `max_tokens`
 (65536 per iteration) is left at its default: it never binds, since 4
 ranks × 2048 = 8192.
+
+*B6 config changes: cells.yaml `engine_wait_timeout_s` (was `step_log_timeout_s`) and
+`injection_attempts`; engine.yaml `tp_size`/`ep_size` (exact option names), `SGLANG_EXPOSE_OWN_ENV_VARS`,
+`server_poll_s`, `stop_timeout_s`; platform files `moe_config_dir`, `server_flags`, `stages_file`,
+`cells_file`, `moe_tuning_batch_sizes` (the defaults plus 6144 and 8192), `requests_per_run` (moved from
+replay.yaml); replay.yaml `sampled_windows`, `ceiling_probe.requests`; preflight.yaml
+`link_law_collectives`, `positional_kernel_patterns`, `routing_check`, `census_cells`, `peak_memory`
+(`moe_tokens_per_rank_tolerance` dropped); stages.yaml runs `census` on large_chunk too, before its
+cells; new files `pod.yaml`, and the bring-up's `platform_bringup.yaml`, `cells_bringup.yaml`,
+`stages_bringup.yaml` (D8 revised).*
 
 **`stages.yaml`**: the run order of PLAN §6.1, 2 → 1 → 3 → 4 → 3 → 1.
 `run_stages` starts the stage's load (none for the first), runs its
@@ -533,7 +547,10 @@ def mock_prefix_hints(rid: str, prefix_tokens: int) -> dict:
     """The kv_hints envelope carrying H as a "mock_prefix" action (kv_hints.py:16-40)."""
 ```
 
-**`engine.py`** (PLAN §6.1, PF4). *B4 wrote only what the client calls: `flush_cache`,
+**`engine.py`** (PLAN §6.1, PF4). *B6 wrote the launch half as outlined, plus `pins_kv_pool` and
+`running_group_members`: the stop reads the group's live processes from /proc, since a container's
+init may never reap orphans and `killpg(group, 0)` passes zombies. Flags merge engine.yaml's, the
+platform's `server_flags` (the bring-up's two ranks) and the load's; false drops a flag.* *B4 wrote only what the client calls: `flush_cache`,
 `abort_all_requests`, `start_profile`, a new `stop_profile` (an idle engine's window), synchronous with
 urllib, and the run directory's subdirectories (`request_metrics/`, `traces/`, `plugin_logs/` =
 IVSG_LOG_DIR). The launch half comes with the pod stage, which also fixes the cache layout. Found in
@@ -563,7 +580,16 @@ def start_profile(server_url: str, output_dir: Path, start_forward_ct: int, num_
 def stop_server(process: subprocess.Popen, timeout_s: float) -> None: ...
 ```
 
-**`inject.py`** (PLAN §6.2). *Implemented in B4 with these changes, all checked in the pinned source:*
+**`inject.py`** (PLAN §6.2). *B6 closed the review's pod-time risks: `run_injections` replaces
+`send_injections` and waits on the step log before the responses (a request never scheduled sends
+none), both against `engine_wait_timeout_s` (was `step_log_timeout_s`); a repeat whose injections
+straddle two iterations (cell S: a batch request cannot pin items to different ranks,
+`io_struct.py:298, 1031`, and a paused engine holds requests at the tokenizer,
+`tokenizer_manager.py:939`) is attempted again, up to `injection_attempts`, every attempt recorded;
+`check_requests` fails on a population request prefilled twice (a retraction) or a failed injection,
+and every response must report `num_retractions` 0; `run_cells` takes its cells and records file
+(PF4's peak cell and PF6's census reuse it) and refuses an existing records file.*
+*Implemented in B4 with these changes, all checked in the pinned source:*
 - *`StepLogFollower`, a class, replaces `wait_for_iterations(run_dir, n)`: the read positions persist
   between waits. It keeps each rank's latest step row, each request's chunks, and the running
   population, whose requests every wait checks: a population that ended early would idle the engine
@@ -638,7 +664,9 @@ async def probe_ceiling(server_url: str, requests: list[dict], requests_in_syste
 ```
 
 **`moe_scan.py`** (PLAN §6.5, D16). Runs on one GPU after PF3, before
-any engine load.
+any engine load. *B6: as outlined; `fused_experts` and `_simulate_balanced_routing` checked in the image;
+the global server arguments set as the tuning script sets them. The tuning script's own benchmark
+does not fit: it routes all 8 slots to the local experts, 4 x a rank's work.*
 ```python
 def time_expert_compute_ms(iteration_tokens: int, model_config: dict, ep_size: int,
                            repeats: int) -> float:
@@ -655,6 +683,14 @@ def run_moe_scan(engine_config: dict, preflight_config: dict, output_path: Path)
 
 **`preflight.py`** (PLAN §9). Each check returns the list of its
 failures, empty when it passes; `run_stages` stops on any failure.
+*B6 departures: `check_topology` (PF1) added; `check_readback` parses the launch command with SGLang's
+own parser and compares every flag it sets with /server_info, checks each rank's pool, running-request
+cap and `server_env` (SGLANG_EXPOSE_OWN_ENV_VARS), and PF3's loaded MoE config from the server log;
+`check_routing_and_plugins` is async and drives the engine (pinned injections, then one request the
+load balancer places, for the dispatch log); `peak_memory_cell` and `run_census_window` build PF4's and
+PF6's workloads from preflight.yaml in cells notation, run by `inject.run_cells`; PF6 classes the GEMMs
+by `positional_kernel_patterns`; PF7's token balance is PF4's readback of the routing override, the
+counts being in no log.*
 ```python
 def fit_link_law(nccl_tests_output: Path) -> dict:
     """PF2: t = a + bytes / B per collective."""
@@ -686,6 +722,14 @@ def choose_rates(results_dir: Path, replay_config: dict) -> dict[str, float]:
 ```
 `python -m client.run_stages --platform rtx6000` is the only command the
 pod runs; `pod/stages.sh` wraps it in tmux.
+*B6: `python -m client.run_stages <configs_dir> <platform> <results_dir>`. Departures: a run directory per
+engine start, `<stage>-<load>-<attempt>`, since a restarted engine's step log starts over; `steps.jsonl`
+records each finished step with its run directory, so a step reads earlier ones' outputs wherever they
+ran, and each replay is a step of its own; a step that sends requests flushes the cache first; `cells`
+reduces its windows to trace_costs.jsonl; `fit` is a spawned process that `choose_rates` joins, or
+redoes in a rerun that lost it; the replay's sampled windows (D17: `sample_profile_windows`,
+`end_profile_windows`, `replay_with_sampled_windows`) live here, since replay.py cannot import inject.py.
+`choose_rates` writes fit/rates.json; there is no separate function.*
 
 ## analysis/
 
@@ -848,6 +892,12 @@ def write_trace(trace: dict, path: Path) -> None:
 
 ## pod/
 
+*B6: all three as outlined, every path and version from the new `configs/pod.yaml`. Found in the
+image: Ray, which the tuning script imports, is missing (installed under `/sgl-workspace/constraints.txt`,
+which leaves everything else alone); torch loads the pip NCCL 2.30.7, the system one is 2.28.3, so
+nccl-tests links against the pip one and runs with it on LD_LIBRARY_PATH, its version checked; the tuned
+config is moved to `<moe_config_dir>/configs/triton_<version>/` under the name the engine looks up.*
+
 - **`bootstrap.sh`**: on the stock image, checks the SGLang version,
   links every cache to `/workspace/cache/<gpu_arch>/`, installs `ivsg`
   and the client's dependencies, builds nccl-tests if missing, starts
@@ -920,5 +970,5 @@ edits (2ec3f46, ca97df7, fabbb77, 8152ccd, bf39439, e146515).
     after the user's uncommitted edits to `simulator.py` and
     `visualize.py` have landed;
   - `~/sglang-v0.5.22`, read only.
-- **First engine contact** is the 1-GPU bring-up pod (D8). The local
+- **First engine contact** is the 2-GPU bring-up pod (D8, revised in B6). The local
   GPU cannot run the CUDA 13.0 image.

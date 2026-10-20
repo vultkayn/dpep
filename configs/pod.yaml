@@ -1,0 +1,15 @@
+# The pod: its layout on the network volume, and what the stock image lacks (PLAN §6.1, D11). Read by
+# pod/*.sh. The volume refuses chmod and `sed -i`: the scripts run with `bash`, and a config is edited by
+# rewriting it whole.
+repository: /workspace/interference-validation    # this checkout, copied to the volume
+simulator_checkout: /workspace/thunderagent-replay  # on PYTHONPATH: client/requests.py and analysis/ import its simulator
+hf_home: /workspace/hf                 # the weights (61 GB), downloaded at the first boot
+results_dir: /workspace/results        # client/run_stages.py's
+env_file: /root/ivsg_env.sh            # the environment bootstrap.sh writes at every boot; .bashrc and stages.sh source it
+python: /opt/sglang/bin/python         # the image's environment, SGLang's
+constraints_file: /sgl-workspace/constraints.txt   # the image's pins, which extra_packages must leave alone
+extra_packages: [ray==2.59.0]          # the MoE tuning script's (benchmark/kernels/fused_moe_triton): not in the image;
+                                       # resolved under constraints_file, it adds ray alone (checked 2026-10-20)
+tuning_script: /sgl-workspace/sglang/benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton.py   # PF3 (D7)
+nccl_tests_tag: v2.21.1                # NVIDIA/nccl-tests, built once per GPU architecture into <cache_dir>/nccl-tests,
+                                       # against the NCCL torch loads (pip nvidia-nccl), not the image's system one
