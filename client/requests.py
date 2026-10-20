@@ -119,3 +119,29 @@ def mock_prefix_hints(rid: str, prefix_tokens: int) -> dict:
             "actions": [{"action_id": MOCK_PREFIX_ACTION_TYPE, "action_type": MOCK_PREFIX_ACTION_TYPE,
                          "action_version": MOCK_PREFIX_ACTION_VERSION,
                          "payload": {"prefix_tokens": prefix_tokens}}]}
+
+
+def generate_request_body(rid: str, token_ids: list[int], prefix_tokens: int, max_new_tokens: int,
+                          stream: bool, routed_dp_rank: int | None) -> bytes:
+    """The JSON body of one /generate request (v0.5.22 managers/io_struct.py GenerateReqInput).
+
+    rid: request_id's.
+    token_ids: the input ids, random_token_ids'.
+    prefix_tokens: H, how many of the first input ids are a mock prefix (mock_prefix_hints); 0 for none.
+    max_new_tokens: output tokens, generated past any end-of-sequence token; the first one comes out of
+        the last prefill chunk, as the simulator's n_decode counts it (simulator.py Request.advance).
+    stream: send each output token as it comes, as a server-sent event.
+    routed_dp_rank: the attention-DP rank the request is pinned to; None lets the load balancer pick.
+    Sampling is greedy: temperature 0 means top-k 1 in SGLang.
+    """
+    return json.dumps({"rid": rid, "input_ids": token_ids, "stream": stream, "routed_dp_rank": routed_dp_rank,
+                       "sampling_params": {"max_new_tokens": max_new_tokens, "ignore_eos": True, "temperature": 0},
+                       "kv_hints": mock_prefix_hints(rid, prefix_tokens)}).encode()
+
+
+def measured_request_indices(n_requests: int, warmup_fraction: float, cooldown_fraction: float) -> range:
+    """The measured requests of a list of n_requests, as indices in arrival order: all but the first
+    warmup_fraction and the last cooldown_fraction, by count, and at least one, by the rule of the
+    simulator's System.metrics (simulator.py)."""
+    first = int(warmup_fraction * n_requests)
+    return range(first, max(first + 1, n_requests - int(cooldown_fraction * n_requests)))

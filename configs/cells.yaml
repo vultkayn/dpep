@@ -10,6 +10,12 @@ population_settle_steps: 10           # steps discarded after a population is ad
 profiled_window_iterations: 12        # traced iterations around each profiled injection (PLAN §6.2)
 population_max_new_tokens: 1024       # outlasts any configuration (<= ~120 iterations); the population is aborted
                                       # at the end. SGLang reserves it per running request, so keep it modest.
+token_id_seed: 0                      # the random input ids of every population and injection request (D10)
+profile_lead_iterations: 4            # a window starts this many forwards past the step log's latest, so that every
+                                      # rank has the request before (checked; estimate: the call takes ~1 forward)
+step_log_poll_s: 0.005                # how often the client reads the step log while waiting, ~1/6 of a decode step
+step_log_timeout_s: 600               # a wait on the step log fails after this long; covers first-use JIT compiles
+                                      # (estimate)
 cells:
   - name: D                 # decode law: N and the KV sum vary independently (PLAN §6.5)
     load: sarathi

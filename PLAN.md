@@ -442,6 +442,7 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-30B-A3B-Instruct-2507 \
   --max-running-requests 512 --max-total-tokens <D6: 688128 P1, 524288 P2> \
   --mem-fraction-static <PF4: the fraction that holds that pool> --context-length 262144 \
   --enable-dp-lm-head --load-balance-method total_tokens \
+  --incremental-streaming-output \
   --enable-metrics --export-metrics-to-file --export-metrics-to-file-dir <run>/req \
   --skip-tokenizer-init
 # env: SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1
@@ -1125,7 +1126,15 @@ values.
     probably Σ padded_tokens; PF6's kernel shapes settle it. Reading the
     batch at launch costs one pass over at most 128 requests per rank and
     iteration, before the forward is launched; it shows in `steps.host`.
-- **B4** `client/inject.py`, `client/replay.py`.
+- **B4** `client/inject.py`, `client/replay.py`. **Done 2026-10-20:**
+  - `client/inject.py` (the cells, paced on the step log), `client/replay.py` (open loop and ceiling
+    probe), the client's half of `client/engine.py` (flush, abort, profile; the run directory), two
+    helpers in `client/requests.py`; OUTLINE.md lists the departures. Sizes: inject 359 lines (222 of
+    code) against 150, replay 176 against 150;
+  - `--incremental-streaming-output` added to the deployment (§6.1): without it, each streamed event
+    repeats all the output so far;
+  - `tests/fake_engine.py`, a fake SGLang server and step log, and `tests/test_inject.py`,
+    `tests/test_replay.py`; they need aiohttp (in the SGLang image) and skip without it.
 - **B5** `analysis/` + tests on synthetic traces and logs.
 - **B6** `pod/`; first run on the 1-GPU bring-up pod (dp = 1).
 - **B7** P1, then P2.

@@ -25,6 +25,17 @@ class RequestListTest(unittest.TestCase):
         self.assertLessEqual(max(r["prefix"] for r in request_list), 200000)  # the D4 caps reach the simulator
         self.assertLessEqual(max(r["n_decode"] for r in request_list), 8192)
 
+    def test_measured_indices_are_the_simulators(self):
+        for n_requests in (1, 9, 50):
+            argv = requests.simulator_workload_args(REPLAY["workload"], n_requests, 5e-4, 1) + [
+                "--warmup", str(REPLAY["warmup_fraction"]), "--cooldown", str(REPLAY["cooldown_fraction"]),
+                "--config", "--shy"]
+            system, options, _ = simulator.setup(argv)
+            system.run()
+            measured = requests.measured_request_indices(n_requests, options.warmup, options.cooldown)
+            self.assertEqual(len(measured), system.metrics(options.warmup, options.cooldown)["measured"])
+            self.assertEqual(measured.start, int(options.warmup * n_requests))
+
     def test_file_round_trip(self):
         request_list = requests.generate_request_list(REPLAY["workload"], 20, 5e-4, 1)
         with tempfile.TemporaryDirectory() as directory:

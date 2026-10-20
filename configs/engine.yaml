@@ -10,6 +10,7 @@ model_path: Qwen/Qwen3-30B-A3B-Instruct-2507
 random_token_id_range: [0, 151643]   # half-open; Qwen3's regular tokens, the specials start at 151643 (D10)
 server_url: http://127.0.0.1:30000   # SGLang's default port
 ready_timeout_s: 1800                # first boot: weight load + JIT compiles + graph capture (estimate)
+flush_timeout_s: 120                 # a cache flush waits this long for every rank to go idle (estimate)
 profile_activities: [GPU]            # GPU kernels only; "GPU" maps to the CUDA activity, "CUDA" is ignored (PLAN §4)
 
 server_flags:            # common to every load; keys are launch_server flags with underscores
@@ -25,6 +26,7 @@ server_flags:            # common to every load; keys are launch_server flags wi
   enable_metrics: true             # per-request timestamps in meta_info (PLAN §4)
   export_metrics_to_file: true     # one JSON line per request; the directory is per run, added by the code
   skip_tokenizer_init: true        # the client sends token ids
+  incremental_streaming_output: true  # a streamed event carries only its new tokens, not all the output so far
 
 server_env:
   SGLANG_PLUGINS: ivsg                        # allow-list of plugin entry points

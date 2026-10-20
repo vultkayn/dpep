@@ -31,10 +31,10 @@ Three facts shape the whole outline:
 | `ivsg/rank_log.py` *(B3)* | the per-rank JSONL logs, moved out of `mock_prefix.py` | 5, 7.1 | B3: 32 |
 | `ivsg/steplog.py` | one row per rank and iteration, device time, delayer decisions | 7.1 | 150 (B3: 194, 98 of code) |
 | `ivsg/dispatch_log.py` | every load-balancer pick, in the DP controller | 7.4 | 40 |
-| `client/requests.py` | the request list, from thunderagent-replay's generator | 6.3 | 50 |
-| `client/engine.py` | launch command from configs, start, readback, profile, abort, stop | 6.1, PF4 | 110 |
-| `client/inject.py` | populations and injections of the controlled cells | 6.2 | 150 |
-| `client/replay.py` | open-loop replay and closed-loop ceiling probe | 6.3 | 150 |
+| `client/requests.py` | the request list, from thunderagent-replay's generator | 6.3 | 50 (B1: 121, B4: 147) |
+| `client/engine.py` | launch command from configs, start, readback, profile, abort, stop | 6.1, PF4 | 110 (B4 part: 65, 24 of code) |
+| `client/inject.py` | populations and injections of the controlled cells | 6.2 | 150 (B4: 359, 222 of code) |
+| `client/replay.py` | open-loop replay and closed-loop ceiling probe | 6.3 | 150 (B4: 176, 92 of code) |
 | `client/preflight.py` | PF2 and PF4-PF8 checks | 9 | 100 |
 | `client/run_stages.py` | the ordered stages of one platform, resumable | 6.1, 6.4 | 100 |
 | `client/moe_scan.py` | the MoE staircase: one rank's expert compute over Σ, one GPU | 6.5 | 50 |
@@ -479,7 +479,9 @@ estimated_tokens, winner.
 Runs on the pod, next to the engine. Async HTTP to the server; every
 function that writes takes the run directory.
 
-**`requests.py`** (PLAN §6.3)
+**`requests.py`** (PLAN §6.3). *B4 added `generate_request_body` (the encoded /generate body, shared by
+inject and replay) and `measured_request_indices` (the simulator's measured slice, checked against
+System.metrics).*
 ```python
 def generate_request_list(workload: dict, n_requests: int, rate_per_ms: float,
                           seed: int) -> list[dict]:
@@ -509,7 +511,13 @@ def mock_prefix_hints(rid: str, prefix_tokens: int) -> dict:
     """The kv_hints envelope carrying H as a "mock_prefix" action (kv_hints.py:16-40)."""
 ```
 
-**`engine.py`** (PLAN §6.1, PF4)
+**`engine.py`** (PLAN §6.1, PF4). *B4 wrote only what the client calls: `flush_cache`,
+`abort_all_requests`, `start_profile`, a new `stop_profile` (an idle engine's window), synchronous with
+urllib, and the run directory's subdirectories (`request_metrics/`, `traces/`, `plugin_logs/` =
+IVSG_LOG_DIR). The launch half comes with the pod stage, which also fixes the cache layout. Found in
+the source: `with_stack` defaults to True unless sent False; a rank past `start_step` starts at its next
+forward; the trace is written in the forward after the window; `/flush_cache` also empties the device
+allocator cache (`scheduler.py:5363`).*
 ```python
 def build_server_command(engine_config: dict, platform_config: dict, load_name: str,
                          run_dir: Path) -> tuple[list[str], dict[str, str]]:
@@ -533,7 +541,29 @@ def start_profile(server_url: str, output_dir: Path, start_forward_ct: int, num_
 def stop_server(process: subprocess.Popen, timeout_s: float) -> None: ...
 ```
 
-**`inject.py`** (PLAN §6.2)
+**`inject.py`** (PLAN §6.2). *Implemented in B4 with these changes, all checked in the pinned source:*
+- *`StepLogFollower`, a class, replaces `wait_for_iterations(run_dir, n)`: the read positions persist
+  between waits. It keeps each rank's latest step row, each request's chunks, and the running
+  population, whose requests every wait checks: a population that ended early would idle the engine
+  and stall each wait until `step_log_timeout_s`;*
+- *request indices run over the whole load, and `run_cells` flushes once, at the start: no flush
+  between configurations, since a flush empties the allocator cache and would weigh on the next eager
+  forward (an I-alone chunk). The load's first cell must have a population, whose discarded admission
+  absorbs that cost;*
+- *an injection is over once its chunk rows reach H + C; the overlap scheduler drops a finished
+  `max_new_tokens 1` request without a decode (`scheduler.py:1977, 4320-4340`), so an idle engine is
+  idle from there. Checked: one chunk of (H, C), inside its window;*
+- *windows: on a decoding engine, `profile_lead_iterations` past the logged latest, checked against the
+  late start of a rank already there; on an idle engine (I-alone), a trace started at once and stopped
+  after the chunk, holding that forward only;*
+- *the population wait needs every population request's chunk row as well: the previous
+  configuration's last rows can show the same decodes;*
+- *`run_cells(engine_config, cells_config, load_name, run_dir)` and the others take what they read
+  from engine.yaml; `start_population` returns the tasks by rid; `send_injections` sends a list
+  together (cell S), bodies encoded first;*
+- *records: `<run_dir>/cells.jsonl` with `injection`, `profile_window` and `config` records (module
+  docstring); configs: cells.yaml `token_id_seed`, `profile_lead_iterations`, `step_log_poll_s`,
+  `step_log_timeout_s`, engine.yaml `flush_timeout_s`.*
 ```python
 async def start_population(server_url: str, population: dict[int, tuple[int, int]],
                            max_new_tokens: int, token_id_range: tuple[int, int]) -> list[str]:
@@ -558,7 +588,16 @@ async def run_cells(server_url: str, cells_config: dict, load_name: str,
     """Every configuration of every cell assigned to this load, in file order."""
 ```
 
-**`replay.py`** (PLAN §6.3)
+**`replay.py`** (PLAN §6.3). *Implemented in B4 with these changes:*
+- *`client_session` (no overall timeout, no connection limit: aiohttp's default 100 would hold back a
+  32 x 4 population) is shared with inject;*
+- *`stream_request(session, body, record)` fills the record in place, so a request still streaming
+  when the run stops keeps its tokens; the probe's bodies are encoded at send time, the replay's
+  before its clock starts;*
+- *both take `run_name` (the rids) and `token_id_seed`; the caller draws the probe's list, longer than
+  what completes in the warm-up plus the window;*
+- *the server needs `--incremental-streaming-output` (engine.yaml): otherwise each event carries all the
+  output so far, O(n²) bytes per request.*
 ```python
 async def stream_request(session: aiohttp.ClientSession, server_url: str, request: dict,
                          token_ids: list[int]) -> dict:
