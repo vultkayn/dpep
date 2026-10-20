@@ -38,11 +38,11 @@ Three facts shape the whole outline:
 | `client/run_stages.py` | the ordered stages of one platform, resumable | 6.1, 6.4 | 100 |
 | `analysis/join.py` | step log rows → one row per cluster iteration | 7.1 | 60 |
 | `analysis/traces.py` | kernel classes, worker cost, MoE phase, wait and transfer | 6.5, 7.2 | 200 |
-| `analysis/fit.py` | the simulator's constants, residuals, hold-outs | 6.5 | 130 |
+| `analysis/fit.py` | the simulator's constants, residuals, hold-outs, transfer law | 6.5 | 145 |
 | `analysis/ceiling.py` | measured ceiling and replay rates | 6.3 | 40 |
 | `analysis/compare.py` | simulator runs and real metrics, side by side (C3) | 6.3 | 110 |
 | `analysis/to_sim_trace.py` | real runs in the simulator's trace schema | 7.4 | 120 |
-| **Python** | | | **~1,640** |
+| **Python** | | | **~1,655** |
 | `pod/bootstrap.sh` | stock image → ready pod; caches on the volume | 6.1 | 80 |
 | `pod/hardware_checks.sh` | PF1 topology, PF2 nccl-tests, PF3 MoE tuning | 9 | 60 |
 | `pod/stages.sh` | tmux wrapper around `run_stages`, EXIT lines | 6.4 | 40 |
@@ -50,7 +50,7 @@ Three facts shape the whole outline:
 | `configs/*.yaml` | 7 files, documented as below | | ~300 |
 | thunderagent-replay | `sglang_total_tokens`, `steps.host` | 6.3, 7.4 | ~100 |
 
-The Python total is ~9 % over PLAN §10.3's indicative 1,500. The two
+The Python total is ~10 % over PLAN §10.3's indicative 1,500. The two
 largest files, `traces.py` and `inject.py`, are where a review would
 look for cuts first.
 
@@ -167,7 +167,7 @@ cells:
     profiled_steps: 20
     configs:
       - population: {0: [8, 16384]}
-  - name: I                 # one rank chunks: floor_prefill, gamma, alpha, beta; coupling (H2, H5)
+  - name: I                 # one rank chunks: latency_prefill, gamma, alpha, beta; coupling (H2, H5)
     load: sarathi
     plain_repeats: 5        # injection cells count repeats
     profiled_repeats: 2
@@ -617,11 +617,16 @@ def reduce_rolling_traces(trace_dir: Path, run_dir: Path, output_path: Path) -> 
 from thunderagent-replay.
 ```python
 def fit_decode_law(iterations: list[dict]) -> dict:
-    """floor_decode, per-decode coefficient, beta_decode from the D cells."""
+    """latency (the intercept), per-decode coefficient, beta_decode from the D cells."""
 def fit_chunk_law(iterations: list[dict], decode_law: dict) -> dict:
-    """floor_prefill (per realised graph mode), gamma, alpha, beta from I, I-alone, L."""
+    """latency_prefill (the intercept minus latency, per realised graph mode), gamma, alpha,
+    beta from I, I-alone, L."""
 def fit_moe_law(iterations: list[dict], n_workers: int) -> dict:
-    """moe_floor, moe_per_token in the simulator's single-GPU convention."""
+    """moe_floor, moe_per_token of the MoE expert compute M_i, in the simulator's single-GPU
+    convention."""
+def transfer_and_router_law(iterations: list[dict]) -> dict:
+    """Per rank, transfer and router time against its own tokens n_w and against Σ (the I
+    cells separate them): which law holds, before gamma absorbs them (PLAN §6.5)."""
 def coupling_residuals(iterations: list[dict], constants: dict) -> dict:
     """The four coupling terms of PLAN §6.5 (a)-(d)."""
 def holdout_errors(iterations: list[dict], constants: dict) -> dict:
@@ -707,6 +712,9 @@ has uncommitted edits, so they wait for those edits to land.
   loop and in the idle branch, publishes snapshots after prefill or idle
   iterations and every 15 decode iterations. `picks` records the loads
   actually used.
+- **fixed latency** (user, 2026-10-20; branch `worktree-fixed-latency`):
+  `CostModel.latency` + `latency_prefill` replace the per-worker floors;
+  `StepLog.dt = latency + attn_max + moe`, written as `steps.latency`.
 - **`steps.host`** (~30 lines): optional in the trace; `visualize.Trace`
   takes `dt = attn_max + moe + host`, and the views that add
   `attn_max + moe` directly (timeline_focus, attention_slack, memory,

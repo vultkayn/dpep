@@ -63,7 +63,11 @@ cluster with one barrier per iteration:
 per-worker `gamma · tokens_w`, a per-worker floor that is
 `floor_prefill` only on workers whose batch holds a prefill chunk, and
 zero cost for an empty worker (`simulator.py:101-156, 562-569`; line
-numbers in this plan are at thunderagent-replay `34c1868`). Its
+numbers in this plan are at thunderagent-replay `34c1868`). The
+fixed-latency change (user, 2026-10-20; branch `worktree-fixed-latency`,
+not merged) replaces the per-worker floors with one cost per iteration:
+`step = latency (+ latency_prefill if any worker prefills) + max_w
+attention_w + moe`. Its
 attention constants come from Qwen3.5-9B on one GPU; its MoE and
 communication constants are guesses; its replayed workload is agent_70k
 (Poisson arrivals; i.i.d. cached `prefix`, uncached `n_prefill`,
@@ -493,13 +497,13 @@ iteration (1-token extends) plus 10 settle steps, which are discarded.
 
 | Cell | Setup | Configs | Repeats, plain + profiled | Iterations (traced) | Feeds |
 |---|---|---|---|---|---|
-| **D** decode law | populations (N, K) ∈ {(2, 64K), (8, 16K), (8, 48K), (32, 8K)} on all ranks | 4 | 50 + 20 steps each | 324 (80) | floor_decode, beta_decode, per-decode term, MoE floor at Σ = 8 … 128 |
+| **D** decode law | populations (N, K) ∈ {(2, 64K), (8, 16K), (8, 48K), (32, 8K)} on all ranks | 4 | 50 + 20 steps each | 324 (80) | latency, beta_decode, per-decode term, MoE floor at Σ = 8 … 128 |
 | **D-skew** | rank 0 at (8, 48K), ranks 1-3 at (8, 16K) | 1 | 50 + 20 steps | 81 (20) | hold-out: the max law under KV skew; H6 |
 | **D-idle** | rank 0 at (8, 16K), ranks 1-3 empty | 1 | 50 + 20 steps | 81 (20) | idle-worker cost (the simulator charges 0) |
-| **I** one rank chunks | population (8, 16K) everywhere; rank 0 injects (H, C): H = 0 × C ∈ {16, 128, 256, 504}, and H ∈ {32K, 128K} × C ∈ {128, 504} | 8 | 5 + 2 injections each | 627 (192) | floor_prefill, gamma, alpha, beta; coupling on the decode ranks (H2, H5) |
+| **I** one rank chunks | population (8, 16K) everywhere; rank 0 injects (H, C): H = 0 × C ∈ {16, 128, 256, 504}, and H ∈ {32K, 128K} × C ∈ {128, 504} | 8 | 5 + 2 injections each | 627 (192) | latency_prefill, gamma, alpha, beta; coupling on the decode ranks (H2, H5) |
 | **I-alone** | no population; rank 0 injects (H, 504), H ∈ {0, 32K, 128K} | 3 | 5 + 2 | 21 (6) | pure chunk cost; idle-rank coupling; eager by construction (§4) |
 | **S** all ranks chunk | population (8, 16K); every rank injects (32K, 504) in the same iteration | 1 | 5 + 2 | 77 (24) | hold-out: max vs sum (H4) |
-| **L** large chunk (mandatory, load 2) | `--chunked-prefill-size 16384` (4096 per rank); population (8, 16K); rank 0 injects H ∈ {0, 128K} × C ∈ {1024, 2040, 4088} | 6 | 3 + 1 | 275 (72) | alpha (the C² term), with gamma and floor_prefill; chunk-size policies |
+| **L** large chunk (mandatory, load 2) | `--chunked-prefill-size 16384` (4096 per rank); population (8, 16K); rank 0 injects H ∈ {0, 128K} × C ∈ {1024, 2040, 4088} | 6 | 3 + 1 | 275 (72) | alpha (the C² term), with gamma and latency_prefill; chunk-size policies |
 | **I-split** | population (8, 16K) on ranks 1-3, rank 0 empty; rank 0 injects (128K, 504) on load 1, and (0, 2040), (128K, 2040) on load 2 | 3 | 5 + 2 | 242 (72) | hold-out: a prefill-only rank next to decoding ranks, the chunk iteration of the baseline and PrefillDelayer policies |
 | **Total, per platform** | **loads 2 and 1** | **27** | | **~1,730 (~485)** ≈ 6,900 rank forwards | |
 
@@ -515,7 +519,7 @@ next. In S, the four requests are sent together, and each repeat is
 labelled from the iteration where its chunks actually ran (step log),
 not from the send time. In L, chunks above 2048 per rank exceed the
 prefill graph's clamp and always run eager. alpha is fitted from GPU
-kernel time, which the graph mode does not change; floor_prefill is
+kernel time, which the graph mode does not change; latency_prefill is
 fitted per realised mode (§6.5).
 
 ### 6.3 Replay of agent_70k
@@ -688,9 +692,9 @@ clean.
     - memory freed by batch N is first seen when batch N+2 is scheduled.
   - **The decode→extend conversion** (above) also changes cost: the
     decoding ranks of the baseline's prefill iterations, which set its
-    TBT, run extend graphs, while the simulator charges them
-    `floor_decode`. The fit (§6.5) sees the conversion through
-    `graph_mode`.
+    TBT, run extend graphs; the simulator charges such an iteration
+    `latency_prefill` once, for all ranks. The fit (§6.5) sees the
+    conversion through `graph_mode`.
   - **The PrefillDelayer amplifies the reservation gap.** At normal
     load it delays only when some ranks can admit their head request
     and others cannot. The reservation rule therefore decides between
@@ -727,18 +731,22 @@ meter runs.
 ### 6.5 Deriving the simulator's constants
 
 **What is measured.** From each profiled iteration i (§7.2), per rank w:
-- the **worker cost** `A_{w,i}`: the rank's own work before the barrier.
-  Per layer, it runs from the layer's first kernel to the start of its
-  MoE gather; it is summed over the 48 layers, plus embedding, LM head
-  and sampling;
-- the **MoE phase** `M_i` = Σ_ℓ (combine end − the last rank's gather
-  start): expert compute and communication, common to all ranks;
+- the **worker cost** `A_{w,i}`: everything the rank does outside the
+  MoE compute. Per layer, it runs from the layer's first kernel to the
+  start of its MoE gather, plus the transfer part (xfer, §7.2) of the
+  gather and of the combine; it is summed over the 48 layers, plus
+  embedding, LM head and sampling;
+- the **MoE phase** `M_i` = Σ_ℓ (combine start − gather end): the MoE
+  expert compute, from the end of the dispatch sync to the start of the
+  combine, common to all ranks (user, 2026-10-20);
 - the **wait** `max_w' A_{w',i} − A_{w,i}`.
 
-Closure check per iteration: `max_w A_{w,i} + M_i + host_i` must equal
-the measured launch-to-launch time, where the simulator's step is
-`max_w cost_w + moe`. Plain iterations only give the step time; they
-check that profiling changed nothing (PF7).
+Closure check per iteration: `max_w A_{w,i} + M_i + wait at the combine
++ host_i` must equal the measured launch-to-launch time. The simulator's
+step is `latency (+ latency_prefill) + max_w cost_w + moe`: the fit
+splits `max_w A_{w,i}` into the iteration's fixed latency, the intercept
+every rank pays, and the per-rank cost. Plain iterations only give the
+step time; they check that profiling changed nothing (PF7).
 
 **Fit.** Medians per configuration, least squares on relative error (as
 `thunderagent-replay/fit_costs.py`), one fit per platform. Where both
@@ -747,33 +755,50 @@ records which ran.
 
 | Simulator constant | Its term | Fitted on | Regression |
 |---|---|---|---|
-| floor_decode, beta_decode, per-decode coefficient c_d | decode worker: floor_decode + Σ_decodes (alpha + beta_decode · KV) + gamma · N | D, 4 configs: N and Σ KV vary independently. (2, 128K) vs (8, 128K) separates per-request from per-KV cost, (8, 128K) vs (8, 384K) gives the slope, (32, 256K) checks both | A = floor_decode + c_d · N + beta_decode · ΣKV |
-| floor_prefill, gamma, alpha | chunk worker: floor_prefill + alpha · C(C+1)/2 + beta · C · H + gamma · (C + N) + its decodes | H = 0: I at C ∈ {16, 128, 256, 504} and L at C ∈ {1024, 2040, 4088}; rank 0's A minus its decodes' part (known from D) | A' = floor_prefill + gamma · C + alpha · C(C+1)/2, jointly over I and L |
+| latency | per iteration, once, outside the max over ranks: fixed costs such as reading the weights from HBM (user, 2026-10-20) | D: the intercept of the decode law | A = latency + c_d · N + beta_decode · ΣKV |
+| latency_prefill | added to latency in an iteration where any rank holds a chunk (user, 2026-10-20): every rank pays it, graph modes being voted across ranks (§4) | I, I-alone, L: the chunk law's intercept minus latency, per realised graph mode | A' = latency + latency_prefill + gamma · C + alpha · C(C+1)/2 |
+| beta_decode, per-decode coefficient c_d | decode worker: Σ_decodes (alpha + beta_decode · KV) + gamma · N | D, 4 configs: N and Σ KV vary independently. (2, 128K) vs (8, 128K) separates per-request from per-KV cost, (8, 128K) vs (8, 384K) gives the slope, (32, 256K) checks both | A = latency + c_d · N + beta_decode · ΣKV |
+| gamma, alpha | chunk worker: alpha · C(C+1)/2 + beta · C · H + gamma · (C + N) + its decodes | H = 0: I at C ∈ {16, 128, 256, 504} and L at C ∈ {1024, 2040, 4088}; rank 0's A minus its decodes' part (known from D) | A' as above, jointly over I and L |
 | beta | per (new, cached) token pair | I at H ∈ {32K, 128K} × C ∈ {128, 504}; I-alone; L at H = 128K | slope of A' in C · H |
-| moe_floor, moe_per_token | max(floor, slope · Σ) / W | M_i over all cells: Σ = 8 … 128 (D), ~536 (I), ~2,050 (S), up to ~4,100 (L) | piecewise; × W = 4 for the simulator's single-GPU-equivalent convention |
+| moe_floor, moe_per_token | MoE expert compute: max(floor, slope · Σ) / W | M_i over all cells: Σ = 8 … 128 (D), ~536 (I), ~2,050 (S), up to ~4,100 (L) | piecewise; × W = 4 for the simulator's single-GPU-equivalent convention |
 | memory_capacity | KV tokens per worker | configuration | the platform's pinned pool (D6) |
 | attn_scale | | | 1: the constants are measured on this model |
 
 - **alpha comes from L** (mandatory, user 2026-10-19). At C ≤ 504 the
   C(C+1)/2 term is only ~1-2 ms *(estimate)*. At C = 4,088 it covers 66×
   as many token pairs, so L's three chunk sizes at H = 0 pin alpha,
-  separately from gamma (linear in C) and the floor. The chunk constants
-  are fitted jointly over I and L. floor_prefill is fitted per realised
-  graph mode, since L's chunks above 2048 per rank always run eager.
+  separately from gamma (linear in C) and the intercepts. The chunk
+  constants are fitted jointly over I and L. latency_prefill is fitted
+  per realised graph mode, since L's chunks above 2048 per rank always
+  run eager.
 - **The simulator's per-decode term is alpha (+ gamma).** If c_d − gamma
   differs from the chunk-fitted alpha, the difference is a per-request
   decode cost. It is reported as a proposed constant `delta_decode`. The
   9B fit found 0.086 ms and dropped it (`fit_costs.py:19`).
-- **gamma no longer carries the all-to-all.** In SGLang the gather and
-  combine happen at the barrier and scale with Σ tokens (§4), so they
-  belong in the MoE term. `rtx6000_8w.yaml` put a guessed 0.0018
-  ms/token into gamma. The transfer time (xfer, §7.2) is also reported
-  on its own, for C4.
+- **gamma carries the dispatch and combine transfers** (user,
+  2026-10-20). moe is the expert compute only, so the transfer time
+  (xfer, §7.2) is part of each rank's A, with the attention projections
+  and the router. `rtx6000_8w.yaml` put a guessed 0.0018 ms/token into
+  gamma for it. The transfer time is also reported on its own, for C4.
+- **Check, before gamma absorbs them: per-rank tokens or Σ?** Under D9
+  (`--moe-a2a-backend none`, gathered EP, §4) the gather is an
+  all-reduce of a Σ-row buffer (an all_gather padded to W · max under
+  MAX_LEN), the combine a reduce-scatter of Σ rows, and the router runs
+  after the gather on all Σ tokens (inside M_i's interval as defined
+  above, unless its kernel class moves it to A). Their cost may then
+  scale with Σ, the same on every rank, rather than with the rank's own
+  tokens n_w as `gamma · n_w` assumes. The fit regresses each rank's
+  transfer and router time on n_w and on Σ; the I cells separate the
+  two (rank 0 holds C + 8 tokens, the others 8, all see Σ = C + 32). It
+  reports which law holds; a Σ law is a per-iteration term, outside the
+  max over ranks, to be agreed with the user before it enters the
+  simulator.
 - **Coupling terms the simulator lacks.** Each is measured as a residual
   of the fitted law, and proposed as an extension only if it is not
   negligible:
   - (a) decode ranks in a chunk iteration: their A minus the same
-    population's A in D (graph-mode and padding coupling, H2);
+    population's A in D, beyond latency_prefill (graph-mode and padding
+    coupling, H2);
   - (b) an idle rank's cost (D-idle, I-alone);
   - (c) rank 0's mixed-batch non-additivity: I minus (I-alone + D);
   - (d) MAX_LEN padding in M_i: Σ replaced by W · max.
@@ -845,6 +870,7 @@ unserved_tokens, requests_in_system, arrivals, load_balance.
 | steps.start | cluster iteration launch (step log), ms from the first arrival |
 | steps.attn_max, attn_mean | max and mean over ranks of the worker cost A_w (traces, §6.5) |
 | steps.moe | M_i (traces) |
+| steps.latency | **modelled**: the fitted latency (+ latency_prefill in a chunk iteration), taken out of every rank's A_w, so that attn_max and workers.cost are the simulator's per-worker cost |
 | steps.prefill_tokens, decode_tokens | step log |
 | workers.cost | A_w per rank (traces) |
 | workers.prefill_tokens, decode_tokens, prefill_reqs | step log |
@@ -852,7 +878,7 @@ unserved_tokens, requests_in_system, arrivals, load_balance.
 | workers.prefill_share | **modelled**: the fitted constants applied to the logged batch. A mixed batch's attention is one kernel, so the split cannot be measured |
 | workers.decision | prefill-delayer runs only (the plugin logs its decision), else null |
 | requests.* | client timestamps + meta_info: arrival, admit (first scheduled iteration), first_token, completion, lengths, worker = dp_rank; lb_* from the plugin's hook on the DP controller's `DPBudget.dispatch`: every rank's tokens and requests at the pick, and the winner |
-| steps.host *(new)* | launch-to-launch − (attn_max + moe): host and sync time the overlap scheduler leaves exposed. visualize.py takes dt = attn_max + moe; a backward-compatible change in thunderagent-replay adds host when the field is present |
+| steps.host *(new)* | launch-to-launch − (latency + attn_max + moe): host and sync time the overlap scheduler leaves exposed. visualize.py takes dt = latency + attn_max + moe; a backward-compatible change in thunderagent-replay adds host when the field is present |
 
 **workers.cost needs a trace of every iteration.** Replay iterations are
 therefore traced continuously, GPU kernels only (no CPU ops, stacks or
@@ -886,10 +912,11 @@ are drawn on the sampled iterations only.
 - **H4 aligned prefills cost ≈ max for this model**, since attention
   dominates and the MoE is small. That favours the prefill delayer here,
   unlike a communication-heavy setup. Tested by S.
-- **H5 the simulator's law needs coupling terms.** `floor_prefill`
-  applies to every worker of a chunk iteration, not only the chunk's;
-  idle workers are not free; mixed-batch attention is not additive.
-  D-idle, I and I-alone test each.
+- **H5 the simulator's law needs coupling terms.** The prefill
+  intercept applies to every worker of a chunk iteration, not only the
+  chunk's (the simulator's latency_prefill now assumes so); idle workers
+  are not free; mixed-batch attention is not additive. I, D-idle and
+  I-alone test each.
 - **H6 per-layer barriers.** `Σ_ℓ max_w` exceeds `max_w Σ_ℓ` only when
   ranks are slow in different layers. With all layers identical in this
   model, expect equality except under D-skew jitter.
