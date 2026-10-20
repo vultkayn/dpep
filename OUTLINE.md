@@ -27,8 +27,9 @@ Three facts shape the whole outline:
 | Path | Purpose | Plan § | Lines |
 |---|---|---|---|
 | `ivsg/__init__.py` | plugin entry point: registers the hooks | 4 | 20 (B2: 23) |
-| `ivsg/mock_prefix.py` | KV prefixes without compute, at admission | 5 | 110 (B2: 118) |
-| `ivsg/steplog.py` | one row per rank and iteration, device time, delayer decisions | 7.1 | 150 |
+| `ivsg/mock_prefix.py` | KV prefixes without compute, at admission | 5 | 110 (B2: 118, B3: 97) |
+| `ivsg/rank_log.py` *(B3)* | the per-rank JSONL logs, moved out of `mock_prefix.py` | 5, 7.1 | B3: 32 |
+| `ivsg/steplog.py` | one row per rank and iteration, device time, delayer decisions | 7.1 | 150 (B3: 194, 98 of code) |
 | `ivsg/dispatch_log.py` | every load-balancer pick, in the DP controller | 7.4 | 40 |
 | `client/requests.py` | the request list, from thunderagent-replay's generator | 6.3 | 50 |
 | `client/engine.py` | launch command from configs, start, readback, profile, abort, stop | 6.1, PF4 | 110 |
@@ -375,10 +376,9 @@ mode adds one hook that calls the same `instantiate_mock_prefix`.
 *Implemented in B2 with one hook instead of three:* the prefix is
 inserted unlocked, and `add_one_req`'s own pin and admission lock protect
 it, so the two lock-release hooks of this outline are not needed (PLAN §5).
+*B3 moved `write_log_record` to `ivsg/rank_log.py` as
+`write_rank_log_record(log_name, hook_targets, record)`, shared with the step log.*
 ```python
-def write_log_record(record: dict) -> None:
-    """One JSON line in this rank's log; the first call opens it and writes the hooks record."""
-
 def mock_prefix_tokens(req: Req) -> int:
     """H from the request's kv_hints action "mock_prefix", 0 if it has none."""
 
@@ -400,6 +400,23 @@ prefix_tokens, start_ns, end_ns, outcome (`instantiated` or
 **`steplog.py`** (PLAN §7.1). Under the overlap scheduler a batch's
 result is processed after the next batch has launched, so rows are keyed
 by `batch.forward_iter` and opened at launch, closed at result.
+*Implemented in B3 with these changes, all checked in the pinned source:*
+- *three AFTER hooks, one per runner (`after_decode_graph_execute`,
+  `after_prefill_graph_execute`, `after_eager_execute`), instead of the
+  `after_runner_execute(graph_mode)` factory: each reads its padded size
+  differently (decode graph `runner.bs`, prefill graph its capture
+  bucket, eager the DP-padded `input_ids`);*
+- *`chunks`, a list of `{rid, prefix_tokens, chunk_tokens}`, instead of
+  `chunk_rid`, `chunk_prefix_tokens`, `chunk_tokens`: a baseline
+  prefill-only batch (2048 tokens per rank) can hold several requests;*
+- *three fields added: `waiting_tokens` (Σ `req.seqlen` of the waiting
+  queue, so that `kv_tokens_in_use + waiting_tokens` is SGLang's
+  `total_tokens` load, the trace's `workers.usage`), `device_time.category`
+  (the timer's label, to check the in-order pairing offline) and
+  `delayer_decision.prefillable` (SGLang's `input_estimation`, needed to
+  map decisions onto the simulator's DECISIONS codes);*
+- *the device-timer reporter is added on the first `run_batch`: the timer
+  is installed after the CUDA graph capture, so no forward has used it.*
 ```python
 def around_run_batch(run_batch, scheduler: Scheduler, batch: ScheduleBatch,
                      pp_proxy_tensors=None):
@@ -432,10 +449,10 @@ def after_negotiate_prefill(result, delayer, *args, **kwargs) -> None:
 Log `steplog/rank<r>.jsonl`, one record per line, with a `record` key:
 - `step`: rank, forward_ct, launch_ns, result_ns, forward_mode,
   graph_mode, padding_mode, local_tokens, tokens_per_rank, padded_tokens,
-  decodes, decode_kv_tokens, chunk_rid, chunk_prefix_tokens,
-  chunk_tokens, waiting_requests, kv_tokens_in_use;
-- `device_time`: forward_ct, gpu_ms;
-- `delayer_decision`: time_ns, allow, reason;
+  decodes, decode_kv_tokens, chunks, waiting_requests, waiting_tokens,
+  kv_tokens_in_use;
+- `device_time`: forward_ct, gpu_ms, category;
+- `delayer_decision`: time_ns, allow, reason, prefillable;
 - `hooks`: the targets this process has wrapped.
 
 `decodes` counts the decode rows even when DP attention runs them as a

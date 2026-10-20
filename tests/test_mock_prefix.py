@@ -101,8 +101,17 @@ FAKE_SGLANG |= {
                                               get_parallel=lambda: SimpleNamespace(attn_dp_rank=2)),
 }
 with mock.patch.dict(sys.modules, FAKE_SGLANG):
-    sys.modules.pop("ivsg.mock_prefix", None)
+    for module_name in ("ivsg.rank_log", "ivsg.mock_prefix"):
+        sys.modules.pop(module_name, None)
     mock_prefix = importlib.import_module("ivsg.mock_prefix")
+    rank_log = sys.modules["ivsg.rank_log"]   # this file's instance, bound to the fakes above
+
+
+def close_rank_logs() -> None:
+    """Close and forget the logs a test opened, so that the next test opens its own."""
+    for log_file in rank_log._log_files.values():
+        log_file.close()
+    rank_log._log_files.clear()
 
 
 class AroundAddOneReqTest(unittest.TestCase):
@@ -112,8 +121,7 @@ class AroundAddOneReqTest(unittest.TestCase):
         environment = mock.patch.dict(os.environ, {"IVSG_LOG_DIR": self.log_dir.name})
         environment.start()
         self.addCleanup(environment.stop)
-        mock_prefix._log_file = None
-        self.addCleanup(lambda: mock_prefix._log_file and mock_prefix._log_file.close())
+        self.addCleanup(close_rank_logs)
         self.tree = FakeTreeCache()
         self.adder = SimpleNamespace(page_size=1, tree_cache=self.tree, rem_total_tokens=10 ** 6)
         self.admissions = []                        # (request, its prefix_len) per add_one_req call

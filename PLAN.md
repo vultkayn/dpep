@@ -1104,7 +1104,27 @@ values.
     SGLang name and signature the plugin uses was checked against the
     pinned source;
   - §4's one-partial-prefill claim checked.
-- **B3** `ivsg.steplog`.
+- **B3** `ivsg.steplog`. **Done 2026-10-20:**
+  - `ivsg/steplog.py`: one AROUND hook (`run_batch`) and five AFTER hooks
+    (the three model runners' `execute`, `process_batch_result`, the
+    PrefillDelayer's negotiation), plus a device-timer reporter;
+    OUTLINE.md lists where it departs from the outline (a list of chunks
+    per row, `waiting_tokens` for SGLang's `total_tokens` load, one hook
+    per runner);
+  - `ivsg/rank_log.py`: the per-rank log writer, moved out of
+    `mock_prefix.py` and shared by both plugins; `ivsg/__init__.py`
+    registers both;
+  - `tests/test_steplog.py`: 6 tests against fake SGLang objects
+    (overlapped rows and their GPU times, DECODE, MIXED, converted,
+    prefill-only and IDLE batches, the failures); every hook was bound
+    against its target's parameters read with `ast` from the pinned
+    source, and the import-based target test runs on the pod;
+  - left for the bring-up pod: the MoE's rows in a prefill-graph
+    iteration. The graph's gather is captured at W × the capture bucket
+    (`prefill_cuda_graph_runner.py:1522-1529`), so the MoE rows are
+    probably Σ padded_tokens; PF6's kernel shapes settle it. Reading the
+    batch at launch costs one pass over at most 128 requests per rank and
+    iteration, before the forward is launched; it shows in `steps.host`.
 - **B4** `client/inject.py`, `client/replay.py`.
 - **B5** `analysis/` + tests on synthetic traces and logs.
 - **B6** `pod/`; first run on the 1-GPU bring-up pod (dp = 1).

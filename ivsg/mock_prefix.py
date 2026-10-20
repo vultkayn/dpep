@@ -9,51 +9,30 @@ abort path needs a hook. A request that admission turns away leaves its prefix i
 ordinary evictable entry: the next pass matches it again, or instantiates it again if it was
 evicted meanwhile. Line numbers below are SGLang v0.5.22's.
 
-Log: <IVSG_LOG_DIR>/mock_prefix/rank<attention-DP rank>.jsonl, one JSON object per line, each with
-a `record` key:
-- hooks: the targets this process wrapped, written first (PF5 checks every rank wrote it);
+Log: <IVSG_LOG_DIR>/mock_prefix/rank<attention-DP rank>.jsonl (ivsg.rank_log), records:
+- hooks: the targets below, written first;
 - mock_prefix: rid, prefix_tokens, start_ns and end_ns of the instantiation (host monotonic clock,
   shared by the ranks), outcome: instantiated, or turned_away while the KV budget cannot hold the
   prefix.
 """
 from __future__ import annotations
 
-import json
-import os
 import time
-from pathlib import Path
-from typing import TYPE_CHECKING, Callable, TextIO
+from typing import TYPE_CHECKING, Callable
 
 from sglang.srt.managers.schedule_policy import AddReqResult
 from sglang.srt.mem_cache.allocation import alloc_token_slots
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
-from sglang.srt.runtime_context import get_parallel
 
 from ivsg import MOCK_PREFIX_ACTION_TYPE, MOCK_PREFIX_ACTION_VERSION
+from ivsg.rank_log import write_rank_log_record
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.managers.schedule_policy import PrefillAdder
 
 ADD_ONE_REQ_TARGET = "sglang.srt.managers.schedule_policy.PrefillAdder.add_one_req"
-
-_log_file: TextIO | None = None  # this scheduler's log, opened by the first record
-
-
-def write_log_record(record: dict) -> None:
-    """Append record as one JSON line to this scheduler's log, flushed at once. The first call
-    opens <IVSG_LOG_DIR>/mock_prefix/rank<r>.jsonl, r being the attention-DP rank (IVSG_LOG_DIR is
-    set per engine load by client/engine.py), and writes the hooks record before record."""
-    global _log_file
-    if _log_file is None:
-        rank = get_parallel().attn_dp_rank
-        path = Path(os.environ["IVSG_LOG_DIR"]) / "mock_prefix" / f"rank{rank}.jsonl"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _log_file = path.open("a")
-        _log_file.write(json.dumps({"record": "hooks", "rank": rank, "targets": [ADD_ONE_REQ_TARGET]}) + "\n")
-    _log_file.write(json.dumps(record) + "\n")
-    _log_file.flush()
 
 
 def mock_prefix_tokens(req: Req) -> int:
@@ -110,9 +89,9 @@ def around_add_one_req(add_one_req: Callable, adder: PrefillAdder, req: Req, has
         start_ns = time.monotonic_ns()
         instantiated = instantiate_mock_prefix(req, adder, prefix_tokens)
         end_ns = time.monotonic_ns()
-        write_log_record({"record": "mock_prefix", "rid": req.rid, "prefix_tokens": prefix_tokens,
-                          "start_ns": start_ns, "end_ns": end_ns,
-                          "outcome": "instantiated" if instantiated else "turned_away"})
+        write_rank_log_record("mock_prefix", [ADD_ONE_REQ_TARGET], {
+            "record": "mock_prefix", "rid": req.rid, "prefix_tokens": prefix_tokens,
+            "start_ns": start_ns, "end_ns": end_ns, "outcome": "instantiated" if instantiated else "turned_away"})
         if not instantiated:
             return AddReqResult.NO_TOKEN
     return add_one_req(adder, req, has_chunked_req, truncation_align_size)
