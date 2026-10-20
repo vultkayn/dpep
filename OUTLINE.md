@@ -381,6 +381,10 @@ inserted unlocked, and `add_one_req`'s own pin and admission lock protect
 it, so the two lock-release hooks of this outline are not needed (PLAN §5).
 *B3 moved `write_log_record` to `ivsg/rank_log.py` as
 `write_rank_log_record(log_name, hook_targets, record)`, shared with the step log.*
+*Review fix (2026-10-20): a request SGLang aborted at validation keeps its kv_hints but has one input
+token and `to_finish` set, and is queued all the same (`Req.set_finish_with_abort`,
+`schedule_batch.py:2125-2142`); `around_add_one_req` gives it no mock prefix and calls `add_one_req`
+unchanged. Instantiating its prefix failed the prefix assert and killed the scheduler.*
 ```python
 def mock_prefix_tokens(req: Req) -> int:
     """H from the request's kv_hints action "mock_prefix", 0 if it has none."""
@@ -419,7 +423,10 @@ by `batch.forward_iter` and opened at launch, closed at result.
   `delayer_decision.prefillable` (SGLang's `input_estimation`, needed to
   map decisions onto the simulator's DECISIONS codes);*
 - *the device-timer reporter is added on the first `run_batch`: the timer
-  is installed after the CUDA graph capture, so no forward has used it.*
+  is installed after the CUDA graph capture, so no forward has used it;*
+- *review fix (2026-10-20), the docstring only: `waiting_requests`, `waiting_tokens` and
+  `kv_tokens_in_use`, read at the row's close, describe the start of forward_ct + 1 under the overlap
+  loop, which schedules and launches it first (`scheduler.py:1992-2034`).*
 ```python
 def around_run_batch(run_batch, scheduler: Scheduler, batch: ScheduleBatch,
                      pp_proxy_tensors=None):
@@ -495,7 +502,8 @@ function that writes takes the run directory.
 
 **`requests.py`** (PLAN §6.3). *B4 added `generate_request_body` (the encoded /generate body, shared by
 inject and replay) and `measured_request_indices` (the simulator's measured slice, checked against
-System.metrics).*
+System.metrics).* *Review fix (2026-10-20): `simulator_workload_args` writes `repr(float(rate_per_ms))`: a
+numpy rate (`analysis/ceiling.py`'s) printed as `np.float64(...)`, which the simulator's argparse rejects.*
 ```python
 def generate_request_list(workload: dict, n_requests: int, rate_per_ms: float,
                           seed: int) -> list[dict]:
@@ -726,6 +734,29 @@ simulated ceiling and real metrics; the ceiling's needs scipy, the trace's visua
   (no request-list path); `admit` and `worker` come from each request's first chunk in the step log;
   SGLang's delayer reasons map onto the simulator's codes (`DELAYER_REASON_CODES`, 6 for a chunk that
   admits no request). It reads the `pick` records of `plugin_logs/dispatch.jsonl` (`ivsg/dispatch_log.py`).*
+
+*Review fixes (2026-10-20), each with a test:*
+- *`traces.py`: layer 0's own work is the GPU-busy time of its segment (the union of its kernels'
+  intervals up to its gather), not its wall span: the segment starts with the previous forward's LM head
+  and sampling, and an idle GPU between forwards (a host stall, an idle engine under continuous tracing)
+  counted as A_w. The other layers keep their wall span: their gaps are the forward's own launch gaps.*
+- *`fit.py`: coupling (d) takes only the MAX_LEN iterations that carry padding (Σ padded_tokens >
+  Σ local_tokens); the unpadded ones (the D cells, decode-only iterations) made its median 0 by
+  construction. `holdout_errors` takes the plain repeats only (PLAN §6.2): neither `profiled` nor
+  `profiler_overhead`.*
+- *`join.py`: a `profiler_overhead` flag on the forwards just before and just after each window. SGLang
+  starts and stops the profiler (stop, chrome-trace export, barrier) inside `run_batch` of the window's
+  first forward and of the one after its last (`scheduler.py:4515`,
+  `scheduler_components/profiler_manager.py:448-457`): under the overlap loop that delays the previous
+  forward's result (first − 1 and last), and with overlap disabled the forward's own start (first and
+  last + 1). A separate flag, since these forwards are not traced.*
+- *`to_sim_trace.py`: workers.kv, waiting and usage of iteration k come from the same rank's row k − 1
+  (its close follows k's admission and k − 1's frees, the moment of the simulator's Trace.iteration),
+  looked up in the raw step rows; a missing row k − 1 fails (the server's warm-up forward precedes any
+  replay). After an idle scheduler (the replay's first forward) row k − 1 closed before k's arrivals,
+  so that forward shows the queue and KV before them. A request without a dispatch pick (cancelled
+  before the controller routed it) gets None in lb_time, lb_candidates, lb_usage and lb_winner, as
+  `Trace.write` for a request never assigned.*
 
 **`join.py`** (PLAN §7.1)
 ```python

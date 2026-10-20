@@ -22,10 +22,11 @@ def kernel(name: str, start_us: float, duration_us: float) -> dict:
     return {"name": name, "start_us": start_us, "duration_us": duration_us}
 
 
-def lockstep_kernels(n_forwards: int) -> list[list[dict]]:
+def lockstep_kernels(n_forwards: int, idle_us: float = 0.0) -> list[list[dict]]:
     """Each rank's kernels: per layer its own work (a projection GEMM, attention), the gather, which ends
     on every rank once the slowest arrives, the MoE (router GEMM, experts) and the combine (two grouped
-    reduces); after the layers, the LM head and sampling. 16 kernels per forward and rank."""
+    reduces); after the layers, the LM head and sampling, then idle_us of idle GPU. 16 kernels per
+    forward and rank."""
     kernels, t = [[], []], 0.0
     for _ in range(n_forwards):
         for layer in range(MOE_LAYERS):
@@ -42,14 +43,14 @@ def lockstep_kernels(n_forwards: int) -> list[list[dict]]:
             t = moe_end + COMBINE_US
         for rank_kernels in kernels:
             rank_kernels += [kernel("nvjet_gemm_lm_head", t, POST_US - 1), kernel("argmax_kernel", t + POST_US - 1, 1)]
-        t += POST_US
+        t += POST_US + idle_us
     return kernels
 
 
-def window_kernels() -> dict[int, list[dict]]:
+def window_kernels(idle_us: float = 0.0) -> dict[int, list[dict]]:
     """Forwards 7 and 8 of a window after forward 6: rank 0's trace starts at the second reduce of forward
-    6's first combine, rank 1's at forward 7."""
-    rank0, rank1 = lockstep_kernels(3)
+    6's first combine, rank 1's at forward 7; idle_us of idle GPU before each forward."""
+    rank0, rank1 = lockstep_kernels(3, idle_us)
     return {0: rank0[6:], 1: rank1[16:]}
 
 
@@ -91,6 +92,18 @@ class TracesTest(unittest.TestCase):
         self.assertEqual(second["ranks"][1]["kernel_group_ms"],
                          {"attention_projections": 0.022, "attention": 0.04, "moe_gather": 0.028,
                           "moe_compute": 0.04, "moe_combine": 0.012, "other": 0.001})
+
+    def test_idle_gpu_before_a_forward_is_not_worker_cost(self):
+        # A 1 s idle period after the previous forward's LM head and sampling (a host stall, an idle
+        # engine under continuous tracing): the costs are those without it.
+        idle_split = {rank: traces.split_iterations(kernels, [7, 8], self.kernel_classes, MOE_LAYERS)
+                      for rank, kernels in window_kernels(idle_us=1e6).items()}
+        for forward_ct in (7, 8):
+            costs, idle_costs = (traces.iteration_costs({rank: split[rank][forward_ct] for rank in (0, 1)})
+                                 for split in (self.split, idle_split))
+            self.assertEqual([rank["worker_cost_ms"] for rank in idle_costs["ranks"]],
+                             [rank["worker_cost_ms"] for rank in costs["ranks"]])
+            self.assertAlmostEqual(idle_costs["layer_barrier_ms"], costs["layer_barrier_ms"])
 
     def test_reduce_traces(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -753,7 +753,8 @@ meter runs.
 - the **worker cost** `A_{w,i}`: the rank's own work. Per layer, it
   runs from the layer's first kernel to the start of its MoE gather; it
   is summed over the 48 layers, plus embedding, LM head (D13) and
-  sampling. The transfers and the router are not in it: they cost the
+  sampling (the first layer's while the GPU is busy, so that an idle
+  period before the forward does not count). The transfers and the router are not in it: they cost the
   same on every rank (§4);
 - the **transfer phase** `X_i` = Σ_ℓ (the transfer part of the gather
   + that of the combine, xfer of §7.2, waits excluded), common to all
@@ -874,7 +875,9 @@ one row per (rank, `forward_ct`):
 - chunk tokens and the chunk's prefix length;
 - the request ids in the chunk;
 - the mock-prefix hook time if any;
-- a profiled flag.
+- a profiled flag, and a profiler_overhead flag on the forwards next to
+  a window, whose step time can hold the profiler's start or its stop
+  and trace export (B5 review).
 
 Rows join across ranks on `forward_ct`. The iteration's step time runs
 from the previous iteration's result to its own, both the last rank's,
@@ -928,7 +931,7 @@ unserved_tokens, requests_in_system, arrivals, load_balance.
 | steps.prefill_tokens, decode_tokens | step log |
 | workers.cost | A_w per rank (traces) |
 | workers.prefill_tokens, decode_tokens, prefill_reqs | step log |
-| workers.kv, waiting, usage | step log: KV tokens of resident requests, queue length; usage = SGLang's total_tokens load (KV in use + waiting lengths) |
+| workers.kv, waiting, usage | step log, the previous forward's row (closed after this iteration's admission): KV tokens of resident requests, queue length; usage = SGLang's total_tokens load (KV in use + waiting lengths) |
 | workers.prefill_share | **modelled**: the fitted constants applied to the logged batch. A mixed batch's attention is one kernel, so the split cannot be measured |
 | workers.decision | prefill-delayer runs only (the plugin logs its decision), else null |
 | requests.* | client timestamps + meta_info: arrival, admit (first scheduled iteration), first_token, completion, lengths, worker = dp_rank; lb_* from the plugin's hook on the DP controller's `total_tokens_scheduler` (`ivsg/dispatch_log.py`): every rank's tokens and requests at the pick, and the winner |

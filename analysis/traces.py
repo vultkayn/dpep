@@ -15,7 +15,8 @@ A collective launched as several kernels (the combine is one ncclReduce per rank
 pynccl.py:254-271) is merged into one.
 
 Per rank and forward, in ms:
-- worker_cost_ms, A_w: per layer, from its first kernel to the start of its gather, summed;
+- worker_cost_ms, A_w: per layer, from its first kernel to the start of its gather, summed; layer 0's
+  only while the GPU is busy, so an idle period before the forward does not count (rank_layers);
 - moe_ms: per layer, from the end of its gather to the start of its combine, summed;
 - per collective, wait = the latest start over the ranks - its start, and transfer = its end - the
   latest start (§7.2); gather_wait_ms, combine_wait_ms and transfer_ms are their sums.
@@ -95,18 +96,39 @@ def split_iterations(kernels: list[dict], forward_cts: list[int], kernel_classes
     return forward_kernels
 
 
+def busy_us(kernels: list[dict], end_us: float) -> float:
+    """The GPU-busy time of kernels (by start time) before end_us, in us: the length of the union of
+    their intervals, clipped at end_us, so idle gaps between them do not count."""
+    total_us, covered_until_us = 0.0, float("-inf")
+    for kernel in kernels:
+        start_us = max(kernel["start_us"], covered_until_us)
+        stop_us = min(kernel["start_us"] + kernel["duration_us"], end_us)
+        total_us += max(stop_us - start_us, 0.0)
+        covered_until_us = max(covered_until_us, stop_us)
+    return total_us
+
+
 def rank_layers(kernels: list[dict]) -> tuple[list[dict], dict[str, float]]:
     """One rank's layers in one forward, each with own_us (its first kernel to its gather's start),
     gather and combine (start_us, end_us); and the rank's time per kernel group in ms, an unmatched
     kernel counting as moe_compute in a MoE phase and as attention_projections elsewhere (GEMMs are
-    named alike: a projection before the gather, the router after it; the LM head with them)."""
+    named alike: a projection before the gather, the router after it; the LM head with them).
+
+    Layer 0's own_us is the GPU-busy time of its segment, not its wall span: the segment starts with the
+    previous forward's LM head and sampling, and any idle period between the two forwards (a host stall,
+    an idle engine in the replay's continuous tracing) would otherwise count as work. The other layers
+    keep their wall span: their gaps are launch gaps of the forward itself.
+    """
     span = lambda first, last: (kernels[first]["start_us"],
                                 max(k["start_us"] + k["duration_us"] for k in kernels[first:last + 1]))
     runs = collective_runs(kernels)
     layers, own_first_index = [], 0
     for (_, gather_first, gather_last), (_, combine_first, combine_last) in zip(runs[0::2], runs[1::2]):
-        layers.append({"own_us": kernels[gather_first]["start_us"] - kernels[own_first_index]["start_us"],
-                       GATHER: span(gather_first, gather_last), COMBINE: span(combine_first, combine_last)})
+        gather_start_us = kernels[gather_first]["start_us"]
+        own_us = (busy_us(kernels[:gather_first], gather_start_us) if not layers
+                  else gather_start_us - kernels[own_first_index]["start_us"])
+        layers.append({"own_us": own_us, GATHER: span(gather_first, gather_last),
+                       COMBINE: span(combine_first, combine_last)})
         own_first_index = combine_last + 1
     group_ms, in_moe_phase = defaultdict(float), False
     for kernel in kernels:

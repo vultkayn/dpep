@@ -71,7 +71,7 @@ class FakeReq:
     """A waiting request with the client's kv_hints envelope (as Req.kv_hints holds it, attributes)."""
 
     def __init__(self, rid: str, n_tokens: int, prefix_tokens: int | None, action_version: str = "1"):
-        self.rid, self.extra_key, self.cache_salt, self.prefix_len = rid, None, None, 0
+        self.rid, self.extra_key, self.cache_salt, self.prefix_len, self.to_finish = rid, None, None, 0, None
         self.origin_input_ids = list(range(n_tokens))   # one request per test, on a fresh tree
         self.kv_hints = None
         if prefix_tokens is not None:
@@ -196,6 +196,14 @@ class AroundAddOneReqTest(unittest.TestCase):
         self.walk_pass(req)
         self.assertEqual(self.admissions, [(req, 592)])
         self.assertEqual(self.mock_prefix_records()[0]["prefix_tokens"], 592)
+
+    def test_request_aborted_at_validation_is_untouched(self):
+        # Req.set_finish_with_abort: one input token, to_finish set, still queued with its kv_hints.
+        req = FakeReq("aborted", 610, prefix_tokens=600)
+        req.origin_input_ids, req.to_finish = [0], "FINISH_ABORT"
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.CONTINUE)
+        self.assertEqual((self.admissions, self.tree.allocated_slots), ([(req, 0)], 0))
+        self.assertFalse((Path(self.log_dir.name) / "mock_prefix").exists())
 
     def test_unknown_action_version_fails(self):
         with self.assertRaises(AssertionError):

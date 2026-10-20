@@ -81,11 +81,15 @@ def around_add_one_req(add_one_req: Callable, adder: PrefillAdder, req: Req, has
     it first, so admission charges only the new tokens and max_new_tokens (:1346-1356). While the KV
     budget cannot hold the prefix, return NO_TOKEN without calling add_one_req: the walk stops as on
     any memory shortage (scheduler.py:4155-4176) and the request waits, never computing its prefix.
+    A request SGLang aborted at validation keeps its kv_hints but has one input token and to_finish
+    set (Req.set_finish_with_abort, schedule_batch.py:2125-2142), and is queued all the same
+    (e.g. the prompt length check, scheduler.py:3119-3127): it gets no mock prefix and goes to
+    add_one_req unchanged.
     Parameters and return value are add_one_req's. Writes one log record per instantiation or
     refusal.
     """
     prefix_tokens = mock_prefix_tokens(req) // adder.page_size * adder.page_size
-    if req.prefix_len < prefix_tokens:
+    if req.to_finish is None and req.prefix_len < prefix_tokens:
         start_ns = time.monotonic_ns()
         instantiated = instantiate_mock_prefix(req, adder, prefix_tokens)
         end_ns = time.monotonic_ns()

@@ -24,9 +24,11 @@ Log: <IVSG_LOG_DIR>/steplog/rank<attention-DP rank>.jsonl (ivsg.rank_log), recor
   {rid, prefix_tokens, chunk_tokens} per request prefilling; graph_mode (decode_graph,
   prefill_graph, eager); padding_mode (MAX_LEN or SUM_LEN, None without DP attention);
   padded_tokens, the token rows this rank's forward ran (its DP padding, then a graph's capture
-  bucket); waiting_requests and waiting_tokens, their current lengths; kv_tokens_in_use, KV held by
-  requests, without the evictable cache. kv_tokens_in_use + waiting_tokens is SGLang's
-  total_tokens load (load_inquirer.py:128-133);
+  bucket); waiting_requests and waiting_tokens, the waiting queue's requests and tokens, and
+  kv_tokens_in_use, KV held by requests, without the evictable cache, all three at the row's close:
+  under the overlap loop after the next forward's admission and launch (scheduler.py:1992-2034), so
+  they describe forward_ct + 1's start. kv_tokens_in_use + waiting_tokens is SGLang's total_tokens
+  load (load_inquirer.py:128-133);
 - device_time: forward_ct, gpu_ms, category (the timer's label: decode, extend, idle);
 - delayer_decision: time_ns, allow, reason (SGLang's output_reason; "" when no rank had a prefill
   ready), prefillable ("all", "mixed" or "none" of the ranks had a prefill ready).

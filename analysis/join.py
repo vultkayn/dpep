@@ -32,9 +32,14 @@ def iteration_table(step_log_records: list[dict], mock_prefix_records: list[dict
     """One row per forward_ct that every rank logged, in order: forward_ct; start_ns and result_ns
     (host monotonic clock), the cluster's forward from max(its launch, the previous forward's result)
     to its result, both the last rank's; step_ms, their difference; profiled, whether a profile window
-    traced it; ranks, in rank order, each rank's step row (ivsg.steplog) with gpu_ms (its device
-    time, None if not logged), mock_prefix_ms (the mock-prefix instantiations it waited for) and
-    delayer_decision (the last one before its launch, None if none).
+    traced it; profiler_overhead, whether it is the forward just before or just after a window, whose
+    step_ms can hold the profiler's start or its stop, trace export and barrier: SGLang runs them in
+    run_batch of the window's first forward and of the one after its last (scheduler.py:4515,
+    scheduler_components/profiler_manager.py:448-457), which delays the previous forward's result
+    under the overlap loop and the forward's own start without it (scheduler.py:2008-2034); ranks, in
+    rank order, each rank's step row (ivsg.steplog) with gpu_ms (its device time, None if not
+    logged), mock_prefix_ms (the mock-prefix instantiations it waited for) and delayer_decision (the
+    last one before its launch, None if none).
 
     step_log_records, mock_prefix_records: read_plugin_log's of the steplog and mock_prefix logs.
     profile_windows: the traced forward_cts, (first, last) included, of each window.
@@ -81,6 +86,7 @@ def iteration_table(step_log_records: list[dict], mock_prefix_records: list[dict
         previous = {"forward_ct": forward_ct, "start_ns": start_ns, "result_ns": result_ns,
                     "step_ms": (result_ns - start_ns) / NS_PER_MS,
                     "profiled": any(first <= forward_ct <= last for first, last in profile_windows),
+                    "profiler_overhead": any(forward_ct in (first - 1, last + 1) for first, last in profile_windows),
                     "ranks": [rows[rank] for rank in ranks]}
         iterations.append(previous)
     return iterations

@@ -49,7 +49,7 @@ def iteration(cell: str, config_index: int, rows: list[dict], injection: tuple[i
     injections = [] if injection is None else [{"rank": injection[0], "history_tokens": injection[1],
                                                 "chunk_tokens": injection[2]}]
     return {"cell": cell, "config_index": config_index, "ranks": rows, "injections": injections,
-            "step_ms": max(worker_costs) + moe_ms + transfer_ms,
+            "step_ms": max(worker_costs) + moe_ms + transfer_ms, "profiled": False, "profiler_overhead": False,
             "costs": {"moe_ms": moe_ms, "transfer_ms": transfer_ms,
                       "ranks": [{"worker_cost_ms": cost, "moe_ms": moe_ms, "transfer_ms": transfer_ms}
                                 for cost in worker_costs]}}
@@ -70,6 +70,15 @@ def synthetic_iterations() -> list[dict]:
             rows = [rank_row(decodes, 16384, (history, tokens), graph_mode, "SUM_LEN"), *others]
             iterations.append(iteration(cell, index, rows, (0, history, tokens)))
     return iterations
+
+
+def exact_constants() -> dict:
+    """The true constants in the simulator's convention (MoE in single-GPU equivalents). The synthetic
+    decode law's c_d is all gamma, so that the simulator's alpha does not add to it."""
+    return {**TRUE, "latency_prefill": 15.0, "moe_intercept": MOE["intercept"] * N_RANKS,
+            "moe_per_token": MOE["per_token"] * N_RANKS, "moe_staircase_width": MOE["width"],
+            "ep_transfer_intercept": TRANSFER["intercept"], "ep_transfer_per_token": TRANSFER["per_token"],
+            "alpha": 0, "gamma": TRUE["decode_per_request"]}
 
 
 class FitTest(unittest.TestCase):
@@ -118,14 +127,25 @@ class FitTest(unittest.TestCase):
                         + costs.ep_transfer(tokens) + costs.moe(tokens, len(batches)))
         self.assertAlmostEqual(fit.predicted_step_ms({"ranks": rows}, costs), simulator_dt, places=9)
 
+    def test_max_len_padding_terms_are_those_of_padded_iterations(self):
+        # The D cells' MAX_LEN iterations carry no padding; one I-split iteration pads every rank to 512.
+        rows = [rank_row(8, 16384, (0, 504), "eager")] + [rank_row(8, 16384, graph_mode="eager")] * (N_RANKS - 1)
+        padded = iteration("I-split", 0, [{**row, "padded_tokens": 512} for row in rows], (0, 0, 504))
+        constants = exact_constants()
+        coupling = fit.coupling_residuals([*self.iterations, padded], constants)
+        costs, tokens = fit.cost_model(constants), fit.iteration_tokens(padded)
+        self.assertAlmostEqual(coupling["max_len_padding_moe"],
+                               padded["costs"]["moe_ms"] / costs.moe(tokens, N_RANKS) - 1, places=9)
+        self.assertAlmostEqual(coupling["max_len_padding_transfer"],
+                               padded["costs"]["transfer_ms"] / costs.ep_transfer(tokens) - 1, places=9)
+        self.assertGreater(coupling["max_len_padding_moe"], 0.1)
+
     def test_platform_constants_holdouts_and_cost_file(self):
-        constants = {**TRUE, "latency_prefill": 15.0, "moe_intercept": MOE["intercept"] * N_RANKS,
-                     "moe_per_token": MOE["per_token"] * N_RANKS, "moe_staircase_width": MOE["width"],
-                     "ep_transfer_intercept": TRANSFER["intercept"], "ep_transfer_per_token": TRANSFER["per_token"]}
-        # The synthetic decode law's c_d is all gamma, so that the simulator's alpha does not add to it.
-        constants["alpha"] = 0
-        constants["gamma"] = TRUE["decode_per_request"]
+        constants = exact_constants()
         holdout = [iteration("D-skew", 0, [rank_row(8, 49152)] + [rank_row(8, 16384)] * (N_RANKS - 1))]
+        # Profiled iterations, and those next to a window, pay the profiler's host time: not latencies.
+        holdout += [{**holdout[0], "step_ms": holdout[0]["step_ms"] + 1000, flag: True}
+                    for flag in ("profiled", "profiled", "profiler_overhead")]
         errors = fit.holdout_errors(holdout, constants)
         self.assertAlmostEqual(errors["D-skew-c0"]["relative_error"], 0, places=9)
         coupling = fit.coupling_residuals(self.iterations, {**TRUE, **constants})

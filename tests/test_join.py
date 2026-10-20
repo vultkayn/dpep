@@ -55,6 +55,8 @@ class IterationTableTest(unittest.TestCase):
         self.assertEqual((idle_rank["rank"], idle_rank["forward_mode"], idle_rank["local_tokens"]), (1, "IDLE", 0))
         self.assertEqual([iteration["ranks"][0]["gpu_ms"] for iteration in self.iterations], [9.5, 9.5, 9.5, None])
         self.assertEqual([iteration["profiled"] for iteration in self.iterations], [False, True, True, False])
+        # The forwards on either side of the window can hold the profiler's start, or its stop and export.
+        self.assertEqual([iteration["profiler_overhead"] for iteration in self.iterations], [True, False, False, True])
 
     def test_host_records_go_to_the_next_launch(self):
         self.assertEqual([iteration["ranks"][0]["mock_prefix_ms"] for iteration in self.iterations], [0, 0, 0.5, 0])

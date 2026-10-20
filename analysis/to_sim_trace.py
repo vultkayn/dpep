@@ -8,6 +8,13 @@ the simulator's empty worker. workers.prefill_share applies the constants to the
 batch's attention is one kernel. steps.host is what the step time (join.py) leaves after latency,
 attn_max, ep_transfer and moe. Times are in ms from the replay's start, the origin of its arrival times.
 
+workers.kv, waiting and usage are those of the simulator's Trace.iteration, after the iteration's
+admissions and the previous one's frees: the close of the rank's previous forward's step row. The
+overlap loop schedules and launches forward k before it processes k - 1's result (scheduler.py:1992-2034),
+so row k - 1 closes after k's admission, and row k's own close describes k + 1's start. After an idle
+scheduler (the replay's first forward), row k - 1 closed before k's arrivals: that forward shows the
+queue and KV before them.
+
 thunderagent-replay's checkout must be on PYTHONPATH: this module imports its `simulator`.
 """
 import copy
@@ -52,8 +59,9 @@ def build_trace(run_dir: Path, replay_records_path: Path, simulator_args: list[s
     simulator_args: the simulated twin's arguments (policy, workload, system; no --config), whose
         options, decision codes and load-balancing method the trace takes.
     cost_file: the fitted constants (fit.py).
-    Fails if the twin's request list is not the replay's, or if an iteration was not traced
-    (continuous tracing, D14).
+    Fails if the twin's request list is not the replay's, if an iteration was not traced (continuous
+    tracing, D14), or if a rank did not log the forward before an iteration (the server's warm-up
+    forward precedes any replay).
     """
     system, _, provenance = simulator.setup([*simulator_args, "--config", str(cost_file), "--shy"])
     costs = system.cost
@@ -62,8 +70,11 @@ def build_trace(run_dir: Path, replay_records_path: Path, simulator_args: list[s
         client_requests.draw_request_list(copy.deepcopy(system.source)), "the twin's request list is not the replay's"
     ms = lambda time_ns: round((time_ns - header["start_ns"]) / NS_PER_MS, 3)
     last_token_ns = max(t for record in records for t in record["token_ns"])
-    iterations = [iteration for iteration in join.iteration_table(join.read_plugin_log(run_dir, "steplog"), [], [])
+    step_log_records = join.read_plugin_log(run_dir, "steplog")
+    iterations = [iteration for iteration in join.iteration_table(step_log_records, [], [])
                   if header["start_ns"] <= iteration["start_ns"] <= last_token_ns]
+    step_rows = {(record["rank"], record["forward_ct"]): record for record in step_log_records
+                 if record["record"] == "step"}
     trace_costs = traces.read_trace_costs(run_dir / traces.TRACE_COSTS_FILE)
     decision_codes = getattr(system.policy, "DECISIONS", {})
 
@@ -90,14 +101,18 @@ def build_trace(run_dir: Path, replay_records_path: Path, simulator_args: list[s
             first_chunks.update((rid, (rank_index, start)) for rid in new_rids)
             admits_request.append(bool(new_rids))
         modelled_ms = [fit.worker_cost_ms(rank, costs) for rank in ranks]
+        previous_key = lambda rank: (rank["rank"], iteration["forward_ct"] - 1)
+        assert all(previous_key(rank) in step_rows for rank in ranks), \
+            f"forward {iteration['forward_ct'] - 1} missing from the step log of a rank"
+        at_start = [step_rows[previous_key(rank)] for rank in ranks]   # the queue and KV at the iteration's start
         prefill_ms = [sum(costs.attention(chunk["chunk_tokens"], chunk["prefix_tokens"])
                           + costs.gamma * chunk["chunk_tokens"] for chunk in rank["chunks"]) for rank in ranks]
         worker_rows = {
             "cost": [round(cost, 3) for cost in worker_costs], "prefill_tokens": prefill_tokens,
             "decode_tokens": [rank["decodes"] for rank in ranks],
             "prefill_reqs": [len(rank["chunks"]) for rank in ranks],
-            "kv": [rank["kv_tokens_in_use"] for rank in ranks], "waiting": [rank["waiting_requests"] for rank in ranks],
-            "usage": [rank["kv_tokens_in_use"] + rank["waiting_tokens"] for rank in ranks],
+            "kv": [row["kv_tokens_in_use"] for row in at_start], "waiting": [row["waiting_requests"] for row in at_start],
+            "usage": [row["kv_tokens_in_use"] + row["waiting_tokens"] for row in at_start],
             "prefill_share": [round(prefill / total, 4) if total else 0
                               for prefill, total in zip(prefill_ms, modelled_ms)],
             "decision": [delayer_decision_code(rank["delayer_decision"], admits) if decision_codes and rank["chunks"]
@@ -107,6 +122,10 @@ def build_trace(run_dir: Path, replay_records_path: Path, simulator_args: list[s
 
     dispatch_records = map(json.loads, (run_dir / engine.PLUGIN_LOGS_SUBDIR / DISPATCH_LOG).read_text().splitlines())
     picks = {record["rid"]: record for record in dispatch_records if record["record"] == "pick"}
+    # A request the controller never dispatched (cancelled once the measured ones completed) has no pick:
+    # None, as Trace.write for a request never assigned.
+    record_picks = [picks.get(record["rid"]) for record in records]
+    from_pick = lambda read_pick: [None if pick is None else read_pick(pick) for pick in record_picks]
     completed = [record["end_ns"] is not None for record in records]
     first_chunk = [first_chunks.get(record["rid"], (None, None)) for record in records]
     retractions = [0] * len(system.workers)   # SGLang's, per request in its meta_info (tokenizer_manager.py:2505-2511)
@@ -120,10 +139,10 @@ def build_trace(run_dir: Path, replay_records_path: Path, simulator_args: list[s
         "completion": [ms(record["token_ns"][-1]) if done else None for record, done in zip(records, completed)],
         "prefill": [record["n_prefill"] for record in records], "decode": [record["n_decode"] for record in records],
         "prefix": [record["prefix"] for record in records], "worker": [rank for rank, _ in first_chunk],
-        "lb_time": [ms(picks[record["rid"]]["time_ns"]) for record in records],
-        "lb_candidates": [list(range(len(picks[record["rid"]]["tokens_per_rank"]))) for record in records],
-        "lb_usage": [picks[record["rid"]]["tokens_per_rank"] for record in records],
-        "lb_winner": [picks[record["rid"]]["winner"] for record in records]}
+        "lb_time": from_pick(lambda pick: ms(pick["time_ns"])),
+        "lb_candidates": from_pick(lambda pick: list(range(len(pick["tokens_per_rank"])))),
+        "lb_usage": from_pick(lambda pick: pick["tokens_per_rank"]),
+        "lb_winner": from_pick(lambda pick: pick["winner"])}
     return {**provenance, "real_run": {"run_dir": str(run_dir), "replay_records": str(replay_records_path)},
             "n_workers": len(system.workers), "capacity": system.capacity, "lb_method": system.lb.method,
             "decisions": decision_codes, "preemptions": retractions,

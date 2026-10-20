@@ -57,8 +57,9 @@ def draw_request_list(generator: simulator.RequestGenerator) -> list[dict]:
 def simulator_workload_args(workload: dict, n_requests: int, rate_per_ms: float,
                             seed: int) -> list[str]:
     """The simulator arguments that regenerate exactly generate_request_list's list for the same
-    parameters (see there), plus --decode-estimate. Each workload key is a simulator option name."""
-    args = ["--requests", str(n_requests), "--rate", repr(rate_per_ms), "--seed", str(seed)]
+    parameters (see there), plus --decode-estimate. Each workload key is a simulator option name.
+    rate_per_ms may be a numpy float (analysis/ceiling.py's), whose repr argparse cannot read."""
+    args = ["--requests", str(n_requests), "--rate", repr(float(rate_per_ms)), "--seed", str(seed)]
     for key, value in workload.items():
         args += ["--" + key.replace("_", "-"), str(value)]
     return args

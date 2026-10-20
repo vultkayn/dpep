@@ -37,7 +37,7 @@ def step(rank: int, forward_ct: int, launch_ms: float, result_ms: float, decodes
             "padded_tokens": local_tokens,
             "tokens_per_rank": None, "decodes": len(decodes), "decode_kv_tokens": sum(decodes),
             "chunks": [{"rid": rid, "prefix_tokens": prefix, "chunk_tokens": tokens} for rid, prefix, tokens in chunks],
-            "waiting_requests": 1, "waiting_tokens": 100, "kv_tokens_in_use": 1000 * forward_ct}
+            "waiting_requests": forward_ct, "waiting_tokens": 100 * forward_ct, "kv_tokens_in_use": 1000 * forward_ct}
 
 
 class BuildTraceTest(unittest.TestCase):
@@ -57,11 +57,12 @@ class BuildTraceTest(unittest.TestCase):
         lengths = [(request["prefix"], request["n_prefill"]) for request in self.request_list]
         logs = self.run_dir / engine.PLUGIN_LOGS_SUBDIR
         # Request 0 on rank 0 at forward 1; request 1 on rank 1 at 2; request 2 on rank 0 at 3, next to 0's decode.
+        # Forward 0, before the replay, closes when forward 1 starts.
         context = [prefix + n_prefill for prefix, n_prefill in lengths]
-        steps = [[step(0, 1, 0, 30, [], [(rids[0], *lengths[0])]), step(0, 2, 20, 50, [context[0]], []),
-                  step(0, 3, 40, 80, [context[0] + 1], [(rids[2], *lengths[2])])],
-                 [step(1, 1, 0, 30, [], []), step(1, 2, 20, 50, [], [(rids[1], *lengths[1])]),
-                  step(1, 3, 40, 80, [context[1]], [])]]
+        steps = [[step(0, 0, -20, -10, [], []), step(0, 1, 0, 30, [], [(rids[0], *lengths[0])]),
+                  step(0, 2, 20, 50, [context[0]], []), step(0, 3, 40, 80, [context[0] + 1], [(rids[2], *lengths[2])])],
+                 [step(1, 0, -20, -10, [], []), step(1, 1, 0, 30, [], []),
+                  step(1, 2, 20, 50, [], [(rids[1], *lengths[1])]), step(1, 3, 40, 80, [context[1]], [])]]
         decisions = [{"record": "delayer_decision", "time_ns": START_NS + t * MS, "allow": True, "reason": reason,
                       "prefillable": "mixed"} for t, reason in ((-1, "wait_timeout"), (19, "no_wait"), (39, "no_wait"))]
         for rank in (0, 1):
@@ -103,6 +104,29 @@ class BuildTraceTest(unittest.TestCase):
         self.assertEqual(trace["requests"]["lb_winner"], [0, 1, 0])
         self.assertEqual(trace["preemptions"], [1, 0])
         self.assertEqual(trace["options"]["workers"], 2)
+
+    def test_queue_and_kv_from_the_previous_forwards_close(self):
+        # Under the overlap loop forward k - 1's row closes after forward k's admission: k's start.
+        trace = to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.simulator_args, self.cost_file)
+        self.assertEqual(trace["workers"]["kv"], [[0, 0], [1000, 1000], [2000, 2000]])
+        self.assertEqual(trace["workers"]["waiting"], [[0, 0], [1, 1], [2, 2]])
+        self.assertEqual(trace["workers"]["usage"], [[0, 0], [1100, 1100], [2200, 2200]])
+        steplog_path = self.run_dir / engine.PLUGIN_LOGS_SUBDIR / "steplog" / "rank1.jsonl"
+        steplog_path.write_text("".join(line + "\n" for line in steplog_path.read_text().splitlines()
+                                        if json.loads(line).get("forward_ct") != 0))
+        with self.assertRaises(AssertionError):
+            to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.simulator_args, self.cost_file)
+
+    def test_request_without_a_pick(self):
+        # A cooldown request the replay cancelled before the controller dispatched it: None, as the
+        # simulator's Trace.write for a request never assigned.
+        dispatch_path = self.run_dir / engine.PLUGIN_LOGS_SUBDIR / to_sim_trace.DISPATCH_LOG
+        dispatch_path.write_text("".join(line + "\n" for line in dispatch_path.read_text().splitlines()[:-1]))
+        requests = to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.simulator_args,
+                                            self.cost_file)["requests"]
+        self.assertEqual([requests[name][2] for name in ("lb_time", "lb_candidates", "lb_usage", "lb_winner")],
+                         [None] * 4)
+        self.assertEqual(requests["lb_winner"][:2], [0, 1])
 
     @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "visualize.py needs matplotlib")
     def test_loads_in_visualize(self):

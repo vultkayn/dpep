@@ -189,8 +189,10 @@ def coupling_residuals(iterations: list[dict], constants: dict) -> dict:
     (b) idle_rank_ms: an idle rank's A_w, per cell (the simulator charges 0);
     (c) mixed_batch_non_additivity_ms: per (H, C) of both I and I-alone, the chunk rank's A_w in I minus
         that in I-alone minus its decodes' part;
-    (d) max_len_padding_moe, max_len_padding_transfer: in MAX_LEN iterations, the measured phase over
-        the law at the iteration's tokens, minus 1.
+    (d) max_len_padding_moe, max_len_padding_transfer: in MAX_LEN iterations that carry padding (gathered
+        rows beyond the iteration's tokens), the measured phase over the law at the iteration's tokens,
+        minus 1; None if there are none. Unpadded ones (the D cells, an injection window's decode-only
+        iterations) would pull the median to 0 by construction.
     """
     costs = cost_model(constants)
     median = lambda values: float(numpy.median(values)) if values else None
@@ -210,8 +212,8 @@ def coupling_residuals(iterations: list[dict], constants: dict) -> dict:
             elif iteration["cell"] == "I" and chunk_injections:
                 decode_rank_excess.append(beyond_decodes_ms - costs.latency
                                           - constants["latency_prefill_by_graph_mode"][row["graph_mode"]])
-        if iteration["ranks"][0]["padding_mode"] == "MAX_LEN":
-            tokens = iteration_tokens(iteration)
+        tokens = iteration_tokens(iteration)
+        if iteration["ranks"][0]["padding_mode"] == "MAX_LEN" and gathered_tokens(iteration) > tokens:
             max_len_moe.append(iteration["costs"]["moe_ms"] / costs.moe(tokens, len(iteration["ranks"])) - 1)
             max_len_transfer.append(iteration["costs"]["transfer_ms"] / costs.ep_transfer(tokens) - 1)
     return {"decode_ranks_in_chunk_iterations_ms": median(decode_rank_excess),
@@ -225,12 +227,15 @@ def coupling_residuals(iterations: list[dict], constants: dict) -> dict:
 
 def holdout_errors(iterations: list[dict], constants: dict) -> dict:
     """Per hold-out configuration (D-skew, S, I-split, I-split-large; label "<cell>-c<config_index>"),
-    the median measured step time (join.py's, plain and traced iterations) and the median predicted one
-    (predicted_step_ms), in ms, and their relative error. An injection cell's iterations are those that
-    ran an injection's chunk; D-skew's are all."""
+    the median measured step time (join.py's, of the plain repeats, PLAN §6.2: neither profiled nor
+    next to a profile window) and the median predicted one (predicted_step_ms), in ms, and their
+    relative error. An injection cell's iterations are those that ran an injection's chunk; D-skew's
+    are all."""
     costs = cost_model(constants)
     by_config = collections.defaultdict(list)
     for iteration in iterations:
+        if iteration["profiled"] or iteration["profiler_overhead"]:
+            continue
         if iteration["cell"] in HOLDOUT_CELLS and (iteration["injections"] or iteration["cell"] == "D-skew"):
             by_config[f"{iteration['cell']}-c{iteration['config_index']}"].append(iteration)
     errors = {}

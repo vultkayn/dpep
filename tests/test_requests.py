@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy
 import simulator
 import yaml
 
@@ -24,6 +25,14 @@ class RequestListTest(unittest.TestCase):
         self.assertEqual(request_list, requests.draw_request_list(system.source))
         self.assertLessEqual(max(r["prefix"] for r in request_list), 200000)  # the D4 caps reach the simulator
         self.assertLessEqual(max(r["n_decode"] for r in request_list), 8192)
+
+    def test_numpy_rate_reaches_the_simulator(self):
+        # analysis/ceiling.py's rates are numpy floats (scipy's t quantile).
+        workload, rate_per_ms, seed = REPLAY["workload"], numpy.float64(5e-4) * 3, REPLAY["seed"]
+        argv = requests.simulator_workload_args(workload, 20, rate_per_ms, seed) + ["--config", "--shy"]
+        system, _, _ = simulator.setup(argv)
+        self.assertEqual(requests.generate_request_list(workload, 20, rate_per_ms, seed),
+                         requests.draw_request_list(system.source))
 
     def test_measured_indices_are_the_simulators(self):
         for n_requests in (1, 9, 50):
