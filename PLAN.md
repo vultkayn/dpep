@@ -931,7 +931,7 @@ unserved_tokens, requests_in_system, arrivals, load_balance.
 | workers.kv, waiting, usage | step log: KV tokens of resident requests, queue length; usage = SGLang's total_tokens load (KV in use + waiting lengths) |
 | workers.prefill_share | **modelled**: the fitted constants applied to the logged batch. A mixed batch's attention is one kernel, so the split cannot be measured |
 | workers.decision | prefill-delayer runs only (the plugin logs its decision), else null |
-| requests.* | client timestamps + meta_info: arrival, admit (first scheduled iteration), first_token, completion, lengths, worker = dp_rank; lb_* from the plugin's hook on the DP controller's `DPBudget.dispatch`: every rank's tokens and requests at the pick, and the winner |
+| requests.* | client timestamps + meta_info: arrival, admit (first scheduled iteration), first_token, completion, lengths, worker = dp_rank; lb_* from the plugin's hook on the DP controller's `total_tokens_scheduler` (`ivsg/dispatch_log.py`): every rank's tokens and requests at the pick, and the winner |
 | steps.host *(new)* | the step time (§7.1) − (latency + attn_max + ep_transfer + moe): host and sync time the overlap scheduler leaves exposed. visualize.py takes dt = latency + attn_max + ep_transfer + moe + host; a backward-compatible change in thunderagent-replay adds host when the field is present |
 
 **workers.cost needs a trace of every iteration.** Replay iterations are
@@ -1159,8 +1159,10 @@ values.
     metrics (equal to `System.metrics` on a simulated run). scipy (the
     ceiling's t quantile) and matplotlib (`visualize.py`) are in the
     SGLang image; their tests skip on the dev box without them;
-  - still missing: `ivsg/dispatch_log.py` (OUTLINE.md, B2-B3's), whose
-    `dispatch.jsonl` `to_sim_trace.py` reads for the requests' `lb_*`.
+  - `ivsg/dispatch_log.py`, the DP controller's picks, which B2-B3 had
+    left out: one AROUND hook on `total_tokens_scheduler`, its
+    `dispatch.jsonl` read by `to_sim_trace.py` for the requests' `lb_*`
+    (OUTLINE.md); `tests/test_dispatch_log.py`.
 - **B6** `pod/`; first run on the 1-GPU bring-up pod (dp = 1).
 - **B7** P1, then P2.
 

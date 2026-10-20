@@ -1,5 +1,5 @@
-"""SGLang plugins of the interference validation (PLAN §4): mock KV prefixes (§5) and the step log
-(§7.1).
+"""SGLang plugins of the interference validation (PLAN §4): mock KV prefixes (§5), the step log (§7.1)
+and the load balancer's picks (§7.4).
 
 Registered under the sglang.srt.plugins entry-point group (pyproject.toml) and allowed by
 SGLANG_PLUGINS=ivsg (configs/engine.yaml server_env). SGLang calls register_hooks once in every
@@ -16,13 +16,16 @@ MOCK_PREFIX_ACTION_VERSION = "1"
 
 def register_hooks() -> None:
     """Entry point of the sglang.srt.plugins group: registers the AROUND hook of ivsg.mock_prefix
-    on PrefillAdder.add_one_req and the hooks of ivsg.steplog. They act only in the scheduler
-    processes, the only callers of their targets."""
+    on PrefillAdder.add_one_req, the hooks of ivsg.steplog, and the AROUND hook of ivsg.dispatch_log on
+    DataParallelController.total_tokens_scheduler. Each acts only in the processes that call its
+    target: the schedulers, or the DP controller."""
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    from ivsg import mock_prefix, steplog
+    from ivsg import dispatch_log, mock_prefix, steplog
 
     HookRegistry.register(mock_prefix.ADD_ONE_REQ_TARGET, mock_prefix.around_add_one_req, HookType.AROUND)
+    HookRegistry.register(dispatch_log.TOTAL_TOKENS_SCHEDULER_TARGET, dispatch_log.around_total_tokens_scheduler,
+                          HookType.AROUND)
     for target, hook in steplog.AROUND_HOOKS.items():
         HookRegistry.register(target, hook, HookType.AROUND)
     for target, hook in steplog.AFTER_HOOKS.items():

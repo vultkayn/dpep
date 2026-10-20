@@ -22,7 +22,7 @@ from client import engine
 from client import requests as client_requests
 
 NS_PER_MS = 1_000_000
-DISPATCH_LOG = "dispatch.jsonl"   # ivsg.dispatch_log's, in the plugin logs (OUTLINE.md)
+DISPATCH_LOG = "dispatch.jsonl"   # ivsg.dispatch_log's, in the plugin logs
 REQUEST_FIELDS = ("arrival_time", "prefix", "n_prefill", "n_decode")   # client/requests.py's
 # SGLang's PrefillDelayer reasons for an allowed pass (prefill_delayer.py:233-350) as the simulator's
 # decision codes (thunderagent-replay PREFILL_DELAYER_DECISIONS.md). SGLang names neither the bypass of
@@ -105,8 +105,8 @@ def build_trace(run_dir: Path, replay_records_path: Path, simulator_args: list[s
         for name, row in worker_rows.items():
             workers[name].append(row)
 
-    picks = {pick["rid"]: pick for pick in map(json.loads, (run_dir / engine.PLUGIN_LOGS_SUBDIR / DISPATCH_LOG)
-                                               .read_text().splitlines())}
+    dispatch_records = map(json.loads, (run_dir / engine.PLUGIN_LOGS_SUBDIR / DISPATCH_LOG).read_text().splitlines())
+    picks = {record["rid"]: record for record in dispatch_records if record["record"] == "pick"}
     completed = [record["end_ns"] is not None for record in records]
     first_chunk = [first_chunks.get(record["rid"], (None, None)) for record in records]
     retractions = [0] * len(system.workers)   # SGLang's, per request in its meta_info (tokenizer_manager.py:2505-2511)

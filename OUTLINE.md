@@ -28,9 +28,9 @@ Three facts shape the whole outline:
 |---|---|---|---|
 | `ivsg/__init__.py` | plugin entry point: registers the hooks | 4 | 20 (B2: 23) |
 | `ivsg/mock_prefix.py` | KV prefixes without compute, at admission | 5 | 110 (B2: 118, B3: 97) |
-| `ivsg/rank_log.py` *(B3)* | the per-rank JSONL logs, moved out of `mock_prefix.py` | 5, 7.1 | B3: 32 |
+| `ivsg/rank_log.py` *(B3)* | the per-rank JSONL logs, moved out of `mock_prefix.py`; the DP controller's (B5) | 5, 7.1 | B3: 32, B5: 53 |
 | `ivsg/steplog.py` | one row per rank and iteration, device time, delayer decisions | 7.1 | 150 (B3: 194, 98 of code) |
-| `ivsg/dispatch_log.py` | every load-balancer pick, in the DP controller | 7.4 | 40 |
+| `ivsg/dispatch_log.py` | every load-balancer pick, in the DP controller | 7.4 | 40 (B5: 51, 22 of code) |
 | `client/requests.py` | the request list, from thunderagent-replay's generator | 6.3 | 50 (B1: 121, B4: 147) |
 | `client/engine.py` | launch command from configs, start, readback, profile, abort, stop | 6.1, PF4 | 110 (B4 part: 65, 24 of code) |
 | `client/inject.py` | populations and injections of the controlled cells | 6.2 | 150 (B4: 359, 222 of code) |
@@ -477,6 +477,17 @@ def around_dpbudget_dispatch(dispatch, budget: DPBudget, method,
 Log `dispatch.jsonl`: rid, time_ns, tokens_per_rank, requests_per_rank,
 estimated_tokens, winner.
 
+*Implemented after B5 (2026-10-20) with one hook instead of two, checked in the pinned source: AROUND
+`DataParallelController.total_tokens_scheduler(self, req)` (`data_parallel_controller.py:840-847`) reads the
+budget's counts before the pick, routes, and takes as winner the rank whose request count
+`DPBudget.dispatch` raised (`:138`); a pinned request (`maybe_external_dp_rank_routing`, `:787-800`) changes
+no count and is not logged. The hook is applied before the controller binds its dispatch method
+(`load_plugins` at `:882`, binding at `:180`). `req` is a `TokenizedGenerateReqInput` (`:376`), whose `rid` is
+the client's; estimated_tokens is its `len(input_ids)` (`:843`). The log, `<IVSG_LOG_DIR>/dispatch.jsonl`,
+starts with a hooks record (no rank) and holds `pick` records; `ivsg/rank_log.py` gained
+`write_controller_log_record` for it, sharing `open_log` and `append_record` with the per-rank writer.
+Test: `tests/test_dispatch_log.py`, against a fake controller that routes as SGLang's.*
+
 ## client/
 
 Runs on the pod, next to the engine. Async HTTP to the server; every
@@ -714,8 +725,7 @@ simulated ceiling and real metrics; the ceiling's needs scipy, the trace's visua
   twin's arguments give the options, decision codes and load-balancing method, and check the request list
   (no request-list path); `admit` and `worker` come from each request's first chunk in the step log;
   SGLang's delayer reasons map onto the simulator's codes (`DELAYER_REASON_CODES`, 6 for a chunk that
-  admits no request). It reads `plugin_logs/dispatch.jsonl`, whose writer, **`ivsg/dispatch_log.py`, is
-  not implemented yet**.*
+  admits no request). It reads the `pick` records of `plugin_logs/dispatch.jsonl` (`ivsg/dispatch_log.py`).*
 
 **`join.py`** (PLAN §7.1)
 ```python

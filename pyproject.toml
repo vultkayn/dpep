@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ivsg"
 version = "0.1.0"
-description = "SGLang v0.5.22 plugins of the interference validation: mock KV prefixes and the step log"
+description = "SGLang v0.5.22 plugins of the interference validation: mock KV prefixes, step log, dispatch log"
 requires-python = ">=3.10"
 
 [project.entry-points."sglang.srt.plugins"]

@@ -71,9 +71,10 @@ class BuildTraceTest(unittest.TestCase):
             {"forward_ct": forward_ct, "profile_id": "replay", "transfer_ms": 2.0, "moe_ms": 3.0, "layer_barrier_ms": 0,
              "ranks": [{"worker_cost_ms": cost} for cost in worker_costs]}
             for forward_ct, worker_costs in ((1, (25.0, 4.0)), (2, (8.0, 20.0)), (3, (30.0, 18.0)))])
-        write_jsonl(logs / to_sim_trace.DISPATCH_LOG, [
-            {"rid": rid, "time_ns": START_NS + request["arrival_time"] * MS, "tokens_per_rank": [index, 0],
-             "requests_per_rank": [index, 0], "estimated_tokens": 0, "winner": [0, 1, 0][index]}
+        write_jsonl(logs / to_sim_trace.DISPATCH_LOG, [{"record": "hooks", "targets": []}] + [
+            {"record": "pick", "rid": rid, "time_ns": START_NS + request["arrival_time"] * MS,
+             "tokens_per_rank": [index, 0], "requests_per_rank": [index, 0], "estimated_tokens": 0,
+             "winner": [0, 1, 0][index]}
             for index, (rid, request) in enumerate(zip(rids, self.request_list))])
         token_ms = [[30, 50, 80], [50, 80], [80]]
         self.replay_records_path = directory / "nominal-prefill_delayer.jsonl"
