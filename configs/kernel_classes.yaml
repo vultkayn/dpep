@@ -1,8 +1,12 @@
 # The kernel groups of PLAN §7.2: kernel-name regexes per group, the first matching group wins.
 # Starting patterns: the PF6 census on the pod lists every kernel name and fixes them before any
-# measurement. GEMMs cannot be told apart by name; traces.py classes them by position in the layer.
+# measurement. GEMMs cannot be told apart by name: analysis/traces.py classes an unmatched kernel by its
+# position, as moe_compute between a gather and its combine (the router), as attention_projections
+# elsewhere. The gathers and combines delimit the layers and the forwards (traces.py), so they come first.
+moe_gather:           [ncclDevKernel_AllReduce, ncclDevKernel_AllGather,   # SUM_LEN all-reduce, MAX_LEN all-gather
+                       cross_device_reduce]                                # P2's custom all-reduce (dp_attention.py:617-689)
+moe_combine:          [ncclDevKernel_Reduce, ncclDevKernel_ReduceScatter]  # reduce_scatterv: one ncclReduce per rank,
+                                                                           # grouped (pynccl.py:254-271)
 attention:            [flashinfer, BatchPrefill, BatchDecode, set_kv_buffer, rotary, qk_norm]
 moe_compute:          [fused_moe_kernel, topk, moe_align, act_and_mul, moe_sum_reduce, round_robin]
-moe_communication:    [ncclDevKernel_AllReduce, ncclDevKernel_AllGather, ncclDevKernel_ReduceScatter,
-                       ncclDevKernel_Reduce, cross_device_reduce]
 other:                [rmsnorm, embedding, sampling, argmax]

@@ -1,0 +1,174 @@
+"""Per-iteration costs from kernel traces (PLAN §6.5, §7.2): each rank's worker cost A_w, the transfer
+phase X_i, the MoE phase M_i, the waits at the collectives, and the time per kernel group. Line numbers
+are SGLang v0.5.22's.
+
+A profile window writes one trace per rank into its directory,
+<profile_id>-TP-<t>-DP-<attention-DP rank>-EP-<e>.trace.json.gz (profiler_manager.py:343-363), whose
+GPU kernels are read here. Every forward runs one MoE gather and one combine per MoE layer on every
+rank, an idle one included (dp_attention.py:617-689, layer_boundary/exit.py:75-94), so these
+collectives delimit the layers and the forwards: forward k runs from the first kernel after forward
+k - 1's last combine to its own last combine. The final norm, LM head and sampling of forward k, which
+run after its last combine (scheduler.py:2041-2042), therefore count in forward k + 1, about the same
+work; a window's first forward has none, and those of its last are dropped. If a trace starts with the
+end of the forward before the window, the layers in excess of a whole number of forwards are dropped.
+A collective launched as several kernels (the combine is one ncclReduce per rank, grouped,
+pynccl.py:254-271) is merged into one.
+
+Per rank and forward, in ms:
+- worker_cost_ms, A_w: per layer, from its first kernel to the start of its gather, summed;
+- moe_ms: per layer, from the end of its gather to the start of its combine, summed;
+- per collective, wait = the latest start over the ranks - its start, and transfer = its end - the
+  latest start (§7.2); gather_wait_ms, combine_wait_ms and transfer_ms are their sums.
+Per forward: transfer_ms (X_i) and moe_ms (M_i), means over the ranks, and layer_barrier_ms (H6),
+Σ_layers max_w (layer's own work) - max_w A_w.
+"""
+import gzip
+import json
+import re
+import statistics
+from collections import defaultdict
+from pathlib import Path
+
+import yaml
+
+TRACE_COSTS_FILE = "trace_costs.jsonl"     # in the engine load's run directory: reduce_traces' rows
+TRACE_RANK = re.compile(r"-DP-(\d+)-")      # the attention-DP rank in a trace's file name
+GATHER, COMBINE = "moe_gather", "moe_combine"
+US_PER_MS = 1000
+
+
+def load_kernel_classes(path: Path) -> list[tuple[str, re.Pattern]]:
+    """kernel_classes.yaml: each group with one regex of its kernel-name patterns, in file order."""
+    return [(group, re.compile("|".join(patterns))) for group, patterns in yaml.safe_load(path.read_text()).items()]
+
+
+def kernel_group(name: str, kernel_classes: list[tuple[str, re.Pattern]]) -> str | None:
+    """The first group whose patterns match the kernel's name; None if none does."""
+    return next((group for group, pattern in kernel_classes if pattern.search(name)), None)
+
+
+def read_gpu_kernels(trace_path: Path) -> list[dict]:
+    """The GPU kernels of a trace (Chrome trace events of category "kernel"), by start time: name,
+    start_us, duration_us."""
+    events = json.loads(gzip.decompress(trace_path.read_bytes()))["traceEvents"]
+    return sorted(({"name": event["name"], "start_us": event["ts"], "duration_us": event["dur"]}
+                   for event in events if event.get("cat") == "kernel"), key=lambda kernel: kernel["start_us"])
+
+
+def window_trace_paths(trace_dir: Path) -> dict[int, Path]:
+    """A window's trace per attention-DP rank."""
+    return {int(TRACE_RANK.search(path.name).group(1)): path for path in trace_dir.glob("*.trace.json.gz")}
+
+
+def collective_runs(kernels: list[dict]) -> list[tuple[str, int, int]]:
+    """The MoE gathers and combines, in order: (group, index of its first kernel, of its last), a run
+    of kernels of one collective group merged. kernels: with their `group`."""
+    runs = []
+    for index, kernel in enumerate(kernels):
+        if kernel["group"] in (GATHER, COMBINE):
+            if runs and runs[-1][0] == kernel["group"]:
+                runs[-1] = (kernel["group"], runs[-1][1], index)
+            else:
+                runs.append((kernel["group"], index, index))
+    return runs
+
+
+def split_iterations(kernels: list[dict], forward_cts: list[int], kernel_classes: list[tuple[str, re.Pattern]],
+                     moe_layers: int) -> dict[int, list[dict]]:
+    """One rank's kernels of a window, per forward (module docstring), each with its `group`.
+
+    forward_cts: the window's forwards, in order. moe_layers: engine.yaml's, gathers per forward.
+    Fails if the gathers and combines do not alternate, or are fewer than the forwards need.
+    """
+    kernels = [{**kernel, "group": kernel_group(kernel["name"], kernel_classes)} for kernel in kernels]
+    runs = collective_runs(kernels)
+    collectives_per_forward = 2 * moe_layers
+    excess = len(runs) - len(forward_cts) * collectives_per_forward   # the end of the forward before the window
+    assert excess >= 0, f"{len(runs)} collectives for {len(forward_cts)} forwards of {moe_layers} layers"
+    assert [group for group, _, _ in runs[excess:]] == [GATHER, COMBINE] * (len(forward_cts) * moe_layers), \
+        "the gathers and combines of the window must alternate"
+    forward_kernels, first_index = {}, runs[excess - 1][2] + 1 if excess else 0
+    for position, forward_ct in enumerate(forward_cts):
+        last_index = runs[excess + (position + 1) * collectives_per_forward - 1][2]
+        forward_kernels[forward_ct] = kernels[first_index:last_index + 1]
+        first_index = last_index + 1
+    return forward_kernels
+
+
+def rank_layers(kernels: list[dict]) -> tuple[list[dict], dict[str, float]]:
+    """One rank's layers in one forward, each with own_us (its first kernel to its gather's start),
+    gather and combine (start_us, end_us); and the rank's time per kernel group in ms, an unmatched
+    kernel counting as moe_compute in a MoE phase and as attention_projections elsewhere (GEMMs are
+    named alike: a projection before the gather, the router after it; the LM head with them)."""
+    span = lambda first, last: (kernels[first]["start_us"],
+                                max(k["start_us"] + k["duration_us"] for k in kernels[first:last + 1]))
+    runs = collective_runs(kernels)
+    layers, own_first_index = [], 0
+    for (_, gather_first, gather_last), (_, combine_first, combine_last) in zip(runs[0::2], runs[1::2]):
+        layers.append({"own_us": kernels[gather_first]["start_us"] - kernels[own_first_index]["start_us"],
+                       GATHER: span(gather_first, gather_last), COMBINE: span(combine_first, combine_last)})
+        own_first_index = combine_last + 1
+    group_ms, in_moe_phase = defaultdict(float), False
+    for kernel in kernels:
+        in_moe_phase = {GATHER: True, COMBINE: False}.get(kernel["group"], in_moe_phase)
+        group = kernel["group"] or ("moe_compute" if in_moe_phase else "attention_projections")
+        group_ms[group] += kernel["duration_us"] / US_PER_MS
+    return layers, dict(group_ms)
+
+
+def iteration_costs(kernels_by_rank: dict[int, list[dict]]) -> dict:
+    """The costs of one forward (module docstring) from each rank's kernels (split_iterations'): its
+    transfer_ms, moe_ms and layer_barrier_ms, and ranks, in rank order, with worker_cost_ms,
+    transfer_ms, moe_ms, gather_wait_ms, combine_wait_ms and kernel_group_ms. Fails if the ranks ran
+    different numbers of layers."""
+    layers_by_rank, group_ms_by_rank = zip(*(rank_layers(kernels_by_rank[rank]) for rank in sorted(kernels_by_rank)))
+    assert len({len(layers) for layers in layers_by_rank}) == 1, "the ranks ran different numbers of layers"
+    rank_costs = [{"worker_cost_ms": sum(layer["own_us"] for layer in layers) / US_PER_MS,
+                   "moe_ms": sum(layer[COMBINE][0] - layer[GATHER][1] for layer in layers) / US_PER_MS,
+                   "transfer_ms": 0.0, "gather_wait_ms": 0.0, "combine_wait_ms": 0.0, "kernel_group_ms": group_ms}
+                  for layers, group_ms in zip(layers_by_rank, group_ms_by_rank)]
+    for same_layer in zip(*layers_by_rank):   # one layer, every rank
+        for collective, wait_key in ((GATHER, "gather_wait_ms"), (COMBINE, "combine_wait_ms")):
+            latest_start_us = max(layer[collective][0] for layer in same_layer)
+            for cost, layer in zip(rank_costs, same_layer):
+                cost[wait_key] += (latest_start_us - layer[collective][0]) / US_PER_MS
+                cost["transfer_ms"] += (layer[collective][1] - latest_start_us) / US_PER_MS
+    slowest_layers_ms = sum(max(layer["own_us"] for layer in same_layer)
+                            for same_layer in zip(*layers_by_rank)) / US_PER_MS
+    return {"transfer_ms": statistics.fmean(cost["transfer_ms"] for cost in rank_costs),
+            "moe_ms": statistics.fmean(cost["moe_ms"] for cost in rank_costs),
+            "layer_barrier_ms": slowest_layers_ms - max(cost["worker_cost_ms"] for cost in rank_costs),
+            "ranks": rank_costs}
+
+
+def reduce_traces(profile_windows: list[dict], kernel_classes_path: Path, moe_layers: int, output_path: Path,
+                  delete_traces: bool) -> None:
+    """Append one row per traced forward to output_path (JSONL): forward_ct, profile_id and
+    iteration_costs'.
+
+    profile_windows: profile_window records (client/inject.py: trace_dir, profile_id, first_forward_ct
+        and last_forward_ct), one trace per rank in each trace_dir.
+    kernel_classes_path: configs/kernel_classes.yaml. moe_layers: engine.yaml's.
+    delete_traces: delete each window's traces once reduced, as the replay's continuous tracing needs
+        (~0.15 MB per forward and rank, PLAN §7.4); the cells keep theirs for PF6 and PF8.
+    """
+    kernel_classes = load_kernel_classes(kernel_classes_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    for window in profile_windows:
+        forward_cts = list(range(window["first_forward_ct"], window["last_forward_ct"] + 1))
+        trace_paths = window_trace_paths(Path(window["trace_dir"]))
+        split = {rank: split_iterations(read_gpu_kernels(path), forward_cts, kernel_classes, moe_layers)
+                 for rank, path in trace_paths.items()}
+        with output_path.open("a") as output_file:
+            for forward_ct in forward_cts:
+                costs = iteration_costs({rank: split[rank][forward_ct] for rank in split})
+                output_file.write(json.dumps({"forward_ct": forward_ct, "profile_id": window["profile_id"],
+                                              **costs}) + "\n")
+        if delete_traces:
+            for path in trace_paths.values():
+                path.unlink()
+
+
+def read_trace_costs(path: Path) -> dict[int, dict]:
+    """reduce_traces' rows by forward_ct."""
+    return {row["forward_ct"]: row for row in map(json.loads, path.read_text().splitlines())}

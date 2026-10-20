@@ -1,6 +1,6 @@
 # Interference validation: chunked prefill across DP-attention ranks under EP
 
-**Status: PLAN, 2026-10-19; B1 implemented 2026-10-20 (§10.3).** Nothing
+**Status: PLAN, 2026-10-19; B1-B5 implemented 2026-10-20 (§10.3).** Nothing
 has run on a GPU yet. Decided with the user on 2026-10-19 (§11):
 - D1-D14: every decision of §11, including the controlled cells of
   §6.2, the mandatory cell L, the replay grid and the KV pools.
@@ -765,8 +765,8 @@ meter runs.
 - the **wait** `max_w' A_{w',i} − A_{w,i}`.
 
 Closure check per iteration: `max_w A_{w,i} + X_i + M_i + host_i`, plus
-any wait at the combine (reported), must equal the measured
-launch-to-launch time. The simulator's step is `latency
+any wait at the combine (reported), must equal the measured step time
+(§7.1). The simulator's step is `latency
 (+ latency_prefill) + max_w cost_w + ep_transfer(Σ) + moe(Σ)`: the fit
 splits `max_w A_{w,i}` into the iteration's fixed latency, the intercept
 every rank pays, and the per-rank cost. Plain iterations only give the
@@ -876,9 +876,13 @@ one row per (rank, `forward_ct`):
 - the mock-prefix hook time if any;
 - a profiled flag.
 
-Rows join across ranks on `forward_ct`. The iteration latency is the
-cluster's launch-to-launch period; per rank, own work vs waiting comes
-from the traces. Client-side TBT is the user-visible per-token latency.
+Rows join across ranks on `forward_ct`. The iteration's step time runs
+from the previous iteration's result to its own, both the last rank's,
+or from its own launch after an idle period (B5). Not launch to launch:
+the overlap scheduler launches forward k, then waits for the result of
+k − 1 (`scheduler.py:2021-2034`), so the period after launch k is set by
+forward k − 1. Per rank, own work vs waiting comes from the traces.
+Client-side TBT is the user-visible per-token latency.
 
 ### 7.2 Per-layer attribution from traces
 
@@ -889,7 +893,7 @@ Kernel classes for Qwen3-MoE on SGLang, finalised by the PF6 census:
 | Attention | flashinfer prefill/decode/ragged kernels, KV-cache store, RoPE, QK-norm |
 | Attention projections | qkv and o GEMMs |
 | MoE compute | router GEMM, top-k, align/sort, `fused_moe_kernel` ×2, act_and_mul, moe_sum_reduce |
-| MoE communication | NCCL AllReduce (SUM_LEN gather), AllGather (MAX_LEN), Reduce (reduce_scatterv); custom all-reduce on P2 |
+| MoE gather / combine | gather: NCCL AllReduce (SUM_LEN), AllGather (MAX_LEN), custom all-reduce on P2; combine: one NCCL Reduce per rank, grouped (reduce_scatterv, in both modes) |
 | Other | RMSNorm, embedding, lm_head, LM-head gather, sampling |
 | Unattributed | wall − GPU busy |
 
@@ -916,7 +920,7 @@ unserved_tokens, requests_in_system, arrivals, load_balance.
 
 | Trace field | Real source |
 |---|---|
-| steps.start | cluster iteration launch (step log), ms from the first arrival |
+| steps.start | the iteration's start (§7.1: the previous result, or its launch after an idle period), ms from the replay's start, the origin of the arrival times |
 | steps.attn_max, attn_mean | max and mean over ranks of the worker cost A_w (traces, §6.5) |
 | steps.moe | M_i (traces) |
 | steps.ep_transfer | X_i (traces): the transfer parts of the gathers and combines |
@@ -928,12 +932,15 @@ unserved_tokens, requests_in_system, arrivals, load_balance.
 | workers.prefill_share | **modelled**: the fitted constants applied to the logged batch. A mixed batch's attention is one kernel, so the split cannot be measured |
 | workers.decision | prefill-delayer runs only (the plugin logs its decision), else null |
 | requests.* | client timestamps + meta_info: arrival, admit (first scheduled iteration), first_token, completion, lengths, worker = dp_rank; lb_* from the plugin's hook on the DP controller's `DPBudget.dispatch`: every rank's tokens and requests at the pick, and the winner |
-| steps.host *(new)* | launch-to-launch − (latency + attn_max + ep_transfer + moe): host and sync time the overlap scheduler leaves exposed. visualize.py takes dt = latency + attn_max + ep_transfer + moe + host; a backward-compatible change in thunderagent-replay adds host when the field is present |
+| steps.host *(new)* | the step time (§7.1) − (latency + attn_max + ep_transfer + moe): host and sync time the overlap scheduler leaves exposed. visualize.py takes dt = latency + attn_max + ep_transfer + moe + host; a backward-compatible change in thunderagent-replay adds host when the field is present |
 
 **workers.cost needs a trace of every iteration.** Replay iterations are
 therefore traced continuously, GPU kernels only (no CPU ops, stacks or
-shapes). Iterations are delimited by their first kernel and matched to
-the step log's `forward_ct` in order. A pod-side reducer turns rolling
+shapes). Iterations are delimited by the MoE collectives, one gather and
+one combine per layer and forward on every rank, an idle one included
+(B5: a forward's first GPU operation differs between decode, extend and
+IDLE batches), and matched to the step log's `forward_ct` in order. A
+pod-side reducer turns rolling
 windows into per-iteration rows, then deletes the raw files (~0.15 MB
 per iteration per rank *(estimate)*). PF7 gates this: traced and plain
 step times on the D cells must agree within 3 %. If they do not, the
@@ -1135,7 +1142,25 @@ values.
     repeats all the output so far;
   - `tests/fake_engine.py`, a fake SGLang server and step log, and `tests/test_inject.py`,
     `tests/test_replay.py`; they need aiohttp (in the SGLang image) and skip without it.
-- **B5** `analysis/` + tests on synthetic traces and logs.
+- **B5** `analysis/` + tests on synthetic traces and logs. **Done
+  2026-10-20:**
+  - `analysis/join.py` (the iteration table), `traces.py` (A_w, X_i, M_i,
+    waits, kernel groups, the H6 barrier term), `fit.py` (every law of
+    §6.5, the coupling terms, the hold-outs, the cost file and its
+    report), `ceiling.py`, the rest of `compare.py`, `to_sim_trace.py`;
+    OUTLINE.md lists the departures;
+  - two corrections to this plan: the step time is result to result, not
+    launch to launch (§7.1), and the traces are delimited by the MoE
+    collectives, not by a first kernel (§7.4). `engine.yaml` gains
+    `moe_layers`, and `kernel_classes.yaml` splits the MoE communication
+    into `moe_gather` and `moe_combine`;
+  - tests: `test_join`, `test_traces`, `test_fit`, `test_ceiling`,
+    `test_to_sim_trace`, and `test_compare`'s simulated ceiling and real
+    metrics (equal to `System.metrics` on a simulated run). scipy (the
+    ceiling's t quantile) and matplotlib (`visualize.py`) are in the
+    SGLang image; their tests skip on the dev box without them;
+  - still missing: `ivsg/dispatch_log.py` (OUTLINE.md, B2-B3's), whose
+    `dispatch.jsonl` `to_sim_trace.py` reads for the requests' `lb_*`.
 - **B6** `pod/`; first run on the 1-GPU bring-up pod (dp = 1).
 - **B7** P1, then P2.
 

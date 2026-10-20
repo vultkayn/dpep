@@ -7,6 +7,8 @@ sglang_version: 0.5.22
 sglang_commit: baa9befa381511cd4d56f83980951e5a45fffc6d   # tag v0.5.22, release/v0.5.22 branch
 
 model_path: Qwen/Qwen3-30B-A3B-Instruct-2507
+moe_layers: 48                       # MoE layers of the model (config.json: num_hidden_layers 48, decoder_sparse_step 1,
+                                     # mlp_only_layers []): one MoE gather and one combine each, per forward (PLAN §7.2)
 random_token_id_range: [0, 151643]   # half-open; Qwen3's regular tokens, the specials start at 151643 (D10)
 server_url: http://127.0.0.1:30000   # SGLang's default port
 ready_timeout_s: 1800                # first boot: weight load + JIT compiles + graph capture (estimate)

@@ -1,7 +1,6 @@
-"""Simulator runs next to the real runs of the same request list (PLAN §6.3, C3).
-
-B1 skeleton: the simulator command of one platform and its run on a request list. The simulated
-ceiling, the real metrics and the comparison table come with the rest of analysis/ (B5).
+"""Simulator runs next to the real runs of the same request list (PLAN §6.3, C3): the simulator's
+command per platform and policy, its runs, its ceiling, the real run's metrics by the simulator's
+rules, and the two side by side.
 
 thunderagent-replay's checkout must be on PYTHONPATH: this module imports its `simulator`.
 """
@@ -9,9 +8,13 @@ import copy
 import datetime
 from pathlib import Path
 
+import numpy
 import simulator
 
 from client import requests as client_requests
+
+NS_PER_MS = 1_000_000
+PERCENTILES = (50, 90, 99)  # System.metrics'
 
 
 def simulator_system_args(engine_config: dict, platform_config: dict, replay_config: dict,
@@ -58,3 +61,88 @@ def simulate(simulator_args: list[str], cost_file: Path, trace_path: Path | None
         created = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
         system.trace.write(str(trace_path), system, {"command": argv, "created": created, **provenance})
     return system.metrics(options.warmup, options.cooldown)
+
+
+def simulated_ceiling(simulator_args: list[str], cost_file: Path) -> float:
+    """A policy's simulated ceiling, in completions per ms: the requests an over-saturated run
+    completes between its first and last measured arrival, over that time.
+
+    simulator_args: the policy's, the workload's at replay.yaml's simulated_ceiling_rate_per_ms and
+        simulated_ceiling_requests, and the system's (no --config).
+    cost_file: as simulate's.
+    Fails if no request was waiting at the last arrival: the rate did not saturate the system.
+    """
+    system, options, _ = simulator.setup([*simulator_args, "--config", str(cost_file), "--shy"])
+    system.run()
+    assert system.backlog, "not saturated: raise replay.yaml's simulated_ceiling_rate_per_ms"
+    n_requests = len(system.arrivals)
+    first = int(options.warmup * n_requests)
+    measured = system.arrivals[first:max(first + 1, n_requests - int(options.cooldown * n_requests))]
+    window_start, window_end = measured[0].arrival_time, measured[-1].arrival_time
+    completions = sum(request.completion_time is not None and window_start <= request.completion_time < window_end
+                      for request in system.arrivals)
+    return completions / (window_end - window_start)
+
+
+def percentiles(name: str, values: list[float]) -> dict:
+    """{name_p50, name_p90, name_p99} by System.metrics' rule: the value at index int(q / 100 * n) of
+    the sorted values; NaN without values."""
+    values = sorted(values)
+    return {f"{name}_p{q}": values[min(len(values) - 1, int(q / 100 * len(values)))] if values else float("nan")
+            for q in PERCENTILES}
+
+
+def real_metrics(client_records: list[dict], start_ns: int, trace: dict, warmup: float, cooldown: float) -> dict:
+    """The keys of System.metrics for a real replay, by its rules: the requests between the first
+    warmup and the last cooldown fractions of arrivals, the iterations between their first and last
+    arrival.
+
+    client_records: the replay's request records (client/replay.py), in list order; start_ns, its
+        header's. Latencies run from the planned arrival (arrival_time after start_ns, as the
+        simulator's); a request's TBT are the gaps between its tokens' arrivals at the client.
+    trace: the run in the simulator's trace schema (to_sim_trace.build_trace): the iterations, the
+        retractions as preemptions, and the backlog (the requests waiting in the first iteration
+        that starts after the last arrival).
+    Returns the metrics in ms and tokens per ms.
+    """
+    n_requests = len(client_records)
+    first = int(warmup * n_requests)
+    measured = client_records[first:max(first + 1, n_requests - int(cooldown * n_requests))]
+    completed = [(record["arrival_time"], [(t - start_ns) / NS_PER_MS for t in record["token_ns"]])
+                 for record in measured if record["end_ns"] is not None]
+    steps = {name: numpy.array(values, float) for name, values in trace["steps"].items()}
+    step_ms = steps["latency"] + steps["attn_max"] + steps["ep_transfer"] + steps["moe"] + steps["host"]
+    window_start, window_end = measured[0]["arrival_time"], measured[-1]["arrival_time"]
+    in_window = (steps["start"] >= window_start) & (steps["start"] < window_end)
+    if not in_window.any():
+        in_window[:] = True
+    span_ms = step_ms[in_window].sum()
+    last_arrival = client_records[-1]["arrival_time"]
+    after_last_arrival = numpy.flatnonzero(steps["start"] >= last_arrival)
+    backlog = sum(trace["workers"]["waiting"][after_last_arrival[0]]) if len(after_last_arrival) else 0
+    return {"requests": n_requests, "measured": len(measured), "rejected": len(measured) - len(completed),
+            "preemptions": sum(trace["preemptions"]), "backlog": backlog, "last_arrival": last_arrival,
+            "prefill_tput": steps["prefill_tokens"][in_window].sum() / span_ms,
+            "decode_tput": steps["decode_tokens"][in_window].sum() / span_ms,
+            **percentiles("ttft", [tokens[0] - arrival for arrival, tokens in completed]),
+            **percentiles("tbt", [gap for _, tokens in completed for gap in numpy.diff(tokens)]),
+            **percentiles("tpot", [(tokens[-1] - tokens[0]) / (len(tokens) - 1) for _, tokens in completed
+                                   if len(tokens) > 1]),
+            **percentiles("e2e", [tokens[-1] - arrival for arrival, tokens in completed]),
+            "iteration_mean": span_ms / in_window.sum(),
+            "prefill_only_share": step_ms[in_window & (steps["decode_tokens"] == 0)].sum() / span_ms,
+            "decode_only_share": step_ms[in_window & (steps["prefill_tokens"] == 0)].sum() / span_ms,
+            "dp_util": steps["attn_mean"][in_window].sum() / steps["attn_max"][in_window].sum(),
+            "moe_total": steps["moe"][in_window].sum(), "moe_share": steps["moe"][in_window].sum() / span_ms,
+            "ep_transfer_total": steps["ep_transfer"][in_window].sum(),
+            "ep_transfer_share": steps["ep_transfer"][in_window].sum() / span_ms}
+
+
+def comparison_table(real: dict, simulated: dict) -> list[dict]:
+    """One row per metric both have: metric, real, simulated, and relative_difference (real / simulated
+    - 1; None unless both are numbers and simulated is not 0)."""
+    return [{"metric": metric, "real": real[metric], "simulated": simulated[metric],
+             "relative_difference": real[metric] / simulated[metric] - 1
+             if isinstance(real[metric], (int, float)) and isinstance(simulated[metric], (int, float))
+             and simulated[metric] else None}
+            for metric in real if metric in simulated]

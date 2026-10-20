@@ -1,0 +1,113 @@
+"""analysis/traces.py (PLAN §6.5, §7.2) on synthetic kernel traces of two ranks in lockstep, two MoE
+layers per forward: one rank's trace starts with the end of the forward before the window, the ranks
+are slow in different layers, and each combine is two grouped kernels. CPU only; from the repository
+root:
+    PYTHONPATH=~/thunderagent-replay python3 -m unittest discover -s tests
+"""
+import gzip
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from analysis import traces
+
+KERNEL_CLASSES_PATH = Path(__file__).resolve().parent.parent / "configs" / "kernel_classes.yaml"
+MOE_LAYERS = 2
+OWN_US = [[40, 20], [20, 40]]   # rank → layer → its own work before the gather
+GATHER_US, MOE_US, COMBINE_US, POST_US = 4, 20, 6, 3   # the gather's transfer, MoE phase, combine, LM head + sampling
+
+
+def kernel(name: str, start_us: float, duration_us: float) -> dict:
+    return {"name": name, "start_us": start_us, "duration_us": duration_us}
+
+
+def lockstep_kernels(n_forwards: int) -> list[list[dict]]:
+    """Each rank's kernels: per layer its own work (a projection GEMM, attention), the gather, which ends
+    on every rank once the slowest arrives, the MoE (router GEMM, experts) and the combine (two grouped
+    reduces); after the layers, the LM head and sampling. 16 kernels per forward and rank."""
+    kernels, t = [[], []], 0.0
+    for _ in range(n_forwards):
+        for layer in range(MOE_LAYERS):
+            gather_end = t + max(own[layer] for own in OWN_US) + GATHER_US
+            moe_end = gather_end + MOE_US
+            for rank, own in enumerate(OWN_US):
+                gather_start = t + own[layer]
+                kernels[rank] += [
+                    kernel("nvjet_gemm_qkv", t, 10), kernel("BatchDecodeWithPagedKVCache", t + 10, own[layer] - 10),
+                    kernel("ncclDevKernel_AllReduce_Sum_bf16_RING_LL", gather_start, gather_end - gather_start),
+                    kernel("nvjet_gemm_router", gather_end, 5), kernel("fused_moe_kernel", gather_end + 5, MOE_US - 5),
+                    kernel("ncclDevKernel_Reduce_Sum_bf16_RING_LL", moe_end, COMBINE_US / 2),
+                    kernel("ncclDevKernel_Reduce_Sum_bf16_RING_LL", moe_end + COMBINE_US / 2, COMBINE_US / 2)]
+            t = moe_end + COMBINE_US
+        for rank_kernels in kernels:
+            rank_kernels += [kernel("nvjet_gemm_lm_head", t, POST_US - 1), kernel("argmax_kernel", t + POST_US - 1, 1)]
+        t += POST_US
+    return kernels
+
+
+def window_kernels() -> dict[int, list[dict]]:
+    """Forwards 7 and 8 of a window after forward 6: rank 0's trace starts at the second reduce of forward
+    6's first combine, rank 1's at forward 7."""
+    rank0, rank1 = lockstep_kernels(3)
+    return {0: rank0[6:], 1: rank1[16:]}
+
+
+def write_trace(path: Path, kernels: list[dict]) -> None:
+    events = [{"ph": "M", "name": "process_name"},
+              {"cat": "cuda_runtime", "name": "cudaLaunchKernel", "ts": 0, "dur": 1},
+              {"cat": "gpu_memcpy", "name": "Memcpy HtoD (Pinned -> Device)", "ts": 0, "dur": 2}]
+    events += [{"ph": "X", "cat": "kernel", "name": k["name"], "ts": k["start_us"], "dur": k["duration_us"]}
+               for k in reversed(kernels)]
+    path.write_bytes(gzip.compress(json.dumps({"traceEvents": events}).encode()))
+
+
+class TracesTest(unittest.TestCase):
+    def setUp(self):
+        self.kernel_classes = traces.load_kernel_classes(KERNEL_CLASSES_PATH)
+        self.split = {rank: traces.split_iterations(kernels, [7, 8], self.kernel_classes, MOE_LAYERS)
+                      for rank, kernels in window_kernels().items()}
+
+    def test_split_drops_the_previous_forward(self):
+        self.assertEqual([len(self.split[0][7]), len(self.split[0][8])], [16, 16])  # each with the post before it
+        self.assertEqual([len(self.split[1][7]), len(self.split[1][8])], [14, 16])  # the window's first: none
+        self.assertEqual(self.split[0][7][0]["name"], "nvjet_gemm_lm_head")
+        with self.assertRaises(AssertionError):
+            traces.split_iterations(window_kernels()[1], [7, 8, 9], self.kernel_classes, MOE_LAYERS)
+
+    def test_iteration_costs(self):
+        first, second = (traces.iteration_costs({rank: self.split[rank][forward_ct] for rank in (0, 1)})
+                         for forward_ct in (7, 8))
+        # A_w: own work per layer, with the previous forward's LM head and sampling where the trace has them.
+        self.assertEqual([rank["worker_cost_ms"] for rank in first["ranks"]], [0.063, 0.060])
+        self.assertEqual([rank["worker_cost_ms"] for rank in second["ranks"]], [0.063, 0.063])
+        for costs in (first, second):
+            self.assertAlmostEqual(costs["moe_ms"], MOE_LAYERS * MOE_US / 1000)
+            self.assertAlmostEqual(costs["transfer_ms"], MOE_LAYERS * (GATHER_US + COMBINE_US) / 1000)
+            # Each rank is the straggler of one layer: it waits 20 us at the other's gather.
+            self.assertEqual([rank["gather_wait_ms"] for rank in costs["ranks"]], [0.02, 0.02])
+            self.assertEqual([rank["combine_wait_ms"] for rank in costs["ranks"]], [0, 0])
+            self.assertAlmostEqual(costs["layer_barrier_ms"], 0.02)  # H6: Σ_layers max_w exceeds max_w Σ_layers
+        self.assertEqual(second["ranks"][1]["kernel_group_ms"],
+                         {"attention_projections": 0.022, "attention": 0.04, "moe_gather": 0.028,
+                          "moe_compute": 0.04, "moe_combine": 0.012, "other": 0.001})
+
+    def test_reduce_traces(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trace_dir = Path(directory) / "traces" / "I-c0-r5"
+            trace_dir.mkdir(parents=True)
+            for rank, kernels in window_kernels().items():
+                write_trace(trace_dir / f"I-c0-r5-TP-{rank}-DP-{rank}-EP-{rank}.trace.json.gz", kernels)
+            output_path = Path(directory) / traces.TRACE_COSTS_FILE
+            window = {"record": "profile_window", "profile_id": "I-c0-r5", "trace_dir": str(trace_dir),
+                      "first_forward_ct": 7, "last_forward_ct": 8}
+            traces.reduce_traces([window], KERNEL_CLASSES_PATH, MOE_LAYERS, output_path, delete_traces=True)
+            rows = traces.read_trace_costs(output_path)
+            self.assertEqual(list(trace_dir.iterdir()), [])
+        self.assertEqual(sorted(rows), [7, 8])
+        self.assertEqual(rows[7]["profile_id"], "I-c0-r5")
+        self.assertEqual([rank["worker_cost_ms"] for rank in rows[7]["ranks"]], [0.063, 0.060])
+
+
+if __name__ == "__main__":
+    unittest.main()

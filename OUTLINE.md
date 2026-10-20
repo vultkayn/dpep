@@ -38,12 +38,12 @@ Three facts shape the whole outline:
 | `client/preflight.py` | PF2 and PF4-PF8 checks | 9 | 100 |
 | `client/run_stages.py` | the ordered stages of one platform, resumable | 6.1, 6.4 | 100 |
 | `client/moe_scan.py` | the MoE staircase: one rank's expert compute over Σ, one GPU | 6.5 | 50 |
-| `analysis/join.py` | step log rows → one row per cluster iteration | 7.1 | 60 |
-| `analysis/traces.py` | kernel classes, worker cost, MoE phase, wait and transfer | 6.5, 7.2 | 200 |
-| `analysis/fit.py` | the simulator's constants, residuals, hold-outs, transfer law, MoE staircase | 6.5 | 160 |
-| `analysis/ceiling.py` | measured ceiling and replay rates | 6.3 | 40 |
-| `analysis/compare.py` | simulator runs and real metrics, side by side (C3) | 6.3 | 110 |
-| `analysis/to_sim_trace.py` | real runs in the simulator's trace schema | 7.4 | 120 |
+| `analysis/join.py` | step log rows → one row per cluster iteration | 7.1 | 60 (B5: 86, 52 of code) |
+| `analysis/traces.py` | kernel classes, worker cost, MoE phase, wait and transfer | 6.5, 7.2 | 200 (B5: 174, 98 of code) |
+| `analysis/fit.py` | the simulator's constants, residuals, hold-outs, transfer law, MoE staircase | 6.5 | 160 (B5: 289, 177 of code) |
+| `analysis/ceiling.py` | measured ceiling and replay rates | 6.3 | 40 (B5: 49, 22 of code) |
+| `analysis/compare.py` | simulator runs and real metrics, side by side (C3) | 6.3 | 110 (B5: 148, 82 of code) |
+| `analysis/to_sim_trace.py` | real runs in the simulator's trace schema | 7.4 | 120 (B5: 138, 93 of code) |
 | **Python** | | | **~1,720** |
 | `pod/bootstrap.sh` | stock image → ready pod; caches on the volume | 6.1 | 80 |
 | `pod/hardware_checks.sh` | PF1 topology, PF2 nccl-tests, PF3 MoE tuning | 9 | 60 |
@@ -74,6 +74,7 @@ sglang_version: 0.5.22
 sglang_commit: baa9befa381511cd4d56f83980951e5a45fffc6d   # tag v0.5.22, release/v0.5.22 branch
 
 model_path: Qwen/Qwen3-30B-A3B-Instruct-2507
+moe_layers: 48                       # B5: MoE layers of the model, one gather and one combine each per forward (§7.2)
 random_token_id_range: [0, 151643]   # half-open; Qwen3's regular tokens, the specials start at 151643 (D10)
 server_url: http://127.0.0.1:30000   # SGLang's default port
 ready_timeout_s: 1800                # first boot: weight load + JIT compiles + graph capture (estimate)
@@ -336,6 +337,8 @@ moe_communication:    [ncclDevKernel_AllReduce, ncclDevKernel_AllGather, ncclDev
                        ncclDevKernel_Reduce, cross_device_reduce]
 other:                [rmsnorm, embedding, sampling, argmax]
 ```
+*B5 split `moe_communication` into `moe_gather` (AllReduce, AllGather, cross_device_reduce) and
+`moe_combine` (Reduce, ReduceScatter), listed first: the two delimit the layers and the forwards.*
 These are starting patterns: the PF6 census on the pod lists every
 kernel name and fixes them before any measurement. GEMMs cannot be told
 apart by name, so `traces.py` classes them by position in the layer:
@@ -669,6 +672,50 @@ pod runs; `pod/stages.sh` wraps it in tmux.
 
 Runs on the pod (reducer, ceiling, fit for the simulated ceilings) and on
 the dev box.
+
+*Implemented in B5 (2026-10-20) with the changes below, the SGLang facts checked in the pinned source.
+Tests: `test_join`, `test_traces`, `test_fit`, `test_ceiling`, `test_to_sim_trace`, and `test_compare`'s
+simulated ceiling and real metrics; the ceiling's needs scipy, the trace's visualize part matplotlib
+(both in the SGLang image), and skip without them.*
+- *`join.py`: `read_plugin_log(run_dir, log_name)` reads any ivsg log (each record with its rank), and
+  `iteration_table(step_log_records, mock_prefix_records, profile_windows)`. **The step time is result to
+  result, not launch to launch** (PLAN §7.1): the overlap loop launches forward k, then waits for k − 1's
+  result (`scheduler.py:2021-2034`), so the period after launch k is forward k − 1's. A forward starts at
+  max(its launch, the previous result), both the last rank's. Graph and padding modes stay per rank.*
+- *`traces.py`: **forwards and layers are delimited by the MoE collectives**, not by a first kernel (a
+  forward's first GPU operation differs between decode, extend and IDLE batches, `overlap_utils.py:87-127`):
+  every forward runs `moe_layers` (engine.yaml, 48) gathers and combines on every rank, an idle one included
+  (`dp_attention.py:617-689`, `layer_boundary/exit.py:75-94`). Forward k runs from the first kernel after
+  k − 1's last combine to its own last combine, so its LM head and sampling count in k + 1; collectives in
+  excess of the window's forwards (the end of the forward before it) are dropped; a collective launched as
+  several kernels (the combine's grouped ncclReduce, `pynccl.py:254-271`) is merged. Unmatched kernels are
+  `moe_compute` inside a MoE phase, `attention_projections` elsewhere. `reduce_traces(profile_windows,
+  kernel_classes_path, moe_layers, output_path, delete_traces)` replaces `reduce_rolling_traces`: it
+  reduces any profile_window records (the cells' now, the replay's rolling windows once `run_stages` starts
+  them) into `<run_dir>/trace_costs.jsonl`, read back by `read_trace_costs`; it adds `layer_barrier_ms`
+  (H6) and per-rank waits, transfers and MoE phases.*
+- *`fit.py`: `cell_iterations(run_dir)` labels the iteration table with `cells.jsonl` and the trace costs;
+  `fit_gathered_law(iterations, phase, staircase_width)` replaces `fit_moe_law` and `fit_ep_transfer_law`
+  (one law, of the rows the gather holds, padding included; coupling (d) is the measured phase against the
+  law at the iteration's tokens, which the simulator charges), with each phase's spread over the ranks of
+  the I iterations; `fit_moe_staircase_width` reads the scan CSV itself. The decode law takes one median
+  per configuration and rank; the chunk law one intercept per realised graph mode, and the cost file's
+  `latency_prefill` is the mode most chunk iterations ran (the others in the report). `fit_platform(...)`
+  runs it all for `run_stages`' `fit` step and writes `<stem>.report.json` next to the cost file (constants,
+  residuals, `delta_decode`, coupling terms, hold-out errors). The cells of each regression are module
+  constants (PLAN §6.5's table).*
+- *`ceiling.py`: `probe_completion_times_s(path)` reads a probe's records; Student's t comes from scipy.*
+- *`compare.py`: `simulated_ceiling(simulator_args, cost_file)` takes the workload's arguments with the
+  rest and fails if the run did not saturate; `real_metrics(client_records, start_ns, trace, warmup,
+  cooldown)` takes the real run's trace (`to_sim_trace`) for the iteration metrics and the backlog, so they
+  follow `System.metrics`' rules exactly; latencies run from the planned arrival; preemptions are SGLang's
+  retractions (`meta_info.num_retractions`, `tokenizer_manager.py:2505-2511`).*
+- *`to_sim_trace.py`: `build_trace(run_dir, replay_records_path, simulator_args, cost_file)`: the simulated
+  twin's arguments give the options, decision codes and load-balancing method, and check the request list
+  (no request-list path); `admit` and `worker` come from each request's first chunk in the step log;
+  SGLang's delayer reasons map onto the simulator's codes (`DELAYER_REASON_CODES`, 6 for a chunk that
+  admits no request). It reads `plugin_logs/dispatch.jsonl`, whose writer, **`ivsg/dispatch_log.py`, is
+  not implemented yet**.*
 
 **`join.py`** (PLAN §7.1)
 ```python
