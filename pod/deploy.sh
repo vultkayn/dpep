@@ -43,7 +43,8 @@ update)
     SSH_PORT=$4
     IDENTITY_FILE=$(config pod ssh_identity_file)
     on_pod() { ssh -p "$SSH_PORT" -i "${IDENTITY_FILE/#\~/$HOME}" -o StrictHostKeyChecking=accept-new "root@$POD_IP" "$@"; }
-    on_pod 'if pgrep -f "[c]lient\.run_stages" > /dev/null; then echo "client.run_stages is running"; exit 1; fi'
+    # The message must not hold the pattern: pgrep -f also sees this command's own line.
+    on_pod 'if pgrep -f "[c]lient\.run_stages" > /dev/null; then echo "the stages are running: update after them"; exit 1; fi'
     move_forward() {   # $1 a local checkout, $2 its path on the pod
         git -C "$1" bundle create - HEAD | on_pod "cat > /tmp/ivsg_update.bundle"
         on_pod "cd $2 && git fetch --quiet /tmp/ivsg_update.bundle HEAD \
