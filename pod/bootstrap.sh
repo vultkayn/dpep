@@ -1,27 +1,24 @@
 #!/usr/bin/env bash
-# The stock image made ready for client/run_stages.py (PLAN §6.1, D11), at every boot: SGLang's version,
-# the caches on the volume, the packages, the weights, nccl-tests, sshd. A second boot, or a second pod on
-# the same volume, finds the caches, the weights and nccl-tests there. Run as the pod's start command:
-#     bash /workspace/interference-validation/pod/bootstrap.sh <platform_name>; sleep infinity
+# Every boot of the study's image (pod/Dockerfile), before any stage: the caches and the environment, sshd, the
+# weights. The image holds the code and what SGLang lacks; the network volume holds what a boot downloads or
+# compiles, so that a second boot, or a second pod on the same volume, finds it there (PLAN §6.1).
+#     bash pod/bootstrap.sh <platform_name>      (pod/entrypoint.sh runs it)
 set -euo pipefail
 REPOSITORY=$(cd "$(dirname "$0")/.." && pwd)
 PLATFORM=$1
-# A value of configs/<file>.yaml; lists space-separated.
-config() { python3 -c 'import sys, yaml; value = yaml.safe_load(open(sys.argv[1]))[sys.argv[2]]
-print(" ".join(map(str, value)) if isinstance(value, list) else value)' "$REPOSITORY/configs/$1.yaml" "$2"; }
+config() { python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))[sys.argv[2]])' \
+    "$REPOSITORY/configs/$1.yaml" "$2"; }
 PYTHON=$(config pod python)
 CACHE=$(config "platform_$PLATFORM" cache_dir)
 HF_HOME_DIR=$(config pod hf_home)
 ENV_FILE=$(config pod env_file)
-
-# SGLang's version, as the image pinned by digest should have it (D11; PF4 checks it again).
-[ "$("$PYTHON" -c 'import sglang; print(sglang.__version__)')" = "$(config engine sglang_version)" ]
-[ "$SGLANG_BUILD_COMMIT" = "$(config engine sglang_commit)" ]
+RESULTS_DIR=$(config pod results_dir)
+HOST_KEY_DIR=$(config pod ssh_host_key_dir)
 
 # Every cache on the volume (PLAN §6.1). FlashInfer's JIT cache is <FLASHINFER_WORKSPACE_BASE>/.cache/flashinfer.
 mkdir -p "$CACHE"/{triton,sglang,inductor,cuda,.cache/flashinfer} "$(config "platform_$PLATFORM" moe_config_dir)/configs" \
-    "$HF_HOME_DIR/hub" "$(config pod results_dir)"
-cp -rn /root/.cache/huggingface/hub/. "$HF_HOME_DIR/hub/"   # the image's kernel references, before HF_HOME moves
+    "$HF_HOME_DIR/hub" "$RESULTS_DIR"
+cp -r --update=none /root/.cache/huggingface/hub/. "$HF_HOME_DIR/hub/"   # the image's kernel references, before HF_HOME moves
 cat > "$ENV_FILE" <<ENV
 export TRITON_CACHE_DIR=$CACHE/triton
 export FLASHINFER_WORKSPACE_BASE=$CACHE
@@ -32,6 +29,7 @@ export HF_HOME=$HF_HOME_DIR
 export HF_HUB_OFFLINE=1
 export PYTHONPATH=$(config pod simulator_checkout):$REPOSITORY
 ENV
+# For interactive shells that did not come through sshd (RunPod's web terminal); ssh sessions get it below.
 grep -qxF "source $ENV_FILE" /root/.bashrc || echo "source $ENV_FILE" >> /root/.bashrc
 # shellcheck source=/dev/null
 source "$ENV_FILE"
@@ -40,15 +38,28 @@ mkdir -p /root/.triton /root/.cache
 ln -sfn "$CACHE/triton" /root/.triton/cache
 ln -sfn "$CACHE/.cache/flashinfer" /root/.cache/flashinfer
 if [ ! -L /root/.cache/sglang ]; then   # the image's own entries first; a rerun in this container finds the link
-    cp -rn /root/.cache/sglang/. "$CACHE/sglang/" && rm -rf /root/.cache/sglang && ln -s "$CACHE/sglang" /root/.cache/sglang
+    cp -r --update=none /root/.cache/sglang/. "$CACHE/sglang/" && rm -rf /root/.cache/sglang
+    ln -s "$CACHE/sglang" /root/.cache/sglang
 fi
 
-# Packages: what the image lacks, under its own pins; the plugins, whose entry point SGLang loads (pyproject.toml).
-# shellcheck disable=SC2046
-uv pip install --python "$PYTHON" -c "$(config pod constraints_file)" $(config pod extra_packages)
-uv pip install --python "$PYTHON" --no-deps -e "$REPOSITORY"
-"$PYTHON" -c 'from importlib.metadata import entry_points
-assert "ivsg" in [entry.name for entry in entry_points(group="sglang.srt.plugins")], "ivsg plugin not registered"'
+# sshd, with the key RunPod passes in PUBLIC_KEY, before the weights so that the first boot's download can be
+# watched. Its host keys live on the volume, so that every pod on it shows one fingerprint, and are used from
+# /etc/ssh, where they can be made 0600 (the volume refuses chmod). sshd starts every session with an empty
+# environment and the image's .bashrc returns early when not interactive, so ~/.ssh/environment hands every
+# session, `ssh pod <command>` included, this one: PATH, the caches, HF_HUB_OFFLINE, PYTHONPATH. Without PAM,
+# which would put back /etc/environment's PATH.
+mkdir -p /root/.ssh /run/sshd "$HOST_KEY_DIR"
+echo "${PUBLIC_KEY:?no PUBLIC_KEY: add an SSH public key to the RunPod account}" > /root/.ssh/authorized_keys
+chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys
+if compgen -G "$HOST_KEY_DIR/ssh_host_*" > /dev/null; then
+    cp "$HOST_KEY_DIR"/ssh_host_* /etc/ssh/
+fi
+ssh-keygen -A
+chmod 600 /etc/ssh/ssh_host_*_key
+cp --update=none /etc/ssh/ssh_host_* "$HOST_KEY_DIR/"
+"$PYTHON" -c 'import os; print("\n".join(f"{name}={value}" for name, value in os.environ.items()
+    if name not in ("PWD", "OLDPWD", "SHLVL", "_") and "\n" not in value))' > /root/.ssh/environment
+/usr/sbin/sshd -o PermitUserEnvironment=yes -o UsePAM=no
 
 # The weights, once.
 MODEL=$(config engine model_path)
@@ -57,32 +68,6 @@ snapshot_download(sys.argv[1], local_files_only=True)' "$MODEL" 2>/dev/null; the
     HF_HUB_OFFLINE=0 hf download "$MODEL"
 fi
 
-# nccl-tests (PF2), once per architecture, against the NCCL torch loads: the pip package ships libnccl.so.2 only.
-NCCL_TESTS_DIR=$CACHE/nccl-tests
-if [ ! -x "$NCCL_TESTS_DIR/all_reduce_perf" ]; then
-    NCCL_PACKAGE=$("$PYTHON" -c 'import nvidia.nccl; print(nvidia.nccl.__path__[0])')
-    BUILD=$(mktemp -d)
-    git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$(config pod nccl_tests_tag)" https://github.com/NVIDIA/nccl-tests "$BUILD/src"
-    mkdir -p "$BUILD/nccl/lib"
-    ln -s "$NCCL_PACKAGE/include" "$BUILD/nccl/include"
-    ln -s "$NCCL_PACKAGE/lib/libnccl.so.2" "$BUILD/nccl/lib/libnccl.so"
-    ARCH=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d .)
-    make -C "$BUILD/src" -j "$(nproc)" MPI=0 CUDA_HOME=/usr/local/cuda NCCL_HOME="$BUILD/nccl" \
-        NVCC_GENCODE="-gencode=arch=compute_$ARCH,code=sm_$ARCH" > "$BUILD/make.log"
-    mkdir -p "$NCCL_TESTS_DIR"
-    cp "$BUILD"/src/build/*_perf "$NCCL_TESTS_DIR/"
-    rm -rf "$BUILD"
-fi
-
-# sshd, with the key RunPod passes in PUBLIC_KEY.
-if [ -n "${PUBLIC_KEY:-}" ]; then
-    mkdir -p /root/.ssh /run/sshd
-    grep -qxF "$PUBLIC_KEY" /root/.ssh/authorized_keys 2>/dev/null || echo "$PUBLIC_KEY" >> /root/.ssh/authorized_keys
-    chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys
-    ssh-keygen -A
-    /usr/sbin/sshd
-fi
-
 # What every cache holds: a cache left unlinked shows up as a new entry under ~/.cache (PLAN §6.1).
-du -sh "$CACHE"/* "$CACHE/.cache"/* /root/.cache/* 2>/dev/null | tee "$(config pod results_dir)/bootstrap_du_$(date +%Y%m%d_%H%M%S).txt"
+du -sh "$CACHE"/* "$CACHE/.cache"/* /root/.cache/* 2>/dev/null | tee "$RESULTS_DIR/bootstrap_du_$(date +%Y%m%d_%H%M%S).txt"
 echo "bootstrap done: $PLATFORM"

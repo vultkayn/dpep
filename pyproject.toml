@@ -1,4 +1,4 @@
-# The SGLang plugins (PLAN §4), installed into the engine image's Python by pod/bootstrap.sh.
+# The SGLang plugins (PLAN §4), installed editable into the image's SGLang Python by pod/Dockerfile.
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"

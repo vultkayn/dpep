@@ -12,7 +12,7 @@ print(" ".join(map(str, value)) if isinstance(value, list) else value)' "$CONFIG
 PYTHON=$(config pod python)
 MODEL=$(config engine model_path)
 MOE_CONFIG_DIR=$(config "platform_$PLATFORM" moe_config_dir)
-NCCL_TESTS_DIR=$(config "platform_$PLATFORM" cache_dir)/nccl-tests
+NCCL_TESTS_DIR=$(config pod nccl_tests_dir)   # built into the image (pod/Dockerfile)
 # engine.yaml's server_flags with the platform's overriding them, as client/run_stages.py merges them.
 read -r TP_SIZE EP_SIZE < <(python3 -c 'import sys, yaml
 engine, platform = (yaml.safe_load(open(path)) for path in sys.argv[1:])
