@@ -56,12 +56,9 @@ cells:
     configs:
       - {population: {}, injections: [[0, 0, 504]]}
       - {population: {}, injections: [[0, 32768, 504]]}
-  - name: S
-    load: sarathi
-    plain_repeats: 3
-    profiled_repeats: 1
-    configs:
-      - {population: {all: [8, 8192]}, injections: [[0, 32768, 504], [1, 32768, 504]]}
+  # S (hold-out, H4) is out of the bring-up until injections can be admitted together: its two injections
+  # reach their ranks ~10 ms apart (serial 33K-id bodies) and ran in forwards N and N + 1 in 15 of 17
+  # attempts at a 27 ms decode step (A100 bring-up, 2026-10-21).
   - name: I-split
     load: sarathi
     plain_repeats: 3
