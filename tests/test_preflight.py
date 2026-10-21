@@ -107,8 +107,8 @@ class RoutingCheckTest(unittest.TestCase):
         from fake_engine import FakeEngine
         with tempfile.TemporaryDirectory() as directory:
             run_dir = Path(directory)
-            fake_engine = FakeEngine(run_dir / engine.PLUGIN_LOGS_SUBDIR, 4, 0.005)
-            engine_config = dict(ENGINE, server_url=fake_engine.start())
+            fake_engine = FakeEngine(run_dir / engine.PLUGIN_LOGS_SUBDIR, 4, 0.005, run_dir / "gates")
+            engine_config = dict(ENGINE, server_url=fake_engine.start(), admission_gate_dir=str(run_dir / "gates"))
             try:
                 cells_config = dict(CELLS, step_log_poll_s=0.001, engine_wait_timeout_s=10)
                 failures = asyncio.run(preflight.check_routing_and_plugins(engine_config, cells_config, PREFLIGHT, run_dir))

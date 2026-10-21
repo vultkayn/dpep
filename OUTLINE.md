@@ -28,6 +28,7 @@ Three facts shape the whole outline:
 |---|---|---|---|
 | `ivsg/__init__.py` | plugin entry point: registers the hooks | 4 | 20 (B2: 23) |
 | `ivsg/mock_prefix.py` | KV prefixes without compute, at admission | 5 | 110 (B2: 118, B3: 97) |
+| `ivsg/admission_gate.py` | an attempt's injections held, then admitted in one walk (cell S) | 6.2 | 2026-10-21: 62, 30 of code |
 | `ivsg/rank_log.py` *(B3)* | the per-rank JSONL logs, moved out of `mock_prefix.py`; the DP controller's (B5) | 5, 7.1 | B3: 32, B5: 53 |
 | `ivsg/steplog.py` | one row per rank and iteration, device time, delayer decisions | 7.1 | 150 (B3: 194, 98 of code) |
 | `ivsg/dispatch_log.py` | every load-balancer pick, in the DP controller | 7.4 | 40 (B5: 51, 22 of code) |
@@ -99,7 +100,6 @@ server_flags:            # common to every load; keys are launch_server flags wi
   enable_dp_lm_head: true          # LM head on each rank's own tokens, worker work (D13)
   load_balance_method: total_tokens  # SGLang's default "auto" is round_robin (D2, D5)
   enable_metrics: true             # per-request timestamps in meta_info (PLAN §4)
-  export_metrics_to_file: true     # one JSON line per request; the directory is per run, added by the code
   skip_tokenizer_init: true        # the client sends token ids
 
 server_env:
@@ -121,8 +121,9 @@ loads:   # flag overrides per engine load (PLAN §6.1); an absent flag keeps SGL
     enable_prefill_delayer: true
 ```
 The code adds only per-run values:
-- `--export-metrics-to-file-dir`, `SGLANG_TORCH_PROFILER_DIR` and
-  `IVSG_LOG_DIR`, all under the run directory;
+- `SGLANG_TORCH_PROFILER_DIR` and `IVSG_LOG_DIR`, under the run directory
+  (`--export-metrics-to-file` dropped 2026-10-21, PLAN §4), and `IVSG_GATE_DIR`,
+  engine.yaml `admission_gate_dir`;
 - the platform's `--max-total-tokens` and `--mem-fraction-static`,
   unless the load sets `pin_kv_pool: false`;
 - `SGLANG_MOE_CONFIG_DIR`, pointing at the platform's cache.

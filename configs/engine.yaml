@@ -17,6 +17,8 @@ server_poll_s: 5                     # how often the client checks the server's 
 stop_timeout_s: 120                  # a stop sends SIGKILL to the processes still running after this long (estimate)
 flush_timeout_s: 120                 # a cache flush waits this long for every rank to go idle (estimate)
 profile_activities: [GPU]            # GPU kernels only; "GPU" maps to the CUDA activity, "CUDA" is ignored (PLAN §4)
+admission_gate_dir: /dev/shm/ivsg_gates   # IVSG_GATE_DIR: the injections' admission gates (ivsg.admission_gate), on
+                                     # container memory, shared by the client and the engine (not the network volume)
 
 server_flags:            # common to every load; keys are launch_server flags with underscores
   tp_size: 4             # with attn_dp_size 4: attention TP 1 per rank (PLAN §4); the exact option names, which
@@ -30,7 +32,6 @@ server_flags:            # common to every load; keys are launch_server flags wi
   enable_dp_lm_head: true          # LM head on each rank's own tokens, worker work (D13)
   load_balance_method: total_tokens  # SGLang's default "auto" is round_robin (D2, D5)
   enable_metrics: true             # per-request timestamps in meta_info (PLAN §4)
-  export_metrics_to_file: true     # one JSON line per request; the directory is per run, added by the code
   skip_tokenizer_init: true        # the client sends token ids
   incremental_streaming_output: true  # a streamed event carries only its new tokens, not all the output so far
 

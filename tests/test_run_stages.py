@@ -20,6 +20,7 @@ except ModuleNotFoundError:
     raise unittest.SkipTest("aiohttp is not installed; it is in the SGLang image")
 
 from client import engine, inject, run_stages
+from client import requests as client_requests
 from fake_engine import FakeEngine
 
 CONFIGS = Path(__file__).resolve().parent.parent / "configs"
@@ -61,9 +62,11 @@ class SampledWindowsTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.run_dir = Path(self.directory.name) / "run"
-        self.fake_engine = FakeEngine(self.run_dir / engine.PLUGIN_LOGS_SUBDIR, N_RANKS, ITERATION_S)
+        gate_dir = Path(self.directory.name) / "gates"
+        self.fake_engine = FakeEngine(self.run_dir / engine.PLUGIN_LOGS_SUBDIR, N_RANKS, ITERATION_S, gate_dir)
         read_config = lambda name: yaml.safe_load((CONFIGS / f"{name}.yaml").read_text())
-        configs = {"engine": dict(read_config("engine"), server_url=self.fake_engine.start()),
+        configs = {"engine": dict(read_config("engine"), server_url=self.fake_engine.start(),
+                                  admission_gate_dir=str(gate_dir)),
                    "replay": dict(read_config("replay"), sampled_windows={"interval_s": 0.1, "iterations": 6}),
                    "cells": dict(read_config("cells"), step_log_poll_s=0.001, engine_wait_timeout_s=10)}
         self.run = run_stages.PlatformRun(configs, CONFIGS, "test", Path(self.directory.name), {})
@@ -94,9 +97,7 @@ class SampledWindowsTest(unittest.TestCase):
 
     def test_a_window_open_when_the_replay_stops_is_ended(self):
         engine_config = self.run.configs["engine"]
-        body = json.dumps({"rid": "r", "input_ids": [1, 2], "stream": False, "routed_dp_rank": 0,
-                           "sampling_params": {"max_new_tokens": 10_000},
-                           "kv_hints": {"actions": [{"payload": {"prefix_tokens": 0}}]}}).encode()
+        body = client_requests.generate_request_body("r", [1, 2], 0, 10_000, stream=False, routed_dp_rank=0)
 
         async def decode_then_abort() -> list[dict]:
             async with aiohttp.ClientSession(engine_config["server_url"]) as session:

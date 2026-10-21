@@ -1,5 +1,5 @@
-"""SGLang plugins of the interference validation (PLAN §4): mock KV prefixes (§5), the step log (§7.1)
-and the load balancer's picks (§7.4).
+"""SGLang plugins of the interference validation (PLAN §4): mock KV prefixes (§5), admission gates
+(§6.2), the step log (§7.1) and the load balancer's picks (§7.4).
 
 Registered under the sglang.srt.plugins entry-point group (pyproject.toml) and allowed by
 SGLANG_PLUGINS=ivsg (configs/engine.yaml server_env). SGLang calls register_hooks once in every
@@ -9,14 +9,18 @@ SGLang is imported inside register_hooks only, so the client can import the acti
 without SGLang installed.
 """
 
-# The kv_hints action that carries a request's mock prefix (client/requests.py mock_prefix_hints).
+# The kv_hints actions of client/requests.py request_kv_hints: a request's mock prefix, and the admission
+# gate that holds it until the client releases it.
 MOCK_PREFIX_ACTION_TYPE = "mock_prefix"
 MOCK_PREFIX_ACTION_VERSION = "1"
+ADMISSION_GATE_ACTION_TYPE = "admission_gate"
+ADMISSION_GATE_ACTION_VERSION = "1"
 
 
 def register_hooks() -> None:
     """Entry point of the sglang.srt.plugins group: registers the AROUND hook of ivsg.mock_prefix
-    on PrefillAdder.add_one_req, the hooks of ivsg.steplog, and the AROUND hook of ivsg.dispatch_log on
+    on PrefillAdder.add_one_req (which asks ivsg.admission_gate first), the hooks of ivsg.steplog, and the
+    AROUND hook of ivsg.dispatch_log on
     DataParallelController.total_tokens_scheduler. Each acts only in the processes that call its
     target: the schedulers, or the DP controller."""
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType

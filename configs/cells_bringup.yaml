@@ -13,11 +13,11 @@ step_log_poll_s: 0.005                # how often the client reads the step log 
 engine_wait_timeout_s: 600            # a wait on the engine (step log rows, an injection's response once its chunk
                                       # is logged, a population's end after its abort) fails after this long; covers
                                       # first-use JIT compiles (estimate)
-injection_attempts: 10                # attempts at running a repeat's injections in one iteration (cell S): the four
-                                      # requests reach their ranks a few ms apart and can straddle two iterations
-                                      # (estimate: under half the attempts at a ~20 ms decode step). Each attempt
-                                      # costs its injection and the decode steps after it; at most 10 x 7 repeats x
-                                      # 11 = 770 iterations, under population_max_new_tokens
+injection_attempts: 10                # attempts at running a repeat's injections in one iteration (cell S). Their
+                                      # admission gate (ivsg.admission_gate) admits them in one walk; a release
+                                      # between two ranks' walks (~0.1 ms of a 27 ms step) still straddles. Each
+                                      # attempt costs its injection and the decode steps after it; at most 10 x 7
+                                      # repeats x 11 = 770 iterations, under population_max_new_tokens
 cells:
   - name: D
     load: sarathi
@@ -56,9 +56,12 @@ cells:
     configs:
       - {population: {}, injections: [[0, 0, 504]]}
       - {population: {}, injections: [[0, 32768, 504]]}
-  # S (hold-out, H4) is out of the bring-up until injections can be admitted together: its two injections
-  # reach their ranks ~10 ms apart (serial 33K-id bodies) and ran in forwards N and N + 1 in 15 of 17
-  # attempts at a 27 ms decode step (A100 bring-up, 2026-10-21).
+  - name: S
+    load: sarathi
+    plain_repeats: 3
+    profiled_repeats: 1
+    configs:
+      - {population: {all: [8, 8192]}, injections: [[0, 32768, 504], [1, 32768, 504]]}
   - name: I-split
     load: sarathi
     plain_repeats: 3

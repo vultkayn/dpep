@@ -47,8 +47,9 @@ class RunCellsTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.run_dir = Path(self.directory.name) / "sarathi"
-        self.fake_engine = FakeEngine(self.run_dir / engine.PLUGIN_LOGS_SUBDIR, N_RANKS, ITERATION_S)
-        self.engine_config = dict(ENGINE, server_url=self.fake_engine.start())
+        self.gate_dir = Path(self.directory.name) / "gates"
+        self.fake_engine = FakeEngine(self.run_dir / engine.PLUGIN_LOGS_SUBDIR, N_RANKS, ITERATION_S, self.gate_dir)
+        self.engine_config = dict(ENGINE, server_url=self.fake_engine.start(), admission_gate_dir=str(self.gate_dir))
 
     def tearDown(self):
         self.fake_engine.stop()
@@ -131,8 +132,17 @@ class RunCellsTest(unittest.TestCase):
         cells_config = dict(CELLS, cells=[cell for cell in CELLS["cells"] if cell["name"] == "S"])
         return [record for record in self.run_cells(cells_config) if record["record"] == "injection"]
 
+    def test_admits_injections_together_however_late_one_reaches_its_rank(self):
+        self.fake_engine.late_arrivals, self.fake_engine.late_arrival_forwards = 1, 3   # the first attempt's last rank
+        injections = self.s_cell_records()
+        self.assertEqual({injection["attempt"] for injection in injections}, {0})
+        first_attempt = [injection["forward_ct"] for injection in injections if injection["repeat"] == 0]
+        self.assertEqual(len(first_attempt), N_RANKS)
+        self.assertEqual(len(set(first_attempt)), 1)
+        self.assertEqual(list(self.gate_dir.iterdir()), [])   # every gate's files removed
+
     def test_attempts_a_repeat_again_until_its_injections_run_in_one_iteration(self):
-        self.fake_engine.injections_to_hold = 1   # the first attempt's last rank runs one forward late
+        self.fake_engine.late_releases = 1   # the first attempt's last rank runs one forward late
         injections = self.s_cell_records()
         first_attempt = [injection["forward_ct"] for injection in injections
                          if (injection["repeat"], injection["attempt"]) == (0, 0)]
@@ -140,15 +150,22 @@ class RunCellsTest(unittest.TestCase):
         self.assertGreaterEqual(max(injection["attempt"] for injection in injections if injection["repeat"] == 0), 1)
 
     def test_fails_when_injections_never_run_in_one_iteration(self):
-        self.fake_engine.injections_to_hold = 10 ** 6
+        self.fake_engine.late_releases = 10 ** 6
         with self.assertRaisesRegex(AssertionError, "never ran in one iteration"):
             self.s_cell_records()
 
     def test_fails_when_an_injection_is_never_scheduled(self):
-        self.fake_engine.injections_to_hold, self.fake_engine.hold_forwards = 1, 10 ** 9
+        self.fake_engine.late_releases, self.fake_engine.late_release_forwards = 1, 10 ** 9
         cells_config = dict(CELLS, engine_wait_timeout_s=0.5,
                             cells=[cell for cell in CELLS["cells"] if cell["name"] == "S"])
         with self.assertRaisesRegex(AssertionError, "no chunk of"):
+            self.run_cells(cells_config)
+
+    def test_fails_when_an_injection_never_reaches_its_rank(self):
+        self.fake_engine.late_arrivals, self.fake_engine.late_arrival_forwards = 1, 10 ** 9
+        cells_config = dict(CELLS, engine_wait_timeout_s=0.5,
+                            cells=[cell for cell in CELLS["cells"] if cell["name"] == "S"])
+        with self.assertRaisesRegex(AssertionError, "no hold of"):
             self.run_cells(cells_config)
 
     def test_fails_when_a_population_request_is_retracted(self):

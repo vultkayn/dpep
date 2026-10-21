@@ -25,7 +25,7 @@ from sglang.srt.mem_cache.allocation import alloc_token_slots
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
 
-from ivsg import MOCK_PREFIX_ACTION_TYPE, MOCK_PREFIX_ACTION_VERSION
+from ivsg import MOCK_PREFIX_ACTION_TYPE, MOCK_PREFIX_ACTION_VERSION, admission_gate
 from ivsg.rank_log import write_rank_log_record
 
 if TYPE_CHECKING:
@@ -77,9 +77,11 @@ def around_add_one_req(add_one_req: Callable, adder: PrefillAdder, req: Req, has
     """AROUND PrefillAdder.add_one_req (schedule_policy.py:1336), which the waiting-queue walk calls
     for each request right after matching it (scheduler.py:4136-4150).
 
-    If the tree does not hold the request's mock prefix (rounded down to the page size), instantiate
-    it first, so admission charges only the new tokens and max_new_tokens (:1346-1356). While the KV
-    budget cannot hold the prefix, return NO_TOKEN without calling add_one_req: the walk stops as on
+    A request its admission gate holds (ivsg.admission_gate) stops the walk with OTHER and waits: not
+    NO_TOKEN, which would mark the running batch full (scheduler.py:4151-4156). If the tree does not
+    hold the request's mock prefix (rounded down to the page size), instantiate it first, so admission
+    charges only the new tokens and max_new_tokens (:1346-1356). While the KV budget cannot hold the
+    prefix, return NO_TOKEN without calling add_one_req: the walk stops as on
     any memory shortage (scheduler.py:4155-4176) and the request waits, never computing its prefix.
     A request SGLang aborted at validation keeps its kv_hints but has one input token and to_finish
     set (Req.set_finish_with_abort, schedule_batch.py:2125-2142), and is queued all the same
@@ -88,6 +90,8 @@ def around_add_one_req(add_one_req: Callable, adder: PrefillAdder, req: Req, has
     Parameters and return value are add_one_req's. Writes one log record per instantiation or
     refusal.
     """
+    if admission_gate.is_held(req):
+        return AddReqResult.OTHER
     prefix_tokens = mock_prefix_tokens(req) // adder.page_size * adder.page_size
     if req.to_finish is None and req.prefix_len < prefix_tokens:
         start_ns = time.monotonic_ns()

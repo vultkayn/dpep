@@ -316,8 +316,11 @@ staleness rather than the definition (2, 4, 9 %).
 - `--enable-metrics` adds queue_time, forward_entry_time,
   prefill_finished_time and first_token_latency to each response's
   meta_info (`observability/req_time_stats.py:506-532, 1222-1247`).
-  `--export-metrics-to-file` writes one JSON line per request
-  (`observability/request_metrics_exporter.py:72-160`).
+  `--export-metrics-to-file` is not used *(dropped 2026-10-21)*: its line
+  per request is lost for every request with kv_hints, which plain json
+  cannot encode (`observability/request_metrics_exporter.py:59`), and the
+  attempt costs milliseconds per request on the tokenizer manager's loop;
+  meta_info carries the same timings.
 - `--stream-interval` defaults to 1: every token is streamed.
 - `--enable-forward-pass-metrics` publishes per iteration and rank the
   GPU forward time and batch counts, but no timestamp, forward mode or
@@ -447,7 +450,7 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-30B-A3B-Instruct-2507 \
   --mem-fraction-static <PF4: the fraction that holds that pool> --context-length 262144 \
   --enable-dp-lm-head --load-balance-method total_tokens \
   --incremental-streaming-output \
-  --enable-metrics --export-metrics-to-file --export-metrics-to-file-dir <run>/req \
+  --enable-metrics \
   --skip-tokenizer-init
 # env: SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1
 #      SGLANG_ENABLE_METRICS_DEVICE_TIMER=1 SGLANG_ENABLE_METRICS_DP_ATTENTION=1
@@ -548,7 +551,16 @@ per-rank footprints are D-skew's 384K (rank 0) and I's 128K + 128K =
 256K, under every pool (D6); each cell's population is drained before the
 next. In S, the four requests are sent together, and each repeat is
 labelled from the iteration where its chunks actually ran (step log),
-not from the send time. In L, chunks above 2048 per rank exceed the
+not from the send time. *Admission gate (2026-10-21, A100 bring-up):* sent
+together is not enough. The tokenizer manager passes the 33K-id bodies on
+one after the other, ~10 ms each, so S's two chunks ran in forwards N
+and N + 1 in 15 of 17 attempts at a 27 ms decode step, and four ranks would
+spread over more than a forward. Every injection now carries an
+admission gate (`ivsg/admission_gate.py`): each rank holds it in its
+waiting queue until the client, once every injection of the attempt is
+held, creates the gate's release file; the ranks then admit them in the
+same walk. `injection_attempts` stays, for a release that falls between
+two ranks' walks (~0.1 ms of a 27 ms step). In L, chunks above 2048 per rank exceed the
 prefill graph's clamp and always run eager. alpha is fitted from GPU
 kernel time, which the graph mode does not change; latency_prefill is
 fitted per realised mode (§6.5).

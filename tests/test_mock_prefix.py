@@ -1,6 +1,7 @@
 """ivsg.mock_prefix (PLAN §5) against fake SGLang objects: the budget gate, one instantiation while
 the tree holds the prefix, a turned-away request never admitted, no lock taken by the plugin (the
-fake tree has no lock method). CPU only, no SGLang needed; from the repository root:
+fake tree has no lock method); and ivsg.admission_gate, which it asks first: a held request until its
+release. CPU only, no SGLang needed; from the repository root:
     PYTHONPATH=~/thunderagent-replay python3 -m unittest discover -s tests
 The hook's target and parameters are checked against the real SGLang where it imports (the pod).
 """
@@ -70,12 +71,13 @@ def fake_alloc_token_slots(tree_cache: FakeTreeCache, num_tokens: int) -> list:
 class FakeReq:
     """A waiting request with the client's kv_hints envelope (as Req.kv_hints holds it, attributes)."""
 
-    def __init__(self, rid: str, n_tokens: int, prefix_tokens: int | None, action_version: str = "1"):
+    def __init__(self, rid: str, n_tokens: int, prefix_tokens: int | None, action_version: str = "1",
+                 gate_id: str | None = None):
         self.rid, self.extra_key, self.cache_salt, self.prefix_len, self.to_finish = rid, None, None, 0, None
         self.origin_input_ids = list(range(n_tokens))   # one request per test, on a fresh tree
         self.kv_hints = None
         if prefix_tokens is not None:
-            hints = requests.mock_prefix_hints(rid, prefix_tokens)
+            hints = requests.request_kv_hints(rid, prefix_tokens, gate_id)
             hints["actions"][0]["action_version"] = action_version
             self.kv_hints = SimpleNamespace(actions=[SimpleNamespace(**a) for a in hints["actions"]])
 
@@ -101,7 +103,7 @@ FAKE_SGLANG |= {
                                               get_parallel=lambda: SimpleNamespace(attn_dp_rank=2)),
 }
 with mock.patch.dict(sys.modules, FAKE_SGLANG):
-    for module_name in ("ivsg.rank_log", "ivsg.mock_prefix"):
+    for module_name in ("ivsg.rank_log", "ivsg.admission_gate", "ivsg.mock_prefix"):
         sys.modules.pop(module_name, None)
     mock_prefix = importlib.import_module("ivsg.mock_prefix")
     rank_log = sys.modules["ivsg.rank_log"]   # this file's instance, bound to the fakes above
@@ -118,7 +120,10 @@ class AroundAddOneReqTest(unittest.TestCase):
     def setUp(self):
         self.log_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.log_dir.cleanup)
-        environment = mock.patch.dict(os.environ, {"IVSG_LOG_DIR": self.log_dir.name})
+        self.gate_dir = Path(self.log_dir.name) / "gates"
+        self.gate_dir.mkdir()
+        environment = mock.patch.dict(os.environ, {"IVSG_LOG_DIR": self.log_dir.name,
+                                                   "IVSG_GATE_DIR": str(self.gate_dir)})
         environment.start()
         self.addCleanup(environment.stop)
         self.addCleanup(close_rank_logs)
@@ -208,6 +213,21 @@ class AroundAddOneReqTest(unittest.TestCase):
     def test_unknown_action_version_fails(self):
         with self.assertRaises(AssertionError):
             self.walk_pass(FakeReq("future", 610, prefix_tokens=600, action_version="2"))
+
+    def test_held_until_its_gate_is_released(self):
+        req = FakeReq("gated", 610, prefix_tokens=600, gate_id="S-c0-r0-a0")
+        for _ in range(2):   # two walks while the gate is closed
+            self.assertEqual(self.walk_pass(req), FakeAddReqResult.OTHER)
+        self.assertEqual((self.admissions, self.tree.allocated_slots), ([], 0))
+        self.assertEqual([path.name for path in self.gate_dir.iterdir()], ["S-c0-r0-a0.gated.held"])
+        gate_log = Path(self.log_dir.name) / "admission_gate" / "rank2.jsonl"
+        hooks, *records = map(json.loads, gate_log.read_text().splitlines())
+        self.assertEqual(hooks["targets"], [mock_prefix.admission_gate.HOOK_TARGET])
+        self.assertEqual([(record["record"], record["rid"], record["gate_id"]) for record in records],
+                         [("held", "gated", "S-c0-r0-a0")])
+        (self.gate_dir / "S-c0-r0-a0").touch()   # the client's release
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.CONTINUE)
+        self.assertEqual(self.admissions, [(req, 600)])
 
 
 @unittest.skipUnless(importlib.util.find_spec("sglang"), "SGLang does not import here; runs on the pod")

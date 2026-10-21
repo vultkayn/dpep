@@ -30,7 +30,8 @@ class ReplayTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.output_path = Path(self.directory.name) / "replays" / "run.jsonl"
-        self.fake_engine = FakeEngine(Path(self.directory.name) / "plugin_logs", 4, ITERATION_S)
+        self.fake_engine = FakeEngine(Path(self.directory.name) / "plugin_logs", 4, ITERATION_S,
+                                      Path(self.directory.name) / "gates")
         self.server_url = self.fake_engine.start()
 
     def tearDown(self):

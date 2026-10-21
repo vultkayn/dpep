@@ -14,9 +14,11 @@ Appends to a records file (<run_dir>/cells.jsonl for the cells of cells.yaml), o
 with a `record` key, the records of each configuration once it has passed its checks:
 - injection: cell, config_index, repeat, attempt, profile_id (None for a plain repeat), rid, rank,
   history_tokens, chunk_tokens, send_ns and response_ns (host monotonic clock, as the plugins' logs),
-  meta_info, forward_ct (the iteration that ran its chunk, from the step log). A repeat of several
-  injections (cell S) is attempted again until their chunks run in one iteration; every attempt is
-  recorded, each a valid measurement of the batches it ran;
+  meta_info, forward_ct (the iteration that ran its chunk, from the step log). A repeat's injections are
+  admitted together, behind one admission gate (run_injections), so that cell S's chunks run in one
+  iteration; a repeat whose chunks still ran in two (the release between two ranks' walks of their
+  waiting queues) is attempted again. Every attempt is recorded, each a valid measurement of the
+  batches it ran;
 - profile_window: cell, config_index, profile_id, trace_dir, num_steps (None: an idle engine's window,
   stopped after its injection), first_forward_ct and last_forward_ct (traced, both included);
 - config: cell, config_index, load, population ([decodes, context_tokens] per rank), injections (as in
@@ -174,15 +176,19 @@ async def post_timed(session: aiohttp.ClientSession, body: bytes, record: dict) 
 
 async def run_injections(session: aiohttp.ClientSession, follower: StepLogFollower, run_name: str,
                          injections: list[list[int]], request_indices: Iterator[int],
-                         token_id_range: tuple[int, int], token_id_seed: int) -> list[dict]:
+                         token_id_range: tuple[int, int], token_id_seed: int, gate_dir: Path,
+                         gate_id: str) -> list[dict]:
     """Send the injections, [rank, history_tokens, chunk_tokens] each, together: each pinned to its
-    rank, with a mock prefix of history_tokens, chunk_tokens new tokens and max_new_tokens 1. The bodies
-    are encoded before any is sent (~10 ms per 128K ids), so that the requests of cell S reach the
-    engine as close together as they can; they still reach their ranks a few ms apart, since a batch
-    request cannot pin its items to different ranks (io_struct.py:298, 1031). Returns, once every chunk
-    is logged and every response has come, one record each: rid, rank, history_tokens, chunk_tokens,
-    send_ns, meta_info, response_ns. Fails, after the follower's timeout, if a chunk is not logged or a
-    response does not follow; at once if a request fails. Other parameters: start_population's.
+    rank, with a mock prefix of history_tokens, chunk_tokens new tokens and max_new_tokens 1, all behind
+    the admission gate gate_id (ivsg.admission_gate). They reach their ranks one after the other, ~10 ms
+    per 33K-id body (a batch request cannot pin its items to different ranks, io_struct.py:298, 1031),
+    so the gate is released only once each is held in its rank's waiting queue: the ranks then admit
+    them in one walk, the same forward (cell S). Returns, once every chunk is logged and every response
+    has come, one record each: rid, rank, history_tokens, chunk_tokens, send_ns, meta_info, response_ns.
+    Fails, after the follower's timeout, if a request is never held, a chunk is not logged or a response
+    does not follow; at once if a request fails.
+    gate_dir: engine.yaml admission_gate_dir, where the gate's files are made and removed again.
+    gate_id: unique within the engine load. Other parameters: start_population's.
     """
     records, bodies = [], []
     for rank, history_tokens, chunk_tokens in injections:
@@ -191,10 +197,17 @@ async def run_injections(session: aiohttp.ClientSession, follower: StepLogFollow
         token_ids = client_requests.random_token_ids(request_index, history_tokens + chunk_tokens, token_id_range,
                                                      token_id_seed)
         bodies.append(client_requests.generate_request_body(rid, token_ids, history_tokens, 1, stream=False,
-                                                            routed_dp_rank=rank))
+                                                            routed_dp_rank=rank, gate_id=gate_id))
         records.append({"rid": rid, "rank": rank, "history_tokens": history_tokens, "chunk_tokens": chunk_tokens})
+    release_path = gate_dir / gate_id
+    held_paths = [gate_dir / f"{gate_id}.{record['rid']}.held" for record in records]
+    gate_dir.mkdir(parents=True, exist_ok=True)
+    for path in [release_path, *gate_dir.glob(f"{gate_id}.*.held")]:   # an earlier run's, with the same rids
+        path.unlink(missing_ok=True)
     follower.injection_tasks = [asyncio.create_task(post_timed(session, body, record))
                                 for body, record in zip(bodies, records)]
+    await follower.wait_until(lambda: all(path.exists() for path in held_paths), f"hold of {gate_id}")
+    release_path.touch()
     # Its last chunk logged, an injection is over: the engine runs nothing more for it. The step log
     # first, which the follower checks against a timeout: a request never scheduled sends no response.
     await follower.wait_until(lambda: all(follower.prefilled_tokens(record["rid"])
@@ -203,6 +216,8 @@ async def run_injections(session: aiohttp.ClientSession, follower: StepLogFollow
     # The response leaves once the chunk's result is processed, as its step row closes.
     await asyncio.wait_for(asyncio.gather(*follower.injection_tasks), follower.timeout_s)
     follower.injection_tasks = []
+    for path in [release_path, *held_paths]:
+        path.unlink()
     return records
 
 
@@ -322,7 +337,9 @@ async def run_cell_config(session: aiohttp.ClientSession, follower: StepLogFollo
                     window = await open_profile_window(follower, engine_config, trace_dir, profile_id, window_steps,
                                                        lead_iterations)
                 sent = await run_injections(session, follower, run_name, config["injections"], request_indices,
-                                            token_id_range, cells_config["token_id_seed"])
+                                            token_id_range, cells_config["token_id_seed"],
+                                            Path(engine_config["admission_gate_dir"]),
+                                            f"{run_name}-r{repeat}-a{attempt}")
                 if profile_id is not None:
                     windows.append(await close_profile_window(follower, server_url, window))
                 injections += [{"record": "injection", **labels, "repeat": repeat, "attempt": attempt,

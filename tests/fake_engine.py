@@ -5,12 +5,15 @@ It keeps only what the client relies on. While any request is in the system, eve
 forward per iteration, in lockstep, and writes its step row. A new request runs its input past its
 mock prefix as one chunk, which emits its first token; a running request decodes one token per
 iteration; a request ends after max_new_tokens tokens, at an abort, or when its streaming client
-disconnects. Pinned requests run on their rank, the others round-robin. A profile window opens and
-closes as SGLang's do (profiler_manager.py:143-157, 447-457) and writes one trace file per rank.
-Tests can hold an injection back (a straddled or never scheduled chunk) and retract a decode, which
-then runs its input again as a chunk, as SGLang's retract_decode does. The plugins' other logs are
-written as ivsg writes them: a mock_prefix record per request with a prefix, on its rank, and the DP
-controller's pick of every request not pinned.
+disconnects. Pinned requests run on their rank, the others round-robin. A request behind an admission
+gate waits, as ivsg.admission_gate holds it: its held marker written, it runs from the forward after
+its release file appears; waiting requests alone run no forward, as an idle engine. A profile window
+opens and closes as SGLang's do (profiler_manager.py:143-157, 447-457) and writes one trace file per
+rank. Tests can make an injection reach its rank late (the serial bodies, which the gate absorbs) or
+see its release late (a straddled or never scheduled chunk), and retract a decode, which then runs its
+input again as a chunk, as SGLang's retract_decode does. The plugins' other logs are written as ivsg
+writes them: a mock_prefix record per request with a prefix, on its rank, and the DP controller's
+pick of every request not pinned.
 """
 import asyncio
 import gzip
@@ -31,13 +34,17 @@ class FakeRequest:
     prefilled: bool = False
     output_tokens: int = 0
     finish_reason: dict | None = None
+    gate_id: str | None = None   # its admission gate, if any
+    waiting: bool = True         # in its rank's waiting queue
+    arrival_forward_ct: int = 0  # not in the waiting queue before this forward
+    release_lag_forwards: int = 0   # runs this many forwards after its admission's
     first_forward_ct: int = 0    # not run before this forward
     retractions: int = 0
     output_events: asyncio.Queue = field(default_factory=asyncio.Queue)  # each output token, then None at the end
 
 
 class FakeEngine:
-    def __init__(self, plugin_log_dir: Path, n_ranks: int, iteration_s: float):
+    def __init__(self, plugin_log_dir: Path, n_ranks: int, iteration_s: float, gate_dir: Path):
         self.steplog_dir = plugin_log_dir / "steplog"
         self.n_ranks = n_ranks
         self.iteration_s = iteration_s
@@ -52,8 +59,11 @@ class FakeEngine:
         self.max_requests_in_system = 0
         self.shutting_down = False
         self.plugin_log_dir = plugin_log_dir
-        self.injections_to_hold = 0          # the next injections pinned to the last rank are held back
-        self.hold_forwards = 1               # by this many forwards past the others
+        self.gate_dir = gate_dir             # engine.yaml admission_gate_dir
+        self.late_arrivals = 0               # the next injections pinned to the last rank reach it
+        self.late_arrival_forwards = 1       # this many forwards after being sent
+        self.late_releases = 0               # the next injections pinned to the last rank run
+        self.late_release_forwards = 1       # this many forwards after the others of their gate
         self.retract_at_forward_ct: int | None = None   # retract the first decoding population request there
 
     def start(self) -> str:
@@ -127,9 +137,15 @@ class FakeEngine:
         if body["routed_dp_rank"] is None:
             self.write_plugin_record("dispatch.jsonl", {"record": "hooks", "targets": []},
                                      {"record": "pick", "rid": body["rid"], "winner": rank})
-        if body["sampling_params"]["max_new_tokens"] == 1 and rank == self.n_ranks - 1 and self.injections_to_hold:
-            self.injections_to_hold -= 1
-            request.first_forward_ct = self.forward_ct + 1 + self.hold_forwards
+        gate_actions = [action for action in body["kv_hints"]["actions"] if action["action_type"] == "admission_gate"]
+        request.gate_id = gate_actions[0]["payload"]["gate_id"] if gate_actions else None
+        if body["sampling_params"]["max_new_tokens"] == 1 and rank == self.n_ranks - 1:
+            if self.late_arrivals:
+                self.late_arrivals -= 1
+                request.arrival_forward_ct = self.forward_ct + self.late_arrival_forwards
+            if self.late_releases:
+                self.late_releases -= 1
+                request.release_lag_forwards = self.late_release_forwards
         self.requests.append(request)
         self.max_requests_in_system = max(self.max_requests_in_system, len(self.requests))
         if self.shutting_down:   # its body was still arriving when shut_down ended the others
@@ -202,8 +218,21 @@ class FakeEngine:
     async def iterate(self) -> None:
         while True:
             await asyncio.sleep(self.iteration_s)
-            if self.requests:
+            self.admit_waiting()
+            if any(not request.waiting for request in self.requests):
                 self.run_forward()
+
+    def admit_waiting(self) -> None:
+        """As each rank's walk of its waiting queue: admit the requests that have reached it and are not
+        held by their gate, to run from the next forward; write the held marker of a newly held one."""
+        for request in self.requests:
+            if not request.waiting or request.arrival_forward_ct > self.forward_ct:
+                continue
+            if request.gate_id is None or (self.gate_dir / request.gate_id).exists():
+                request.waiting = False
+                request.first_forward_ct = self.forward_ct + 1 + request.release_lag_forwards
+            else:
+                (self.gate_dir / f"{request.gate_id}.{request.body['rid']}.held").touch()
 
     def run_forward(self) -> None:
         self.forward_ct += 1
@@ -220,7 +249,7 @@ class FakeEngine:
                              if request.prefilled and request.body["sampling_params"]["max_new_tokens"] > 1)
             retracted.prefilled, retracted.retractions = False, retracted.retractions + 1
         for request in list(self.requests):
-            if request.first_forward_ct > self.forward_ct:
+            if request.waiting or request.first_forward_ct > self.forward_ct:
                 continue
             row = rows[request.rank]
             if request.prefilled:

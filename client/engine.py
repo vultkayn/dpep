@@ -16,7 +16,6 @@ import urllib.request
 from pathlib import Path
 
 # Subdirectories of an engine load's run directory.
-REQUEST_METRICS_SUBDIR = "request_metrics"  # --export-metrics-to-file-dir: SGLang's line per request
 TRACES_SUBDIR = "traces"                     # kernel traces, one subdirectory per profile window
 PLUGIN_LOGS_SUBDIR = "plugin_logs"           # IVSG_LOG_DIR: ivsg's steplog/ and mock_prefix/ (ivsg.rank_log)
 
@@ -77,10 +76,11 @@ def build_server_command(engine_config: dict, platform_config: dict, load_name: 
     Flags, later ones winning: engine.yaml's server_flags, the platform's server_flags (the bring-up's
     single rank), the load's overrides; then the platform's KV pool per rank (--max-total-tokens, which
     caps each rank's own capacity, mem_cache/kv_cache_configurator.py:2777) and its
-    mem_fraction_static if set, unless the load sets pin_kv_pool: false; then the per-run paths. A
-    flag set to true is passed bare, one set to false is left out (both kinds are store_true flags).
+    mem_fraction_static if set, unless the load sets pin_kv_pool: false. A flag set to true is passed
+    bare, one set to false is left out (both kinds are store_true flags).
     Environment: this process's, engine.yaml's server_env, the platform's tuned MoE configs
-    (SGLANG_MOE_CONFIG_DIR), and the run directory's trace and plugin-log directories.
+    (SGLANG_MOE_CONFIG_DIR), the run directory's trace and plugin-log directories, and the admission
+    gates' directory (IVSG_GATE_DIR, engine.yaml admission_gate_dir).
     """
     load_flags = {name: value for name, value in engine_config["loads"][load_name].items() if name != "pin_kv_pool"}
     server_url = urllib.parse.urlsplit(engine_config["server_url"])
@@ -90,7 +90,6 @@ def build_server_command(engine_config: dict, platform_config: dict, load_name: 
         flags["max_total_tokens"] = platform_config["kv_pool_tokens"]
         if platform_config["mem_fraction_static"] is not None:
             flags["mem_fraction_static"] = platform_config["mem_fraction_static"]
-    flags["export_metrics_to_file_dir"] = run_dir / REQUEST_METRICS_SUBDIR
     command = [sys.executable, "-m", "sglang.launch_server"]
     for name, value in flags.items():
         if value is not False:
@@ -98,7 +97,8 @@ def build_server_command(engine_config: dict, platform_config: dict, load_name: 
     environment = {**os.environ, **engine_config["server_env"],
                    "SGLANG_MOE_CONFIG_DIR": platform_config["moe_config_dir"],
                    "SGLANG_TORCH_PROFILER_DIR": str(run_dir / TRACES_SUBDIR),
-                   "IVSG_LOG_DIR": str(run_dir / PLUGIN_LOGS_SUBDIR)}
+                   "IVSG_LOG_DIR": str(run_dir / PLUGIN_LOGS_SUBDIR),
+                   "IVSG_GATE_DIR": engine_config["admission_gate_dir"]}
     return command, environment
 
 

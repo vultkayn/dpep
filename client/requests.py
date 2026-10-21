@@ -15,7 +15,8 @@ from pathlib import Path
 import numpy
 import simulator
 
-from ivsg import MOCK_PREFIX_ACTION_TYPE, MOCK_PREFIX_ACTION_VERSION
+from ivsg import (ADMISSION_GATE_ACTION_TYPE, ADMISSION_GATE_ACTION_VERSION, MOCK_PREFIX_ACTION_TYPE,
+                  MOCK_PREFIX_ACTION_VERSION)
 
 # The kv_hints envelope (SGLang v0.5.22 managers/kv_hints.py:16-40). The protocol version is the one
 # of SGLang's own test (test/registered/unit/managers/test_io_struct.py:1171); the action's type and
@@ -113,31 +114,35 @@ def request_id(run_name: str, request_index: int) -> str:
     return f"{run_name}-{request_index:08d}"
 
 
-def mock_prefix_hints(rid: str, prefix_tokens: int) -> dict:
-    """The kv_hints envelope that asks ivsg.mock_prefix for a prefix of prefix_tokens tokens: the
-    first prefix_tokens input ids get KV slots and a radix-tree entry at admission, without compute."""
-    return {"protocol_version": KV_HINTS_PROTOCOL_VERSION, "message_id": rid,
-            "actions": [{"action_id": MOCK_PREFIX_ACTION_TYPE, "action_type": MOCK_PREFIX_ACTION_TYPE,
-                         "action_version": MOCK_PREFIX_ACTION_VERSION,
-                         "payload": {"prefix_tokens": prefix_tokens}}]}
+def request_kv_hints(rid: str, prefix_tokens: int, gate_id: str | None) -> dict:
+    """The kv_hints envelope of a request: it asks ivsg.mock_prefix for a prefix of prefix_tokens tokens
+    (the first prefix_tokens input ids get KV slots and a radix-tree entry at admission, without
+    compute), then, if gate_id is not None, ivsg.admission_gate to hold it until gate_id's release."""
+    actions = [{"action_id": MOCK_PREFIX_ACTION_TYPE, "action_type": MOCK_PREFIX_ACTION_TYPE,
+                "action_version": MOCK_PREFIX_ACTION_VERSION, "payload": {"prefix_tokens": prefix_tokens}}]
+    if gate_id is not None:
+        actions.append({"action_id": ADMISSION_GATE_ACTION_TYPE, "action_type": ADMISSION_GATE_ACTION_TYPE,
+                        "action_version": ADMISSION_GATE_ACTION_VERSION, "payload": {"gate_id": gate_id}})
+    return {"protocol_version": KV_HINTS_PROTOCOL_VERSION, "message_id": rid, "actions": actions}
 
 
 def generate_request_body(rid: str, token_ids: list[int], prefix_tokens: int, max_new_tokens: int,
-                          stream: bool, routed_dp_rank: int | None) -> bytes:
+                          stream: bool, routed_dp_rank: int | None, gate_id: str | None = None) -> bytes:
     """The JSON body of one /generate request (v0.5.22 managers/io_struct.py GenerateReqInput).
 
     rid: request_id's.
     token_ids: the input ids, random_token_ids'.
-    prefix_tokens: H, how many of the first input ids are a mock prefix (mock_prefix_hints); 0 for none.
+    prefix_tokens: H, how many of the first input ids are a mock prefix (request_kv_hints); 0 for none.
     max_new_tokens: output tokens, generated past any end-of-sequence token; the first one comes out of
         the last prefill chunk, as the simulator's n_decode counts it (simulator.py Request.advance).
     stream: send each output token as it comes, as a server-sent event.
     routed_dp_rank: the attention-DP rank the request is pinned to; None lets the load balancer pick.
+    gate_id: the admission gate that holds the request until its release (ivsg.admission_gate); None for none.
     Sampling is greedy: temperature 0 means top-k 1 in SGLang.
     """
     return json.dumps({"rid": rid, "input_ids": token_ids, "stream": stream, "routed_dp_rank": routed_dp_rank,
                        "sampling_params": {"max_new_tokens": max_new_tokens, "ignore_eos": True, "temperature": 0},
-                       "kv_hints": mock_prefix_hints(rid, prefix_tokens)}).encode()
+                       "kv_hints": request_kv_hints(rid, prefix_tokens, gate_id)}).encode()
 
 
 def measured_request_indices(n_requests: int, warmup_fraction: float, cooldown_fraction: float) -> range:

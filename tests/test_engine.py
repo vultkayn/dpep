@@ -38,7 +38,8 @@ class BuildServerCommandTest(unittest.TestCase):
                     self.assertEqual("--enable-prefill-delayer" in flags, load_name == "prefill_delayer")
                     self.assertEqual("--chunked-prefill-size" in flags, load_name in ("large_chunk", "sarathi"))
                     self.assertNotIn("--pin-kv-pool", flags)
-                    self.assertEqual(flags["--export-metrics-to-file-dir"], str(run_dir / engine.REQUEST_METRICS_SUBDIR))
+                    self.assertNotIn("--export-metrics-to-file-dir", flags)
+                    self.assertEqual(environment["IVSG_GATE_DIR"], ENGINE["admission_gate_dir"])
                     self.assertEqual((environment["IVSG_LOG_DIR"], environment["SGLANG_TORCH_PROFILER_DIR"],
                                       environment["SGLANG_MOE_CONFIG_DIR"]),
                                      (str(run_dir / engine.PLUGIN_LOGS_SUBDIR), str(run_dir / engine.TRACES_SUBDIR),

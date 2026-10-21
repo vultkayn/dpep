@@ -150,7 +150,8 @@ async def check_routing_and_plugins(engine_config: dict, cells_config: dict, pre
     async with client_session(engine_config["server_url"]) as session:
         for rank in range(n_ranks):
             sent += await inject.run_injections(session, follower, "PF5", [[rank, history_tokens, chunk_tokens]],
-                                                request_indices, token_id_range, cells_config["token_id_seed"])
+                                                request_indices, token_id_range, cells_config["token_id_seed"],
+                                                Path(engine_config["admission_gate_dir"]), f"PF5-r{rank}")
         request_index = next(request_indices)
         placed_rid = client_requests.request_id("PF5", request_index)
         body = client_requests.generate_request_body(placed_rid, client_requests.random_token_ids(
