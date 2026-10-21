@@ -1,6 +1,6 @@
 """analysis/fit.py (PLAN §6.5) on synthetic cell iterations drawn from known constants: the laws recover
-them, the MoE staircase width comes back from a synthetic scan, the predicted step equals the
-simulator's own, and the hold-outs of an exact law have no error. CPU only; from the repository root:
+them, the MoE law comes back from a synthetic scan and matches the cells' MoE phases, the predicted
+step equals the simulator's own, and the hold-outs of an exact law have no error. CPU only; from the repository root:
     PYTHONPATH=~/thunderagent-replay python3 -m unittest discover -s tests
 """
 import math
@@ -15,7 +15,7 @@ from analysis import fit
 
 TRUE = {"latency": 5.0, "decode_per_request": 0.1, "beta_decode": 2e-5, "gamma": 0.01, "alpha": 2e-6, "beta": 5e-7,
         "latency_prefill_by_graph_mode": {"eager": 15.0, "prefill_graph": 8.0}}
-MOE = {"intercept": 3.0, "per_token": 0.004, "width": 256}        # one rank's MoE phase, ms
+MOE = {"intercept": 3.0, "per_token": 0.004, "width": 256, "per_unpadded_token": 0.001}   # one rank's, ms
 TRANSFER = {"intercept": 1.0, "per_token": 0.002}                 # the transfer phase, ms
 N_RANKS = 4
 
@@ -40,10 +40,16 @@ def true_worker_cost_ms(row: dict) -> float:
     return cost
 
 
+def true_moe_ms(tokens: int) -> float:
+    """One rank's MoE phase over `tokens` gathered tokens by the true law."""
+    return (MOE["intercept"] + MOE["per_token"] * math.ceil(tokens / MOE["width"]) * MOE["width"]
+            + MOE["per_unpadded_token"] * tokens)
+
+
 def iteration(cell: str, config_index: int, rows: list[dict], injection: tuple[int, int, int] | None = None) -> dict:
     """A traced cell iteration: costs by the true laws, the step time their sum (no host time)."""
     gathered = sum(row["padded_tokens"] for row in rows)
-    moe_ms = MOE["intercept"] + MOE["per_token"] * math.ceil(gathered / MOE["width"]) * MOE["width"]
+    moe_ms = true_moe_ms(gathered)
     transfer_ms = TRANSFER["intercept"] + TRANSFER["per_token"] * gathered
     worker_costs = [true_worker_cost_ms(row) for row in rows]
     injections = [] if injection is None else [{"rank": injection[0], "history_tokens": injection[1],
@@ -77,6 +83,7 @@ def exact_constants() -> dict:
     decode law's c_d is all gamma, so that the simulator's alpha does not add to it."""
     return {**TRUE, "latency_prefill": 15.0, "moe_intercept": MOE["intercept"] * N_RANKS,
             "moe_per_token": MOE["per_token"] * N_RANKS, "moe_staircase_width": MOE["width"],
+            "moe_per_unpadded_token": MOE["per_unpadded_token"] * N_RANKS,
             "ep_transfer_intercept": TRANSFER["intercept"], "ep_transfer_per_token": TRANSFER["per_token"],
             "alpha": 0, "gamma": TRUE["decode_per_request"]}
 
@@ -96,27 +103,31 @@ class FitTest(unittest.TestCase):
             self.assertAlmostEqual(chunk_law["latency_prefill_by_graph_mode"][mode], latency_prefill, places=5)
         self.assertEqual(chunk_law["chunk_iterations_by_graph_mode"], {"eager": 13, "prefill_graph": 4})
 
-    def test_gathered_laws(self):
-        moe_law = fit.fit_gathered_law(self.iterations, "moe_ms", MOE["width"])
-        self.assertAlmostEqual(moe_law["intercept"], MOE["intercept"], places=6)
-        self.assertAlmostEqual(moe_law["per_token"], MOE["per_token"], places=9)
-        self.assertEqual(moe_law["rank_spread"], 0)
-        transfer_law = fit.fit_gathered_law(self.iterations, "transfer_ms", 1)
+    def test_transfer_law_and_the_moe_engine_check(self):
+        transfer_law = fit.fit_transfer_law(self.iterations)
+        self.assertAlmostEqual(transfer_law["intercept"], TRANSFER["intercept"], places=6)
         self.assertAlmostEqual(transfer_law["per_token"], TRANSFER["per_token"], places=9)
+        self.assertEqual(transfer_law["rank_spread"], 0)
+        check = fit.moe_engine_check(self.iterations, fit.cost_model(exact_constants()))
+        self.assertTrue(all(abs(ratio - 1) < 1e-9 for ratio in check["ratio_by_gathered_tokens"].values()))
+        self.assertEqual(check["rank_spread"], 0)
 
-    def test_staircase_width_from_a_scan(self):
-        tokens = range(16, 8720, 16)
+    def test_moe_law_from_a_scan(self):
         with tempfile.TemporaryDirectory() as directory:
             scan_path = Path(directory) / "moe_scan.csv"
-            scan_path.write_text("iteration_tokens,expert_compute_ms\n" + "".join(
-                f"{t},{MOE['intercept'] + MOE['per_token'] * math.ceil(t / 256) * 256}\n" for t in tokens))
-            staircase = fit.fit_moe_staircase_width(scan_path, range(16, 2064, 16))
-        self.assertEqual(staircase["moe_staircase_width"], 256)
-        self.assertLess(staircase["scan_max_relative_error"], 1e-9)
+            scan_path.write_text("iteration_tokens,expert_compute_ms\n"
+                                 + "".join(f"{t},{true_moe_ms(t)}\n" for t in range(16, 8720, 16)))
+            moe_law = fit.fit_moe_scan(scan_path, range(16, 2064, 16))
+        self.assertEqual(moe_law["moe_staircase_width"], MOE["width"])
+        self.assertAlmostEqual(moe_law["scan_intercept_ms"], MOE["intercept"], places=6)
+        self.assertAlmostEqual(moe_law["scan_per_token_ms"], MOE["per_token"], places=9)
+        self.assertAlmostEqual(moe_law["scan_per_unpadded_token_ms"], MOE["per_unpadded_token"], places=9)
+        self.assertLess(moe_law["scan_max_relative_error"], 1e-9)
 
     def test_predicted_step_is_the_simulators(self):
         costs = simulator.CostModel(alpha=2e-6, beta=5e-7, beta_decode=2e-5, gamma=0.01, latency=5, latency_prefill=15,
                                     moe_intercept=12, moe_per_token=0.016, moe_staircase_width=256,
+                                    moe_per_unpadded_token=0.004,
                                     ep_transfer_intercept=1, ep_transfer_per_token=0.002)
         rows = [rank_row(8, 16384, (32768, 504)), rank_row(8, 16384), rank_row(0, 0), rank_row(32, 8192)]
         batches = [simulator.Batch([(simulator.Request(0, 0, 10, row["decode_kv_tokens"] // max(row["decodes"], 1)), 1)
@@ -158,6 +169,7 @@ class FitTest(unittest.TestCase):
             system, _, _ = simulator.setup(["--config", str(cost_path), "--shy", "--requests", "1"])
         self.assertEqual(written["memory_capacity"], 688128)
         self.assertEqual(system.cost.moe_staircase_width, 256)
+        self.assertAlmostEqual(system.cost.moe_per_unpadded_token, MOE["per_unpadded_token"] * N_RANKS)
         self.assertAlmostEqual(system.cost.beta_decode, TRUE["beta_decode"])
 
 

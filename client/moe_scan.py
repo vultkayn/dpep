@@ -1,6 +1,7 @@
 """The MoE staircase scan (PLAN §6.5, D16): one rank's expert compute over Σ, the iteration's gathered
-tokens, on one GPU, after PF3's tuning and before any engine load. Its CSV gives fit.py the staircase
-width; the cells' MoE phases give the intercept and the slope. Line numbers are SGLang v0.5.22's.
+tokens, on one GPU, after PF3's tuning and before any engine load. Its CSV gives fit.py the MoE law
+(the staircase width, the intercept and both slopes); the cells' MoE phases check it. Line numbers are
+SGLang v0.5.22's.
 
 Run on the pod with one visible GPU (pod/hardware_checks.sh):
     python -m client.moe_scan <configs_dir> <platform_name> <output_csv>
@@ -64,7 +65,7 @@ def time_expert_compute_ms(iteration_tokens: int, model_config: transformers.Pre
 def run_moe_scan(engine_config: dict, platform_config: dict, preflight_config: dict, output_path: Path) -> None:
     """time_expert_compute_ms at every Σ of preflight.yaml's moe_scan iteration_tokens_range, with the
     platform's EP size (engine.yaml's server_flags, the platform's overriding them). Writes output_path,
-    a CSV of iteration_tokens, expert_compute_ms (analysis/fit.py fit_moe_staircase_width)."""
+    a CSV of iteration_tokens, expert_compute_ms (analysis/fit.py fit_moe_scan)."""
     server_flags = {**engine_config["server_flags"], **platform_config["server_flags"]}
     # The fused MoE reads the deployment from the global server arguments, as the tuning script sets them.
     set_global_server_args_for_scheduler(ServerArgs(model_path=engine_config["model_path"],

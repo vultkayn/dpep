@@ -42,7 +42,7 @@ Three facts shape the whole outline:
 | `client/moe_tuning.py` | PF3's search space: the platform's grid less the configs that overflow shared memory | 9 | 2026-10-21: 48, 27 of code |
 | `analysis/join.py` | step log rows → one row per cluster iteration | 7.1 | 60 (B5: 86, 52 of code) |
 | `analysis/traces.py` | kernel classes, worker cost, MoE phase, wait and transfer | 6.5, 7.2 | 200 (B5: 174, 98 of code) |
-| `analysis/fit.py` | the simulator's constants, residuals, hold-outs, transfer law, MoE staircase | 6.5 | 160 (B5: 289, 177 of code) |
+| `analysis/fit.py` | the simulator's constants, residuals, hold-outs, transfer law, MoE law from the scan | 6.5 | 160 (B5: 289, 177 of code; 2026-10-21: 319) |
 | `analysis/ceiling.py` | measured ceiling and replay rates | 6.3 | 40 (B5: 49, 22 of code) |
 | `analysis/compare.py` | simulator runs and real metrics, side by side (C3) | 6.3 | 110 (B5: 148, 82 of code) |
 | `analysis/to_sim_trace.py` | real runs in the simulator's trace schema | 7.4 | 120 (B5: 138, 93 of code; B6: 173, 113 of code) |
@@ -776,6 +776,11 @@ simulated ceiling and real metrics; the ceiling's needs scipy, the trace's visua
   runs it all for `run_stages`' `fit` step and writes `<stem>.report.json` next to the cost file (constants,
   residuals, `delta_decode`, coupling terms, hold-out errors). The cells of each regression are module
   constants (PLAN §6.5's table).*
+- *`fit.py`, 2026-10-21 (user, after the A100 bring-up): `fit_moe_scan(moe_scan_path, width_candidates)`
+  replaces `fit_moe_staircase_width` and gives the whole MoE law, width, intercept and the padded and
+  unpadded slopes (`fit_staircase_with_slope`); the law fitted on the cells' M_i is gone, and
+  `moe_engine_check(iterations, costs)` reports M_i over the scan's law per gathered Σ instead.
+  `fit_gathered_law` becomes `fit_transfer_law(iterations)`, `rank_spread(iterations, phase)` serving both.*
 - *`ceiling.py`: `probe_completion_times_s(path)` reads a probe's records; Student's t comes from scipy.*
 - *`compare.py`: `simulated_ceiling(simulator_args, cost_file)` takes the workload's arguments with the
   rest and fails if the run did not saturate; `real_metrics(client_records, start_ns, trace, warmup,
@@ -845,14 +850,13 @@ def fit_decode_law(iterations: list[dict]) -> dict:
 def fit_chunk_law(iterations: list[dict], decode_law: dict) -> dict:
     """latency_prefill (the intercept minus latency, per realised graph mode), gamma, alpha,
     beta from I, I-alone, L."""
-def fit_moe_staircase_width(scan_rows: list[dict], width_candidates: range) -> dict:
-    """moe_staircase_width: the candidate whose law (intercept + slope x the tokens padded up to
-    a multiple of it) fits the moe_scan CSV best, by relative error; with the scan's own intercept,
-    slope and residual."""
-def fit_moe_law(iterations: list[dict], moe_staircase_width: int, n_workers: int) -> dict:
-    """moe_intercept, moe_per_token of the MoE expert compute M_i with the scan's width, in the
-    simulator's single-GPU convention (x n_workers); the residuals at the cells' Σ."""
-def fit_ep_transfer_law(iterations: list[dict]) -> dict:
+def fit_moe_scan(moe_scan_path: Path, width_candidates: range) -> dict:
+    """One rank's MoE law from the moe_scan CSV: the candidate width whose law (intercept +
+    slope x the tokens padded up to a multiple of it + slope x the tokens) fits best, by relative
+    error; with the law's coefficients and residuals."""
+def moe_engine_check(iterations: list[dict], costs: simulator.CostModel) -> dict:
+    """The cells' MoE phase M_i over the scan's law, per gathered Σ, and its spread over the ranks."""
+def fit_transfer_law(iterations: list[dict]) -> dict:
     """ep_transfer_intercept, ep_transfer_per_token from the transfer phase X_i against Σ; and
     the check that transfer and router times are equal across the ranks of an I iteration
     (PLAN §6.5)."""
@@ -968,6 +972,8 @@ edits (2ec3f46, ca97df7, fabbb77, 8152ccd, bf39439, e146515).
 - **MoE staircase** (user, 2026-10-20): `moe_floor` becomes
   `moe_intercept`, added rather than maxed, and `moe_staircase_width`
   joins: `moe = (moe_intercept + moe_per_token · ⌈Σ / w⌉ · w) / W`.
+- **MoE slope** (user, 2026-10-21, `9e566fc`): `moe_per_unpadded_token · Σ`
+  joins the parentheses, the slope within a step (default 0).
 - **EP transfer** (user, 2026-10-20): `ep_transfer_intercept +
   ep_transfer_per_token · Σ`, once per iteration outside the max over
   workers, for a gathered dispatch; `StepLog.ep_transfer`,

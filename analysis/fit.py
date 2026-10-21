@@ -3,8 +3,9 @@ table, the coupling terms the simulator lacks, the hold-out errors, and the cost
 
 Every law is fitted by least squares on relative error over per-configuration medians
 (thunderagent-replay's fit_costs.fit and fit_costs.medians). Worker costs A_w, the transfer phase X_i
-and the MoE phase M_i are traces.py's; step times are join.py's. A law of the gathered tokens is
-fitted on the rows the MoE gather actually holds, padding included; the simulator charges it on the
+and the MoE phase M_i are traces.py's; step times are join.py's. The MoE law is the MoE scan's (one
+rank's expert compute, client/moe_scan.py), checked against the cells' MoE phases. The transfer law is
+fitted on the rows the MoE gather actually holds, padding included. The simulator charges both on the
 iteration's tokens, and coupling term (d) is the difference. thunderagent-replay's checkout must be on
 PYTHONPATH.
 """
@@ -119,41 +120,63 @@ def fit_chunk_law(iterations: list[dict], decode_law: dict) -> dict:
             "chunk_residuals": residuals.tolist()}
 
 
-def fit_staircase(tokens: numpy.ndarray, time_ms: numpy.ndarray, staircase_width: int) -> tuple:
-    """intercept + per_token · ⌈tokens / staircase_width⌉ · staircase_width by fit_costs.fit:
-    ((intercept, per_token), relative residuals)."""
+def fit_staircase_with_slope(tokens: numpy.ndarray, time_ms: numpy.ndarray, staircase_width: int) -> tuple:
+    """intercept + per_token · ⌈tokens / staircase_width⌉ · staircase_width + per_unpadded_token · tokens
+    by fit_costs.fit: ((intercept, per_token, per_unpadded_token), relative residuals). Where the width
+    pads nothing, the last two columns coincide and the least-norm solution splits the slope."""
     padded_tokens = numpy.ceil(tokens / staircase_width) * staircase_width
-    return fit_costs.fit(numpy.column_stack([numpy.ones_like(padded_tokens), padded_tokens]), time_ms)
+    return fit_costs.fit(numpy.column_stack([numpy.ones_like(tokens), padded_tokens, tokens]), time_ms)
 
 
-def fit_moe_staircase_width(moe_scan_path: Path, width_candidates: range) -> dict:
-    """moe_staircase_width: the candidate (tokens) whose staircase fits the MoE scan (client/moe_scan.py's
-    CSV of iteration_tokens, expert_compute_ms) with the least root-mean-square relative error; with the
-    scan's own intercept and slope (ms, one rank) and its largest relative error."""
+def fit_moe_scan(moe_scan_path: Path, width_candidates: range) -> dict:
+    """One rank's MoE law from the MoE scan (client/moe_scan.py's CSV of iteration_tokens,
+    expert_compute_ms): fit_staircase_with_slope at the candidate width (tokens) with the least
+    root-mean-square relative error. Returns moe_staircase_width, scan_intercept_ms, scan_per_token_ms
+    and scan_per_unpadded_token_ms (ms, one rank), scan_rms_relative_error and scan_max_relative_error."""
     with moe_scan_path.open() as scan_file:
         scan = numpy.array([[float(row["iteration_tokens"]), float(row["expert_compute_ms"])]
                             for row in csv.DictReader(scan_file)])
-    rms_error = lambda width: math.sqrt(numpy.mean(fit_staircase(*scan.T, width)[1] ** 2))
-    width = min(width_candidates, key=rms_error)
-    (intercept, per_token), residuals = fit_staircase(*scan.T, width)
+    rms_error = lambda residuals: math.sqrt(numpy.mean(residuals ** 2))
+    width = min(width_candidates, key=lambda width: rms_error(fit_staircase_with_slope(*scan.T, width)[1]))
+    (intercept, per_token, per_unpadded_token), residuals = fit_staircase_with_slope(*scan.T, width)
     return {"moe_staircase_width": width, "scan_intercept_ms": intercept, "scan_per_token_ms": per_token,
+            "scan_per_unpadded_token_ms": per_unpadded_token, "scan_rms_relative_error": rms_error(residuals),
             "scan_max_relative_error": abs(residuals).max()}
 
 
-def fit_gathered_law(iterations: list[dict], phase: str, staircase_width: int) -> dict:
-    """intercept + per_token · ⌈G / staircase_width⌉ · staircase_width for one phase of traces.py
-    (transfer_ms or moe_ms) over every traced iteration, G its gathered tokens, one median per G.
-    Returns intercept and per_token (ms, one rank) and the medians' relative residuals; with
-    rank_spread, the median over the I cells' injection iterations of the phase's (max - min) / mean
-    over ranks, which reveals a per-rank part (PLAN §6.5)."""
-    points = [{"gathered": gathered_tokens(iteration), "phase": iteration["costs"][phase]}
-              for iteration in traced(iterations)]
-    gathered, phase_ms = fit_costs.medians(points, lambda p: p["gathered"], ("gathered", "phase")).T
-    (intercept, per_token), residuals = fit_staircase(gathered, phase_ms, staircase_width)
+def rank_spread(iterations: list[dict], phase: str) -> float:
+    """The median, over the I cells' traced injection iterations, of a traces.py phase's
+    (max - min) / mean over the ranks, which reveals a per-rank part of the phase (PLAN §6.5)."""
     rank_phase_ms = [[rank[phase] for rank in iteration["costs"]["ranks"]]
                      for iteration in traced(iterations, ("I",)) if iteration["injections"]]
+    return float(numpy.median([(max(ms) - min(ms)) / numpy.mean(ms) for ms in rank_phase_ms]))
+
+
+def fit_transfer_law(iterations: list[dict]) -> dict:
+    """intercept + per_token · G for the transfer phase over every traced iteration, G its gathered
+    tokens, one median per G. Returns intercept and per_token (ms), the medians' relative residuals and
+    the phase's rank_spread."""
+    points = [{"gathered": gathered_tokens(iteration), "transfer": iteration["costs"]["transfer_ms"]}
+              for iteration in traced(iterations)]
+    gathered, transfer_ms = fit_costs.medians(points, lambda p: p["gathered"], ("gathered", "transfer")).T
+    (intercept, per_token), residuals = fit_costs.fit(numpy.column_stack([numpy.ones_like(gathered), gathered]),
+                                                      transfer_ms)
     return {"intercept": intercept, "per_token": per_token, "residuals": residuals.tolist(),
-            "rank_spread": float(numpy.median([(max(ms) - min(ms)) / numpy.mean(ms) for ms in rank_phase_ms]))}
+            "rank_spread": rank_spread(iterations, "transfer_ms")}
+
+
+def moe_engine_check(iterations: list[dict], costs: simulator.CostModel) -> dict:
+    """The scan's MoE law against the cells' MoE phases: per gathered-token count G, the median over the
+    traced iterations of moe_ms over the law at G (costs.moe(G, n_workers), one rank's); the median of
+    those ratios; and the phase's rank_spread."""
+    ratios = collections.defaultdict(list)
+    for iteration in traced(iterations):
+        gathered = gathered_tokens(iteration)
+        ratios[gathered].append(iteration["costs"]["moe_ms"] / costs.moe(gathered, len(iteration["ranks"])))
+    ratio_by_gathered = {f"G={gathered}": float(numpy.median(ratios[gathered])) for gathered in sorted(ratios)}
+    return {"ratio_by_gathered_tokens": ratio_by_gathered,
+            "median_ratio": float(numpy.median(list(ratio_by_gathered.values()))),
+            "rank_spread": rank_spread(iterations, "moe_ms")}
 
 
 def cost_model(constants: dict) -> simulator.CostModel:
@@ -262,33 +285,35 @@ def fit_platform(cell_run_dirs: list[Path], moe_scan_path: Path, width_candidate
     """Every law of PLAN §6.5 for one platform, from the controlled cells of its engine loads.
 
     cell_run_dirs: the run directories of the loads that ran cells (large_chunk, sarathi).
-    moe_scan_path, width_candidates: fit_moe_staircase_width's (preflight.yaml's
-        staircase_width_candidates as a range).
+    moe_scan_path, width_candidates: fit_moe_scan's (preflight.yaml's staircase_width_candidates as a
+        range).
     kv_pool_tokens: the platform's KV pool per rank (D6), the cost file's memory_capacity.
-    cost_file_path: where to write the cost file; the report (every fitted value, residuals, coupling
-        terms, hold-out errors) goes next to it as <stem>.report.json.
+    cost_file_path: where to write the cost file; the report (every fitted value, residuals, the MoE
+        law's engine check, coupling terms, hold-out errors) goes next to it as <stem>.report.json.
     Returns the constants. latency_prefill is that of the graph mode most chunk iterations realised;
     the others are in the report. The simulator's MoE convention is single-GPU equivalents divided by
-    the workers, so the one-rank MoE law is multiplied by them; the transfer law is not.
+    the workers, so the scan's one-rank MoE law is multiplied by them; the transfer law is not.
     """
     iterations = [iteration for run_dir in cell_run_dirs for iteration in cell_iterations(run_dir)]
     n_workers = len(iterations[0]["ranks"])
     decode_law = fit_decode_law(iterations)
     chunk_law = fit_chunk_law(iterations, decode_law)
-    staircase = fit_moe_staircase_width(moe_scan_path, width_candidates)
-    moe_law = fit_gathered_law(iterations, "moe_ms", staircase["moe_staircase_width"])
-    transfer_law = fit_gathered_law(iterations, "transfer_ms", 1)
+    moe_law = fit_moe_scan(moe_scan_path, width_candidates)
+    transfer_law = fit_transfer_law(iterations)
     modes = chunk_law["chunk_iterations_by_graph_mode"]
-    constants = {**decode_law, **chunk_law, **staircase,
+    constants = {**decode_law, **chunk_law, **moe_law,
                  "latency_prefill": chunk_law["latency_prefill_by_graph_mode"][max(modes, key=modes.get)],
-                 "moe_intercept": moe_law["intercept"] * n_workers, "moe_per_token": moe_law["per_token"] * n_workers,
+                 "moe_intercept": moe_law["scan_intercept_ms"] * n_workers,
+                 "moe_per_token": moe_law["scan_per_token_ms"] * n_workers,
+                 "moe_per_unpadded_token": moe_law["scan_per_unpadded_token_ms"] * n_workers,
                  "ep_transfer_intercept": transfer_law["intercept"], "ep_transfer_per_token": transfer_law["per_token"],
                  "attn_scale": 1.0}
     # The simulator's per-decode term is alpha + gamma; what c_d has beyond it is a per-request decode cost.
     constants["delta_decode"] = decode_law["decode_per_request"] - chunk_law["alpha"] - chunk_law["gamma"]
     write_cost_file(cost_file_path, constants, kv_pool_tokens)
-    report = {"constants": constants, "moe_law": moe_law, "transfer_law": transfer_law,
-              "coupling": coupling_residuals(iterations, constants), "holdout": holdout_errors(iterations, constants)}
+    report = {"constants": constants, "moe_engine_check": moe_engine_check(iterations, cost_model(constants)),
+              "transfer_law": transfer_law, "coupling": coupling_residuals(iterations, constants),
+              "holdout": holdout_errors(iterations, constants)}
     report_path = cost_file_path.with_name(cost_file_path.stem + ".report.json")
     report_path.write_text(json.dumps(report, indent=1, default=float))
     return constants

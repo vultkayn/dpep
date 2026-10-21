@@ -72,9 +72,11 @@ iteration, replace the MoE roofline with an intercept plus a per-token
 staircase, and add gathered EP's transfers as a per-iteration term:
 `step = latency (+ latency_prefill if any worker prefills) + max_w
 attention_w + ep_transfer(Σ) + (moe_intercept + moe_per_token ·
-⌈Σ / w⌉ · w) / W`, where `ep_transfer(Σ) = ep_transfer_intercept +
-ep_transfer_per_token · Σ` and w is `moe_staircase_width` (1: no
-steps). Its
+⌈Σ / w⌉ · w + moe_per_unpadded_token · Σ) / W`, where `ep_transfer(Σ) =
+ep_transfer_intercept + ep_transfer_per_token · Σ` and w is
+`moe_staircase_width` (1: no steps). The unpadded term, the slope
+within a step, is a fourth change (user, 2026-10-21, after the A100
+bring-up; thunderagent-replay `9e566fc`, default 0). Its
 attention constants come from Qwen3.5-9B on one GPU; its MoE and
 communication constants are guesses; its replayed workload is agent_70k
 (Poisson arrivals; i.i.d. cached `prefix`, uncached `n_prefill`,
@@ -807,7 +809,7 @@ records which ran.
 | beta_decode, per-decode coefficient c_d | decode worker: Σ_decodes (alpha + beta_decode · KV) + gamma · N | D, 4 configs: N and Σ KV vary independently. (2, 128K) vs (8, 128K) separates per-request from per-KV cost, (8, 128K) vs (8, 384K) gives the slope, (32, 256K) checks both | A = latency + c_d · N + beta_decode · ΣKV |
 | gamma, alpha | chunk worker: alpha · C(C+1)/2 + beta · C · H + gamma · (C + N) + its decodes | H = 0: I at C ∈ {16, 128, 256, 504} and L at C ∈ {1024, 2040, 4088}; rank 0's A minus its decodes' part (known from D) | A' as above, jointly over I and L |
 | beta | per (new, cached) token pair | I at H ∈ {32K, 128K} × C ∈ {128, 504}; I-alone; L at H = 128K | slope of A' in C · H |
-| moe_intercept, moe_per_token, moe_staircase_width | MoE expert compute: (moe_intercept + moe_per_token · ⌈Σ / w⌉ · w) / W, w = moe_staircase_width (user, 2026-10-20) | w: the staircase scan (below); the other two: M_i over all cells, Σ = 8 … 128 (D), ~536 (I), ~2,050 (S), up to ~4,100 (L), w fixed | least squares on relative error, w by trying each candidate on the scan; intercept and slope × W = 4 for the simulator's single-GPU-equivalent convention, w as is (Σ is the cluster's total) |
+| moe_intercept, moe_per_token, moe_staircase_width, moe_per_unpadded_token | MoE expert compute: (moe_intercept + moe_per_token · ⌈Σ / w⌉ · w + moe_per_unpadded_token · Σ) / W, w = moe_staircase_width (user, 2026-10-20; the unpadded slope 2026-10-21) | all four: the staircase scan (below); M_i over all cells checks them (median ratio per gathered Σ) | least squares on relative error, w by trying each candidate on the scan; intercept and slopes × W = 4 for the simulator's single-GPU-equivalent convention, w as is (Σ is the cluster's total) |
 | ep_transfer_intercept, ep_transfer_per_token | gathered EP's dispatch and combine transfers: ep_transfer_intercept + ep_transfer_per_token · Σ, once per iteration, outside the max (user, 2026-10-20; §4) | X_i over all cells, Σ = 8 … ~4,100; checked against PF2's link law at the same message sizes | least squares on relative error; not × W: every rank moves all Σ tokens |
 | memory_capacity | KV tokens per worker | configuration | the platform's pinned pool (D6) |
 | attn_scale | | | 1: the constants are measured on this model |
@@ -833,11 +835,15 @@ records which ran.
   rank's 32 local experts, with round-robin top-8 ids from SGLang's own
   kernel and the other ranks' experts masked as the standard
   dispatcher does under `--moe-a2a-backend none`. The fit keeps the
-  candidate width that fits the scan best. The intercept and the slope
-  then come from the cells' M_i with that width, so they include the
-  kernels the scan leaves out (top-k, round-robin, alignment,
-  reduction); the scan's own intercept and slope are reported next to
-  them. The tuned config can change BLOCK_SIZE_M between batch-size
+  candidate width that fits the scan best, with the scan's intercept
+  and slopes (user, 2026-10-21). Each step re-reads every expert's
+  weights; the work per routed row (sorting, permutation, activation)
+  is the slope within a step. The cells' M_i only check the law, their
+  median ratio to it per gathered Σ, since it leaves out the router
+  and top-k: on the A100 bring-up the cells gave 8 distinct Σ, and a
+  law fitted on them had a negative intercept (−39 ms), its first step
+  pulled down by a Σ = 4 iteration that touches a quarter of the
+  experts. The tuned config can change BLOCK_SIZE_M between batch-size
   buckets: the scan's residual shows whether one width suffices.
 - **The simulator's per-decode term is alpha (+ gamma).** If c_d − gamma
   differs from the chunk-fitted alpha, the difference is a per-request
@@ -1346,7 +1352,9 @@ first engine contact is the bring-up pod.
   divided by W, measured during the validation and written into the
   cost file. **Decided:** the one-GPU kernel scan after PF3 (§6.5;
   ~2 min, no engine) gives the width, and the cells' M_i give the
-  intercept and the slope. The alternative is an in-system cell that
+  intercept and the slope. **Revised** (user, 2026-10-21, after the A100
+  bring-up): the scan gives the whole law, a slope within the steps
+  added, and the cells' M_i check it (§6.5). The alternative is an in-system cell that
   scans Σ every 16-64 tokens with traced injections. It sees the whole
   MoE phase, but costs ~250 more traced iterations, ~+50 % of the
   controlled stage's, ~15 min per platform *(estimate)*.
