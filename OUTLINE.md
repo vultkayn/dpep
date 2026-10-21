@@ -292,12 +292,15 @@ replay.yaml); replay.yaml `sampled_windows`, `ceiling_probe.requests`; preflight
 cells; new files `pod.yaml`, and the bring-up's `platform_bringup.yaml`, `cells_bringup.yaml`,
 `stages_bringup.yaml` (D8 revised).*
 
-**`stages.yaml`**: the run order of PLAN §6.1, 2 → 1 → 3 → 4 → 3 → 1.
+**`stages.yaml`**: the run order of PLAN §6.1, 2 → 1 → 3 → 4 → 3 → 1, after a readback of loads 3
+and 4 (2026-10-21).
 `run_stages` starts the stage's load (none for the first), runs its
 steps in order, then stops it. A step that finished leaves a marker, so
 a rerun resumes after the last one.
 ```yaml
 - {load: null,            steps: [hardware_checks]}
+- {load: baseline,        steps: [readback]}
+- {load: prefill_delayer, steps: [readback]}
 - {load: large_chunk,     steps: [readback, cells]}
 - {load: sarathi,         steps: [readback, routing_check, census, cells, overhead_check, peak_memory,
                                   fit, ceiling_probe]}

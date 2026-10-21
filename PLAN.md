@@ -479,7 +479,11 @@ platform, started six times:**
   §6.5 has alpha. The three ceiling probes run before any replay,
   because the replay rates depend on the lowest ceiling (§6.3). Load 4
   goes straight from its probe to its replays; loads 3 and 1 are started
-  again for theirs. The two extra starts cost ~10 min.
+  again for theirs. The two extra starts cost ~10 min. Before load 2,
+  loads 3 and 4 are started once for their readback only (user,
+  2026-10-21): the A100 bring-up ran loads 2 and 1 alone, so a launch
+  problem of the other two would otherwise show only after the
+  controlled stages. ~8 min.
 - **Loads 1, 3 and 4 share the platform's pinned KV pool (D6)** and
   every other flag, so the replays differ only in scheduling.
 - Flag spellings are from the source reading and are read back by PF4.

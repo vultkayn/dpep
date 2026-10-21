@@ -2,8 +2,12 @@
 # (none for the first), runs its steps in order, then stops it. A finished step leaves a marker, so a
 # rerun resumes after the last one. The steps are described in OUTLINE.md (configs/, stages.yaml).
 # The census runs before the first cells too: it checks kernel_classes.yaml on real kernels (PF6, PF8)
-# before a cells step reduces its traces with it.
+# before a cells step reduces its traces with it. Loads 3 and 4, which no bring-up started, are launched
+# and read back right after the hardware checks (user, 2026-10-21), so a launch problem shows within the
+# first hour rather than after the controlled stages.
 - {load: null,            steps: [hardware_checks]}
+- {load: baseline,        steps: [readback]}
+- {load: prefill_delayer, steps: [readback]}
 - {load: large_chunk,     steps: [readback, census, cells]}
 - {load: sarathi,         steps: [readback, routing_check, census, cells, overhead_check, peak_memory,
                                   fit, ceiling_probe]}
