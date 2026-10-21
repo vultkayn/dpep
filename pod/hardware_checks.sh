@@ -54,10 +54,13 @@ print(get_config_file_name(model.num_experts // int(sys.argv[2]), model.moe_inte
 mkdir -p "$MOE_CONFIG_DIR/configs/$TRITON_DIR"
 if [ ! -f "$MOE_CONFIG_DIR/configs/$TRITON_DIR/$CONFIG_NAME" ]; then
     TUNING_DIR=$(mktemp -d)
+    # The platform's grid, less the configs that cannot fit the GPU's shared memory (client/moe_tuning.py).
+    (cd "$REPOSITORY" && "$PYTHON" -m client.moe_tuning "$CONFIGS" "$PLATFORM" "$TUNING_DIR/search_space.json")
+    cp "$TUNING_DIR/search_space.json" "$RUN_DIR/pf3_search_space.json"
     # shellcheck disable=SC2046
     (cd "$TUNING_DIR" && "$PYTHON" "$(config pod tuning_script)" --model "$MODEL" --tp-size "$TP_SIZE" \
-        --ep-size "$EP_SIZE" --tune --batch-sizes $(config "platform_$PLATFORM" moe_tuning_batch_sizes)) \
-        > "$RUN_DIR/pf3_tuning.log" 2>&1
+        --ep-size "$EP_SIZE" --tune --batch-sizes $(config "platform_$PLATFORM" moe_tuning_batch_sizes) \
+        --search-space-file search_space.json) > "$RUN_DIR/pf3_tuning.log" 2>&1
     mv "$TUNING_DIR/$CONFIG_NAME" "$MOE_CONFIG_DIR/configs/$TRITON_DIR/"
 fi
 cp "$MOE_CONFIG_DIR/configs/$TRITON_DIR/$CONFIG_NAME" "$RUN_DIR/"   # the config the engine will load

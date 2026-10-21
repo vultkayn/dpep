@@ -38,6 +38,7 @@ Three facts shape the whole outline:
 | `client/preflight.py` | PF1, PF2 and PF4-PF8 checks | 9 | 100 (B6: 252, 171 of code) |
 | `client/run_stages.py` | the ordered stages of one platform, resumable; the replay's sampled windows (B6) | 6.1, 6.4 | 100 (B6: 390, 269 of code) |
 | `client/moe_scan.py` | the MoE staircase: one rank's expert compute over Σ, one GPU | 6.5 | 50 (B6: 91, 61 of code) |
+| `client/moe_tuning.py` | PF3's search space: the platform's grid less the configs that overflow shared memory | 9 | 2026-10-21: 48, 27 of code |
 | `analysis/join.py` | step log rows → one row per cluster iteration | 7.1 | 60 (B5: 86, 52 of code) |
 | `analysis/traces.py` | kernel classes, worker cost, MoE phase, wait and transfer | 6.5, 7.2 | 200 (B5: 174, 98 of code) |
 | `analysis/fit.py` | the simulator's constants, residuals, hold-outs, transfer law, MoE staircase | 6.5 | 160 (B5: 289, 177 of code) |
@@ -920,7 +921,8 @@ into the image's build; the bootstrap keeps the per-boot work.*
   running pod's checkouts, fast-forward only, refused while `client.run_stages` runs.
 - **`hardware_checks.sh`**: PF1 topology dump, PF2 nccl-tests sweep
   (sizes from `preflight.yaml`), PF3 MoE tuning with SGLang's tuning
-  script, then `python -m client.moe_scan`, all into the run directory.
+  script over `python -m client.moe_tuning`'s search space (the platform's `moe_tuning_search_space`
+  less what overflows shared memory), then `python -m client.moe_scan`, all into the run directory.
 - **`stages.sh`**: starts `python -m client.run_stages --platform <name>`
   in a tmux session and writes an EXIT line with the status.
 

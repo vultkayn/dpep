@@ -17,7 +17,11 @@ server_flags:                   # overrides of engine.yaml's server_flags: two r
   max_running_requests: 256
 stages_file: stages_bringup.yaml
 cells_file: cells_bringup.yaml
-moe_tuning_batch_sizes: [64, 512, 2048]   # three sizes: the tuning path, not P1's configs (estimate: ~5 min)
+moe_tuning_batch_sizes: [64, 512, 2048]   # three sizes: the tuning path, not P1's configs (estimate: ~10 min,
+                                          # at the 1.2-2.9 s per config of the A100 bring-up's full grid)
+moe_tuning_search_space:        # a small grid of 192 configs, the tuning path (client/moe_tuning.py)
+  {num_stages: [2, 3, 4], BLOCK_SIZE_M: [16, 32, 64, 128], BLOCK_SIZE_K: [64, 128], BLOCK_SIZE_N: [64, 128],
+   num_warps: [4, 8], GROUP_SIZE_M: [1, 16]}
 requests_per_run: 40            # one short replay: its path, not a measurement
 replay_rates: [nominal]         # names from replay.yaml rate_fractions
 probe_requests_in_system: 24    # about twice what the pool holds: ~6 resident per rank x 2 ranks x 2 (estimate)

@@ -738,7 +738,7 @@ on the pod (§7.4, D17): a ~30-forward window every ~2 min.
 |---|---|
 | boot, bootstrap; the first boot also downloads the weights (61 GB, ~10 min) and fills the caches | 20 min first, ~5 min after |
 | PF1-PF8 incl. nccl-tests | 15 min |
-| MoE Triton tuning, E=32 N=768, one GPU per batch-size slice (D7) | 20-30 min |
+| MoE Triton tuning, E=32 N=768, one GPU per batch-size slice (D7) | 20-30 min *(2026-10-21: 1336 configs at 1.2-2.9 s each on A100, 30-60 min for the first batch size per GPU; later ones to be measured)* |
 | MoE staircase scan, one GPU, 544 values of Σ (§6.5, D16) | ~2 min *(estimate)* |
 | load 2: engine load + graph capture, cell L and I-split's C = 2040 points (8 configurations, ~430 group iterations) | 15 min |
 | load 1: engine load + graph capture | 5 min |
@@ -1008,7 +1008,10 @@ next replay's forwards do not open it.
   reduce_scatter on 4 GPUs at 4 KiB × {1 … 16384} tokens. Fit
   `t = a + bytes / B`.
 - **PF3 MoE config:** tune or confirm the `E=32,N=768` Triton config
-  (D7); log which file the engine loads. Then the MoE staircase scan
+  (D7); log which file the engine loads. The search space is the platform's grid (SGLang's 1920
+  configs on P1 and P2) less the configs whose tiles cannot fit the GPU's shared memory: Triton
+  compiles each before refusing it at launch, at 1.2-2.9 s a config on the A100 bring-up
+  (`client/moe_tuning.py`, 2026-10-21; 1336 left on A100). Then the MoE staircase scan
   with that config, on one GPU (§6.5, D16).
 - **PF4 boot readback:** attn-dp/ep/tp sizes, a2a backend, attention
   backend, KV pool per rank (`KV Cache is allocated … #tokens`), max
