@@ -45,7 +45,10 @@ Three facts shape the whole outline:
 | `analysis/compare.py` | simulator runs and real metrics, side by side (C3) | 6.3 | 110 (B5: 148, 82 of code) |
 | `analysis/to_sim_trace.py` | real runs in the simulator's trace schema | 7.4 | 120 (B5: 138, 93 of code; B6: 173, 113 of code) |
 | **Python** | | | **~1,720** |
-| `pod/bootstrap.sh` | stock image → ready pod; caches on the volume | 6.1 | 80 (B6: 88, 65 of code) |
+| `pod/Dockerfile` | the image: SGLang by digest, ray, nccl-tests, the checkouts (2026-10-21) | 6.1 | 40 (52, 36 of code) |
+| `pod/entrypoint.sh` | the image's command: bootstrap, stages, the pod held open (2026-10-21) | 6.1 | 15 (19, 13 of code) |
+| `pod/bootstrap.sh` | every boot: caches on the volume, sshd, the weights | 6.1 | 80 (B6: 88, 65 of code; 2026-10-21: 73, 52 of code) |
+| `pod/deploy.sh` | dev box: build the image, move a running pod forward (2026-10-21) | 6.1 | 50 (61, 50 of code) |
 | `pod/hardware_checks.sh` | PF1 topology, PF2 nccl-tests, PF3 MoE tuning | 9 | 60 (B6: 67, 52 of code) |
 | `pod/stages.sh` | tmux wrapper around `run_stages`, EXIT lines | 6.4 | 40 (B6: 18, 12 of code) |
 | **Shell** | | | **~180** |
@@ -362,7 +365,7 @@ tokens (PLAN §4).
 
 ## ivsg/: the SGLang plugins
 
-Installed into the image's Python by `pod/bootstrap.sh`. The package
+Installed editable into the image's Python by `pod/Dockerfile`. The package
 declares `[project.entry-points."sglang.srt.plugins"] ivsg =
 "ivsg:register_hooks"`, and `server_env` sets `SGLANG_PLUGINS: ivsg`.
 Every log is JSONL under `IVSG_LOG_DIR`, the engine load's log
@@ -898,10 +901,23 @@ which leaves everything else alone); torch loads the pip NCCL 2.30.7, the system
 nccl-tests links against the pip one and runs with it on LD_LIBRARY_PATH, its version checked; the tuned
 config is moved to `<moe_config_dir>/configs/triton_<version>/` under the name the engine looks up.*
 
-- **`bootstrap.sh`**: on the stock image, checks the SGLang version,
-  links every cache to `/workspace/cache/<gpu_arch>/`, installs `ivsg`
-  and the client's dependencies, builds nccl-tests if missing, starts
-  sshd, and logs `du` of every cache.
+*2026-10-21 (user, D11 revised): the study's own image replaces the stock image plus a bootstrap from the
+volume; `pod/README.md` is the operator's page. The version check, the installs and the nccl-tests build move
+into the image's build; the bootstrap keeps the per-boot work.*
+
+- **`Dockerfile`**: `FROM lmsysorg/sglang@<digest>` (engine.yaml, passed by deploy.sh); ray under the
+  image's pins and nccl-tests for `nccl_tests_compute_capabilities`, both from `pod.yaml`; the two
+  checkouts, one-commit clones, at `repository` and `simulator_checkout`; `ivsg` installed editable. The
+  build fails on another SGLang version or commit, or a missing entry point.
+- **`entrypoint.sh`**: `PLATFORM` and `STAGE` (`stages` | `none`) from the pod's template; bootstrap,
+  then `stages.sh` if asked, then `sleep infinity` whatever happened (RunPod restarts an exited container).
+- **`bootstrap.sh`**: every boot. Links every cache to `/workspace/cache/<gpu_arch>/`; starts sshd before
+  the weights, with `PUBLIC_KEY`, host keys kept on the volume, and the boot's environment in
+  `~/.ssh/environment` (the image's `.bashrc` returns early when not interactive), without PAM; downloads
+  the weights once; logs `du` of every cache.
+- **`deploy.sh`**: on the dev box. `image <simulator_checkout>` builds `<image_name>:<commit>-<simulator
+  commit>` from the two HEADs; `update <simulator_checkout> <ip> <port>` fetches git bundles into a
+  running pod's checkouts, fast-forward only, refused while `client.run_stages` runs.
 - **`hardware_checks.sh`**: PF1 topology dump, PF2 nccl-tests sweep
   (sizes from `preflight.yaml`), PF3 MoE tuning with SGLang's tuning
   script, then `python -m client.moe_scan`, all into the run directory.

@@ -45,7 +45,7 @@ replaced by a measurement; *(assumed)* = not checked yet.
 | | |
 |---|---|
 | SGLang | tag **`v0.5.22`**, commit **`baa9befa381511cd4d56f83980951e5a45fffc6d`** (2026-10-13, cut on the `release/v0.5.22` branch, so not in `~/sglang` main's history). Source tree read for this plan: `~/sglang-v0.5.22`, a git worktree of `~/sglang` detached at the tag |
-| Image | `lmsysorg/sglang:v0.5.22` (= `v0.5.22-cu130`, CUDA 13.0, needs driver ≥ 580), pulled by digest: index `sha256:e3a4f06001a29542fc4a8638536d9ffc5eb9c9942b08603c09b19a56eae4a1ae`, amd64 `sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e` |
+| Image | the study's own, built on `lmsysorg/sglang:v0.5.22` (`pod/Dockerfile`, D11 revised 2026-10-21). The base, `v0.5.22-cu130` (CUDA 13.0, needs driver ≥ 580), pulled by digest: index `sha256:e3a4f06001a29542fc4a8638536d9ffc5eb9c9942b08603c09b19a56eae4a1ae`, amd64 `sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e` |
 | Model | `Qwen/Qwen3-30B-A3B-Instruct-2507`; the HF revision is recorded at fetch |
 | Simulator | thunderagent-replay commit, recorded per run (`34c1868` when this plan was written, before the `sglang_total_tokens` change) |
 
@@ -494,7 +494,10 @@ work. The caches:
 - `SGLANG_MOE_CONFIG_DIR`: the tuned `E=32,N=768` JSON, the costliest
   artefact (D7).
 - `HF_HOME`: the weights.
-- The nccl-tests binaries in `/workspace/bin/<arch>`.
+- sshd's host keys, so that every pod on the volume has one fingerprint.
+
+nccl-tests is built into the image (`/opt/nccl-tests`, for sm_80 and sm_120), with ray and the two checkouts
+(D11 revised).
 
 After the first boot the bootstrap logs `du` of each directory, and of
 anything new under `~/.cache`, so an unlinked cache shows up instead of
@@ -1083,7 +1086,10 @@ values.
     replay.py        §6.3 open-loop client, and the closed-loop ceiling probe
     inject.py        §6.2 populations and injections
   pod/
-    bootstrap.sh     on the stock image: sshd, pip install ivsg, nccl-tests, env pins
+    Dockerfile       the image: SGLang by digest, ray, nccl-tests, the two checkouts (D11)
+    entrypoint.sh    the image's command: bootstrap, the stages if asked, the pod held open
+    bootstrap.sh     every boot: caches on the volume, sshd, the weights
+    deploy.sh        dev box: build the image; move a running pod's checkouts forward
     stages.sh        pf / tune / controlled / prof / ceiling / replay, tmux + EXIT lines
   analysis/
     join.py          cross-rank iteration table
@@ -1205,7 +1211,12 @@ values.
     the bootstrap up to the weights. Ray, which the tuning script imports,
     is not in the image; the bootstrap installs it under the image's own
     pins.
-- **B7** P1, then P2.
+- **Deployment** (user, 2026-10-21; D11 revised): `pod/Dockerfile`, `pod/entrypoint.sh`, `pod/deploy.sh`,
+  `pod/README.md`; the bootstrap keeps only the per-boot work. The stock image left a first pod no way
+  to get the code onto the volume, and its start command ran the bootstrap from there. Checked locally
+  without a GPU: the build, the test suite in the image, a boot with a faked weight snapshot, the ssh
+  sessions' environment, `deploy.sh update` and its refusal.
+- **B7** the 2-GPU bring-up, then P1, then P2 (`pod/README.md`).
 
 The local RTX 4060 (driver 560) cannot run the CUDA 13.0 image, so the
 first engine contact is the bring-up pod.
@@ -1266,10 +1277,14 @@ first engine contact is the bring-up pod.
 - **D10 token content: DECIDED** (user, 2026-10-19). Random distinct ids
   everywhere. With balanced routing, contents change neither attention
   time nor the MoE load.
-- **D11 images: DECIDED** (user, 2026-10-19). The stock
-  `lmsysorg/sglang:v0.5.22`, pulled by digest, plus a bootstrap from the
-  volume; no image to build. The SGLang commit and both digests are
-  pinned at the top of this plan.
+- **D11 images: DECIDED** (user, 2026-10-19), **REVISED** (user,
+  2026-10-21). The study's own image (`pod/Dockerfile`), built on the stock
+  `lmsysorg/sglang:v0.5.22` pulled by digest: ray, nccl-tests and the two
+  checkouts, as one-commit clones, baked in. Public on Docker Hub, pushed
+  by the user; `pod/deploy.sh update` moves a running pod forward without a
+  rebuild. Was: the stock image plus a bootstrap from the volume, which
+  gave a first pod no way to get the code there. The SGLang commit and
+  both digests are pinned at the top of this plan.
 - **D12 routing override: DECIDED** (user, 2026-10-19).
   `SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1`: exact per-rank balance. A
   natural-routing replay at the nominal rate (+1 load) stays optional.

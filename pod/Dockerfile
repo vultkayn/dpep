@@ -1,3 +1,5 @@
+# check=skip=InvalidDefaultArgInFrom
+# (SGLANG_IMAGE has no default on purpose: configs/engine.yaml holds the digest, deploy.sh passes it.)
 # The study's image (PLAN §6.1, D11 revised 2026-10-21): SGLang v0.5.22 pinned by digest, what it lacks, and the
 # two checkouts the pod runs. Each checkout is a one-commit clone: `git describe` names the code of every run, and
 # no history ships in the image, which is public. Built by `bash pod/deploy.sh image <simulator_checkout>` from a
@@ -15,7 +17,7 @@ COPY interference-validation/configs/pod.yaml /tmp/pod.yaml
 RUN config() { python3 -c 'import sys, yaml; value = yaml.safe_load(open("/tmp/pod.yaml"))[sys.argv[1]]; \
 print(" ".join(map(str, value)) if isinstance(value, list) else value)' "$1"; }; \
     PYTHON=$(config python); \
-    uv pip install --python "$PYTHON" -c "$(config constraints_file)" $(config extra_packages); \
+    uv pip install --no-cache --python "$PYTHON" -c "$(config constraints_file)" $(config extra_packages); \
     NCCL_PACKAGE=$("$PYTHON" -c 'import nvidia.nccl; print(nvidia.nccl.__path__[0])'); \
     BUILD=$(mktemp -d); \
     git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$(config nccl_tests_tag)" \
@@ -38,7 +40,7 @@ COPY interference-validation ${REPOSITORY}
 COPY thunderagent-replay ${SIMULATOR_CHECKOUT}
 RUN PYTHON=$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["python"])' \
         "$REPOSITORY/configs/pod.yaml"); \
-    uv pip install --python "$PYTHON" --no-deps -e "$REPOSITORY"; \
+    uv pip install --no-cache --python "$PYTHON" --no-deps -e "$REPOSITORY"; \
     "$PYTHON" -c 'import os, sys, yaml, sglang; from importlib.metadata import entry_points; \
 engine = yaml.safe_load(open(sys.argv[1])); \
 assert sglang.__version__ == engine["sglang_version"], sglang.__version__; \
