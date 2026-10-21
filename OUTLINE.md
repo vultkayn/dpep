@@ -797,6 +797,14 @@ simulated ceiling and real metrics; the ceiling's needs scipy, the trace's visua
   batches), and keeps the pairs law and its hold-outs in the report. Config: `preflight.yaml`
   `attention_waves.ctas_per_sm_candidates: [1, 2]`. Tests (~60): the wave terms (uniform CTAs reduce to
   waves; decodes ride in the tail-wave slack), recovery of the wave constants, the cost file round trip.*
+- *Wave attention, second commit (2026-10-21, the bring-up's replay): FlashInfer splits the paged kernel's
+  walks when work is little (a request's small last chunk; 96-130 % over-predicted without it).
+  `CostModel` gains `attn_split_tiles` (planner_ctas_per_sm x SMs / KV heads; 0: no split) and
+  `attn_min_kv_chunk`; `prefix_tiles_and_walks`, `kv_chunk_tokens` (scheduler.cuh's binary search),
+  `prefix_ctas` and `wave_walk` (CTA classes longest first into waves, the two-class rule as its special
+  case) build `wave_attention_terms`. `fit_wave_attention(iterations, geometry, attention_waves)` takes
+  `preflight.yaml` `attention_waves` (`planner_ctas_per_sm: 2`, `min_kv_chunk_tokens: 128`);
+  `wave_law_describes` checks the paged grid against the law's split.*
 - *`ceiling.py`: `probe_completion_times_s(path)` reads a probe's records; Student's t comes from scipy.*
 - *`compare.py`: `simulated_ceiling(simulator_args, cost_file)` takes the workload's arguments with the
   rest and fails if the run did not saturate; `real_metrics(client_records, start_ns, trace, warmup,

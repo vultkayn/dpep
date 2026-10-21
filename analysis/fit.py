@@ -145,45 +145,54 @@ def attention_geometry(iterations: list[dict]) -> dict:
     return {"attn_kv_heads": kv_heads.pop(), "attn_sms": sms.pop(), "attn_tile_tokens": tile_tokens[0]}
 
 
-def wave_law_describes(row: dict, cost: dict, geometry: dict) -> bool:
-    """Whether the wave law describes a rank's paged prefill kernel (traces.py's prefill_attention): FlashInfer
-    did not split its KV (one CTA per tile, its grid's x the chunk tiles plus the decodes; with little work
-    it splits the walks, FlashInfer's PrefillBinarySearchKVChunkSize), and a chunk's cached prefix
-    is its longest walk (decode CTAs that outwalk the chunks share SMs in pairs, twice as slow)."""
+def wave_law_describes(row: dict, cost: dict, costs: simulator.CostModel) -> bool:
+    """Whether the wave law (costs) describes a rank's paged prefill kernel (traces.py's prefill_attention):
+    its grid's x is the CTAs per KV head the law's KV split gives (CostModel.kv_chunk_tokens), and a chunk
+    leads its walk; decode CTAs that outwalk the chunks share SMs in pairs, twice as slow, which the
+    waves do not see."""
     chunks, decode_kv_tokens = logged_attention_inputs(row)
-    tiles = sum(math.ceil(tokens / geometry["attn_tile_tokens"]) for tokens, _ in chunks) + len(decode_kv_tokens)
-    return (cost["prefill_attention"]["paged"]["grid"][0] == tiles
-            and max(prefix for _, prefix in chunks) >= max(decode_kv_tokens, default=0))
+    tiles_and_walks = costs.prefix_tiles_and_walks(chunks, decode_kv_tokens)
+    chunk_tokens = costs.kv_chunk_tokens(tiles_and_walks)
+    ctas_per_kv_head = sum(tiles * math.ceil(max(walk, 1) / chunk_tokens) for tiles, walk in tiles_and_walks)
+    return (cost["prefill_attention"]["paged"]["grid"][0] == ctas_per_kv_head
+            and min(max(prefix for _, prefix in chunks), chunk_tokens)
+            >= min(max(decode_kv_tokens, default=0), chunk_tokens))
 
 
-def fit_wave_attention(iterations: list[dict], geometry: dict, ctas_per_sm_candidates: list[int]) -> dict:
+def fit_wave_attention(iterations: list[dict], geometry: dict, attention_waves: dict) -> dict:
     """beta_wave, alpha_wave and omega_wave (ms) from the chunk rank's two prefill kernels in the chunk
     law's iterations (traces.py's prefill_attention ms) against CostModel.wave_attention_terms of its
     logged batch: paged = beta_wave · prefix walk + omega_wave · prefix waves, ragged = alpha_wave ·
     new-token walk + omega_wave · new waves, one median per configuration and kernel, fitted jointly.
-    The paged kernel's points are those the model describes (wave_law_describes). attn_wave_slots is
-    attn_sms x the candidate (CTAs sharing an SM's throughput) whose fit has the least root-mean-square
-    relative error. Returns the geometry, attn_wave_slots, the three constants and the medians'
-    relative residuals (wave_residuals)."""
+    The paged kernel's points are those the law describes (wave_law_describes).
+
+    geometry: attention_geometry's. attention_waves: preflight.yaml's; attn_wave_slots is attn_sms x
+        the ctas_per_sm_candidates entry (CTAs sharing an SM's throughput) whose fit has the least
+        root-mean-square relative error, attn_split_tiles FlashInfer's planner_ctas_per_sm x attn_sms /
+        attn_kv_heads, attn_min_kv_chunk its min_kv_chunk_tokens.
+    Returns the wave model's CostModel fields and the medians' relative residuals (wave_residuals).
+    """
+    structure = {"attn_tile_tokens": geometry["attn_tile_tokens"], "attn_kv_heads": geometry["attn_kv_heads"],
+                 "attn_split_tiles": attention_waves["planner_ctas_per_sm"] * geometry["attn_sms"] // geometry["attn_kv_heads"],
+                 "attn_min_kv_chunk": attention_waves["min_kv_chunk_tokens"]}
+
     def fit_with_slots(ctas_per_sm: int) -> tuple:
-        costs = simulator.CostModel(attn_tile_tokens=geometry["attn_tile_tokens"], attn_kv_heads=geometry["attn_kv_heads"],
-                                    attn_wave_slots=geometry["attn_sms"] * ctas_per_sm)
+        costs = simulator.CostModel(**structure, attn_wave_slots=geometry["attn_sms"] * ctas_per_sm)
         points = []
         for iteration, row, cost in chunk_rank_points(iterations):
             prefix_walk, new_walk, prefix_waves, new_waves = costs.wave_attention_terms(*logged_attention_inputs(row))
             for kind, walks, waves in (("paged", (prefix_walk, 0), prefix_waves), ("ragged", (0, new_walk), new_waves)):
-                if kind in cost["prefill_attention"] and (kind == "ragged" or wave_law_describes(row, cost, geometry)):
+                if kind in cost["prefill_attention"] and (kind == "ragged" or wave_law_describes(row, cost, costs)):
                     points.append({"key": (iteration["cell"], iteration["config_index"], kind), "prefix_walk": walks[0],
                                    "new_walk": walks[1], "waves": waves, "ms": cost["prefill_attention"][kind]["ms"]})
         prefix_walk, new_walk, waves, kernel_ms = fit_costs.medians(
             points, lambda p: p["key"], ("prefix_walk", "new_walk", "waves", "ms")).T
         return fit_costs.fit(numpy.column_stack([prefix_walk, new_walk, waves]), kernel_ms)
     rms_error = lambda ctas_per_sm: math.sqrt(numpy.mean(fit_with_slots(ctas_per_sm)[1] ** 2))
-    ctas_per_sm = min(ctas_per_sm_candidates, key=rms_error)
+    ctas_per_sm = min(attention_waves["ctas_per_sm_candidates"], key=rms_error)
     (beta_wave, alpha_wave, omega_wave), residuals = fit_with_slots(ctas_per_sm)
-    return {"attn_tile_tokens": geometry["attn_tile_tokens"], "attn_kv_heads": geometry["attn_kv_heads"],
-            "attn_wave_slots": geometry["attn_sms"] * ctas_per_sm, "beta_wave": beta_wave, "alpha_wave": alpha_wave,
-            "omega_wave": omega_wave, "wave_residuals": residuals.tolist()}
+    return {**structure, "attn_wave_slots": geometry["attn_sms"] * ctas_per_sm, "beta_wave": beta_wave,
+            "alpha_wave": alpha_wave, "omega_wave": omega_wave, "wave_residuals": residuals.tolist()}
 
 
 def fit_wave_chunk_law(iterations: list[dict], latency: float) -> dict:
@@ -377,13 +386,13 @@ def write_cost_file(path: Path, constants: dict, kv_pool_tokens: int) -> None:
 
 
 def fit_platform(cell_run_dirs: list[Path], moe_scan_path: Path, width_candidates: range,
-                 ctas_per_sm_candidates: list[int], kv_pool_tokens: int, cost_file_path: Path) -> dict:
+                 attention_waves: dict, kv_pool_tokens: int, cost_file_path: Path) -> dict:
     """Every law of PLAN §6.5 for one platform, from the controlled cells of its engine loads.
 
     cell_run_dirs: the run directories of the loads that ran cells (large_chunk, sarathi).
     moe_scan_path, width_candidates: fit_moe_scan's (preflight.yaml's staircase_width_candidates as a
         range).
-    ctas_per_sm_candidates: fit_wave_attention's (preflight.yaml's attention_waves).
+    attention_waves: fit_wave_attention's (preflight.yaml's).
     kv_pool_tokens: the platform's KV pool per rank (D6), the cost file's memory_capacity.
     cost_file_path: where to write the cost file; the report (every fitted value, residuals, the MoE
         law's engine check, coupling terms, hold-out errors, and the pairs law of attention with its
@@ -397,7 +406,7 @@ def fit_platform(cell_run_dirs: list[Path], moe_scan_path: Path, width_candidate
     iterations = [iteration for run_dir in cell_run_dirs for iteration in cell_iterations(run_dir)]
     n_workers = len(iterations[0]["ranks"])
     decode_law = fit_decode_law(iterations)
-    wave_attention = fit_wave_attention(iterations, attention_geometry(iterations), ctas_per_sm_candidates)
+    wave_attention = fit_wave_attention(iterations, attention_geometry(iterations), attention_waves)
     wave_chunk_law = fit_wave_chunk_law(iterations, decode_law["latency"])
     moe_law = fit_moe_scan(moe_scan_path, width_candidates)
     transfer_law = fit_transfer_law(iterations)

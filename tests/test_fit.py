@@ -21,6 +21,7 @@ TRANSFER = {"intercept": 1.0, "per_token": 0.002}                 # the transfer
 N_RANKS = 4
 GEOMETRY = {"attn_tile_tokens": 16, "attn_kv_heads": 4, "attn_sms": 108}   # A100, Qwen3-30B-A3B (bring-up traces)
 WAVE = {"beta_wave": 3.4e-5, "alpha_wave": 1.6e-5, "omega_wave": 0.01, "gamma": 0.012}   # ms
+ATTENTION_WAVES = {"ctas_per_sm_candidates": [1, 2], "planner_ctas_per_sm": 2, "min_kv_chunk_tokens": 128}
 
 
 def rank_row(decodes: int, context_tokens: int, chunk: tuple[int, int] | None = None,
@@ -176,15 +177,19 @@ class FitTest(unittest.TestCase):
         self.assertAlmostEqual(system.cost.beta_decode, TRUE["beta_decode"])
 
 
-def wave_costs(ctas_per_sm: int = 1, **constants) -> simulator.CostModel:
-    """The wave model of GEOMETRY with ctas_per_sm CTAs per SM's throughput, and constants."""
+def wave_costs(split: bool = True, **constants) -> simulator.CostModel:
+    """The wave model of GEOMETRY, one CTA per SM's throughput, with FlashInfer's KV split (ATTENTION_WAVES)
+    or without, and constants."""
+    split_tiles = ATTENTION_WAVES["planner_ctas_per_sm"] * GEOMETRY["attn_sms"] // GEOMETRY["attn_kv_heads"] if split else 0
     return simulator.CostModel(attn_tile_tokens=GEOMETRY["attn_tile_tokens"], attn_kv_heads=GEOMETRY["attn_kv_heads"],
-                               attn_wave_slots=GEOMETRY["attn_sms"] * ctas_per_sm, **constants)
+                               attn_wave_slots=GEOMETRY["attn_sms"], attn_split_tiles=split_tiles,
+                               attn_min_kv_chunk=ATTENTION_WAVES["min_kv_chunk_tokens"], **constants)
 
 
 def wave_iterations() -> list[dict]:
     """The chunk law's cells, one traced iteration each, the chunk rank's prefill kernels and worker cost
-    by the true wave law (WAVE, TRUE's latency and latency_prefill), the kernels' grids FlashInfer's."""
+    by the true wave law (WAVE, TRUE's latency and latency_prefill), the kernels' grids FlashInfer's (the
+    paged one split as the law splits it)."""
     costs, iterations = wave_costs(), []
     chunk_cells = [("I", "eager", 8, [(0, 128), (0, 504), (32768, 128), (32768, 504), (131072, 504)]),
                    ("I-alone", "eager", 0, [(0, 504), (32768, 504)]),
@@ -193,11 +198,14 @@ def wave_iterations() -> list[dict]:
         for index, (history, tokens) in enumerate(chunks):
             row = rank_row(decodes, 16384, (history, tokens), graph_mode, "SUM_LEN")
             prefix_walk, new_walk, prefix_waves, new_waves = costs.wave_attention_terms(*fit.logged_attention_inputs(row))
-            grid = [math.ceil(tokens / GEOMETRY["attn_tile_tokens"]) + decodes, 1, GEOMETRY["attn_kv_heads"]]
-            launch = {"grid": grid, "blocks_per_sm": math.prod(grid) / GEOMETRY["attn_sms"]}
-            kernels = {"ragged": {**launch, "ms": WAVE["alpha_wave"] * new_walk + WAVE["omega_wave"] * new_waves}}
+            launch = lambda grid_x: {"grid": [grid_x, 1, GEOMETRY["attn_kv_heads"]],
+                                     "blocks_per_sm": grid_x * GEOMETRY["attn_kv_heads"] / GEOMETRY["attn_sms"]}
+            tiles = math.ceil(tokens / GEOMETRY["attn_tile_tokens"]) + decodes
+            kernels = {"ragged": {**launch(tiles), "ms": WAVE["alpha_wave"] * new_walk + WAVE["omega_wave"] * new_waves}}
             if prefix_waves:
-                kernels["paged"] = {**launch, "ms": WAVE["beta_wave"] * prefix_walk + WAVE["omega_wave"] * prefix_waves}
+                paged_ctas = sum(ctas for _, ctas in costs.prefix_ctas(*fit.logged_attention_inputs(row)))
+                kernels["paged"] = {**launch(paged_ctas // GEOMETRY["attn_kv_heads"]),
+                                    "ms": WAVE["beta_wave"] * prefix_walk + WAVE["omega_wave"] * prefix_waves}
             worker_cost = (TRUE["latency"] + TRUE["latency_prefill_by_graph_mode"][graph_mode]
                            + WAVE["gamma"] * row["local_tokens"] + sum(kernel["ms"] for kernel in kernels.values()))
             iterations.append({"cell": cell, "config_index": index, "ranks": [row],
@@ -208,19 +216,29 @@ def wave_iterations() -> list[dict]:
 
 class WaveAttentionTest(unittest.TestCase):
     def test_uniform_ctas_run_in_waves(self):
-        costs = wave_costs()
+        costs = wave_costs(split=False)
         # 504 tokens: 32 tiles x 4 KV heads = 128 CTAs, 2 waves of 108; 4088 tokens: 1024 CTAs, 10 waves.
         self.assertEqual(costs.wave_attention_terms([(504, 32768)], []), (2 * 32768, 2 * 504, 2, 2))
         self.assertEqual(costs.wave_attention_terms([(4088, 32768)], []), (10 * 32768, 10 * 4088, 10, 10))
 
     def test_decodes_ride_in_the_tail_wave_slack(self):
-        costs = wave_costs()
+        costs = wave_costs(split=False)
         # 8 decodes: 32 CTAs in the 88 free slots of the chunk's second wave; 30 decodes: 120, one more wave.
         self.assertEqual(costs.wave_attention_terms([(504, 32768)], [8192] * 8), (2 * 32768, 2 * 504, 2, 2))
         self.assertEqual(costs.wave_attention_terms([(504, 32768)], [8192] * 30), (2 * 32768 + 8192, 3 * 504, 3, 3))
         # No prefix: the decodes are the longer class, one wave of their 32 CTAs.
         self.assertEqual(costs.wave_attention_terms([(504, 0)], [8192] * 8), (8192, 2 * 504, 1, 2))
         self.assertEqual(costs.wave_attention_terms([(504, 0)], []), (0, 2 * 504, 0, 2))
+
+    def test_little_work_splits_the_walks(self):
+        costs = wave_costs()
+        # 8 tiles of 128 tokens + 8 decodes = 16 per KV head, within 54: the shortest KV chunk keeping
+        # 8 x ⌈32768 / chunk⌉ + 8 x ⌈8255 / chunk⌉ <= 54 is 8192 (48 per KV head, as the bring-up's grid);
+        # 160 CTAs walk 8192 (2 waves), the decodes' 32 remainders of 63 ride in the second.
+        self.assertEqual(costs.kv_chunk_tokens(costs.prefix_tiles_and_walks([(128, 32768)], [8255] * 8)), 8192)
+        self.assertEqual(costs.wave_attention_terms([(128, 32768)], [8255] * 8), (2 * 8192, 128, 2, 1))
+        # Enough work (32 tiles of 504 tokens + 8 decodes): no split.
+        self.assertEqual(costs.wave_attention_terms([(504, 32768)], [8192] * 8), (2 * 32768, 2 * 504, 2, 2))
 
     def test_batch_cost_uses_the_wave_model_for_a_chunk_batch(self):
         costs = wave_costs(**WAVE, alpha=0.02, beta_decode=2e-5)
@@ -233,7 +251,7 @@ class WaveAttentionTest(unittest.TestCase):
         iterations = wave_iterations()
         geometry = fit.attention_geometry(iterations)
         self.assertEqual(geometry, GEOMETRY)
-        wave_law = fit.fit_wave_attention(iterations, geometry, [1, 2])
+        wave_law = fit.fit_wave_attention(iterations, geometry, ATTENTION_WAVES)
         self.assertEqual(wave_law["attn_wave_slots"], GEOMETRY["attn_sms"])
         for name in ("beta_wave", "alpha_wave", "omega_wave"):
             self.assertAlmostEqual(wave_law[name] / WAVE[name], 1, places=6)
