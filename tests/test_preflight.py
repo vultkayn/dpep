@@ -130,7 +130,9 @@ class ReadbackTest(unittest.TestCase):
         rank_state = {"memory_usage": {"token_capacity": PLATFORM["kv_pool_tokens"]},
                       "effective_max_running_requests_per_dp": flags["max_running_requests"] // flags["attn_dp_size"],
                       "env_vars": dict(ENGINE["server_env"])}
-        self.server_info = {**vars(parser.parse_args(self.command[3:])), "version": ENGINE["sglang_version"],
+        passed = vars(parser.parse_args(self.command[3:]))
+        self.server_info = {**passed, "version": ENGINE["sglang_version"],
+                            "chunked_prefill_size": passed["chunked_prefill_size"] // flags["attn_dp_size"],   # per rank
                             "internal_states": [dict(rank_state) for _ in range(flags["attn_dp_size"])]}
         self.server_log = f"Using MoE kernel config from {PLATFORM['moe_config_dir']}/configs/triton_3_8_0/E=32.json.\n"
 

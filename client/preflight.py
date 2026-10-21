@@ -60,7 +60,8 @@ def check_readback(server_info: dict, command: list[str], server_log: str, engin
     server's output so far. engine_config: engine.yaml with the platform's server_flags merged in.
     pin_kv_pool: whether the load runs on the platform's pool.
     Fails on another SGLang version; on a flag of command whose resolved value differs from the one
-    passed (the parser's own option names, so no abbreviation); on a number of attention-DP ranks other
+    passed (the parser's own option names, so no abbreviation), chunked_prefill_size being resolved per
+    attention-DP rank; on a number of attention-DP ranks other
     than attn_dp_size; on a rank whose KV pool is not kv_pool_tokens (pinned pool only: raise
     mem_fraction_static in the platform file), whose running-request cap is not its share of
     max_running_requests, or which lacks one of server_env's variables (SGLANG_EXPOSE_OWN_ENV_VARS,
@@ -75,11 +76,14 @@ def check_readback(server_info: dict, command: list[str], server_log: str, engin
     arguments = command[command.index("sglang.launch_server") + 1:]
     passed = vars(parser.parse_args(arguments))
     passed_dests = sorted({parser._option_string_actions[token].dest for token in arguments if token.startswith("--")})
+    flags = engine_config["server_flags"]
+    expected = dict(passed)
+    if "chunked_prefill_size" in passed_dests:   # resolved per attention-DP rank (arg_groups/parallel_hook.py:309-324)
+        expected["chunked_prefill_size"] = passed["chunked_prefill_size"] // flags["attn_dp_size"]
     failures = [f"SGLang {server_info['version']}, not {engine_config['sglang_version']}"] \
         if server_info["version"] != engine_config["sglang_version"] else []
-    failures += [f"{dest}: passed {passed[dest]!r}, resolved {server_info.get(dest, '<absent>')!r}"
-                 for dest in passed_dests if server_info.get(dest, "<absent>") != passed[dest]]
-    flags = engine_config["server_flags"]
+    failures += [f"{dest}: passed {passed[dest]!r}, resolved {server_info.get(dest, '<absent>')!r}, "
+                 f"not {expected[dest]!r}" for dest in passed_dests if server_info.get(dest, "<absent>") != expected[dest]]
     ranks = server_info["internal_states"]
     if len(ranks) != flags["attn_dp_size"]:
         failures.append(f"{len(ranks)} attention-DP ranks, not {flags['attn_dp_size']}")
