@@ -7,8 +7,8 @@ CONFIGS=$1
 PLATFORM=$2
 RUN_DIR=$3
 REPOSITORY=$(cd "$(dirname "$0")/.." && pwd)
-config() { python3 -c 'import sys, yaml; value = yaml.safe_load(open(sys.argv[1]))[sys.argv[2]]
-print(" ".join(map(str, value)) if isinstance(value, list) else value)' "$CONFIGS/$1.yaml" "$2"; }
+# shellcheck source=pod/config.sh
+source "$REPOSITORY/pod/config.sh"
 PYTHON=$(config pod python)
 MODEL=$(config engine model_path)
 MOE_CONFIG_DIR=$(config "platform_$PLATFORM" moe_config_dir)

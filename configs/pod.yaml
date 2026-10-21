@@ -1,6 +1,8 @@
 # The pod: its image (pod/Dockerfile, PLAN §6.1, D11) and its layout on the network volume. Read by pod/*.sh. The
 # code and the configs live in the image; a change ships as a commit (pod/deploy.sh), not as an edit on the pod.
-# The volume refuses chmod and `sed -i`.
+# The volume refuses chmod and `sed -i`. An environment variable named as a key in upper case supersedes it at
+# run time (pod/config.sh), the template's HF_HOME or RESULTS_DIR say; the image's build (pod/Dockerfile) reads
+# this file as is, so python, the two checkouts, extra_packages and the nccl_tests_* keys are the image's.
 repository: /opt/interference-validation   # this checkout in the image, a one-commit clone
 simulator_checkout: /opt/thunderagent-replay  # thunderagent-replay's, likewise; on PYTHONPATH: client/requests.py and
                                               # analysis/ import its simulator

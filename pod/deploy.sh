@@ -12,8 +12,9 @@ set -euo pipefail
 REPOSITORY=$(cd "$(dirname "$0")/.." && pwd)
 ACTION=$1
 SIMULATOR=$(cd "$2" && pwd)
-config() { python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))[sys.argv[2]])' \
-    "$REPOSITORY/configs/$1.yaml" "$2"; }
+CONFIGS=$REPOSITORY/configs
+# shellcheck source=pod/config.sh
+source "$REPOSITORY/pod/config.sh"
 for CHECKOUT in "$REPOSITORY" "$SIMULATOR"; do
     git -C "$CHECKOUT" diff --quiet HEAD || echo "left out: the uncommitted changes of $CHECKOUT"
     echo "$CHECKOUT: $(git -C "$CHECKOUT" log -1 --format='%h %s')"

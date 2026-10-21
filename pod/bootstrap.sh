@@ -6,8 +6,9 @@
 set -euo pipefail
 REPOSITORY=$(cd "$(dirname "$0")/.." && pwd)
 PLATFORM=$1
-config() { python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))[sys.argv[2]])' \
-    "$REPOSITORY/configs/$1.yaml" "$2"; }
+CONFIGS=$REPOSITORY/configs
+# shellcheck source=pod/config.sh
+source "$REPOSITORY/pod/config.sh"
 PYTHON=$(config pod python)
 CACHE=$(config "platform_$PLATFORM" cache_dir)
 HF_HOME_DIR=$(config pod hf_home)

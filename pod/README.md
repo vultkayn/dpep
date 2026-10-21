@@ -29,7 +29,7 @@ docker push docker.io/<user>/interference-validation:<tag>
 | Network volume | mounted at `/workspace`; ~100 GB *(estimate: 61 GB of weights, the caches of each GPU type, a few GB of results)* |
 | Expose TCP ports | 22 |
 | SSH key | in the RunPod account settings; RunPod passes it as `PUBLIC_KEY`, and the boot refuses to go on without it |
-| Environment | `PLATFORM`: `bringup`, `bringup_a100`, `rtx6000` or `a100`. `STAGE`: `none` (an operator starts the stages) or `stages` (unattended) |
+| Environment | `PLATFORM`: `bringup`, `bringup_a100`, `rtx6000` or `a100`. `STAGE`: `none` (an operator starts the stages) or `stages` (unattended). Optional: any `configs/pod.yaml` key in upper case, which supersedes it (`HF_HOME`, `RESULTS_DIR`; `pod/config.sh`) |
 | Start command | none: the image's command is `pod/entrypoint.sh` |
 
 The bring-up and P1 (both sm_120) can share a volume, which must then be in their datacenter: the weights and JIT
@@ -47,7 +47,7 @@ on a volume takes ~20 min, later ones ~5 min *(estimates, PLAN §6.4)*.
 ```bash
 s() { ssh -p <port> -i ~/.ssh/id_runpod root@<ip> "$@"; }      # zsh: a function, not a variable
 s bash /opt/interference-validation/pod/stages.sh bringup        # with STAGE=none
-s tail -F /workspace/results/bringup/stages.log                  # a rerun resumes after the finished steps
+s tail -F /workspace/results/bringup/stages.log                  # <RESULTS_DIR>/<platform>; a rerun resumes
 s tmux kill-session -t stages-bringup                            # never `pkill -f` over ssh: it matches itself
 ```
 
