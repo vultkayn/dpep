@@ -47,15 +47,17 @@ def true_moe_ms(tokens: int) -> float:
 
 
 def iteration(cell: str, config_index: int, rows: list[dict], injection: tuple[int, int, int] | None = None) -> dict:
-    """A traced cell iteration: costs by the true laws, the step time their sum (no host time)."""
+    """A traced cell iteration: costs by the true laws, the step time and every rank's GPU time their
+    sum (no host time)."""
     gathered = sum(row["padded_tokens"] for row in rows)
     moe_ms = true_moe_ms(gathered)
     transfer_ms = TRANSFER["intercept"] + TRANSFER["per_token"] * gathered
     worker_costs = [true_worker_cost_ms(row) for row in rows]
     injections = [] if injection is None else [{"rank": injection[0], "history_tokens": injection[1],
                                                 "chunk_tokens": injection[2]}]
-    return {"cell": cell, "config_index": config_index, "ranks": rows, "injections": injections,
-            "step_ms": max(worker_costs) + moe_ms + transfer_ms, "profiled": False, "profiler_overhead": False,
+    step_ms = max(worker_costs) + moe_ms + transfer_ms
+    return {"cell": cell, "config_index": config_index, "ranks": [{**row, "gpu_ms": step_ms} for row in rows],
+            "injections": injections, "step_ms": step_ms, "profiled": False, "profiler_overhead": False,
             "costs": {"moe_ms": moe_ms, "transfer_ms": transfer_ms,
                       "ranks": [{"worker_cost_ms": cost, "moe_ms": moe_ms, "transfer_ms": transfer_ms}
                                 for cost in worker_costs]}}
@@ -159,6 +161,7 @@ class FitTest(unittest.TestCase):
                     for flag in ("profiled", "profiled", "profiler_overhead")]
         errors = fit.holdout_errors(holdout, constants)
         self.assertAlmostEqual(errors["D-skew-c0"]["relative_error"], 0, places=9)
+        self.assertAlmostEqual(errors["D-skew-c0"]["step_relative_error"], 0, places=9)
         coupling = fit.coupling_residuals(self.iterations, {**TRUE, **constants})
         self.assertEqual(set(coupling["mixed_batch_non_additivity_ms"]),
                          {"H=0,C=504", "H=32768,C=504", "H=131072,C=504"})
@@ -171,6 +174,18 @@ class FitTest(unittest.TestCase):
         self.assertEqual(system.cost.moe_staircase_width, 256)
         self.assertAlmostEqual(system.cost.moe_per_unpadded_token, MOE["per_unpadded_token"] * N_RANKS)
         self.assertAlmostEqual(system.cost.beta_decode, TRUE["beta_decode"])
+
+    def test_holdouts_are_on_gpu_time(self):
+        # The overlap scheduler hands an iteration's result late or early: its step time moves, its GPU
+        # time does not, and the hold-out is checked on the GPU time.
+        exact = iteration("D-skew", 0, [rank_row(8, 49152)] + [rank_row(8, 16384)] * (N_RANKS - 1))
+        shifted = {**exact, "step_ms": exact["step_ms"] - 20}
+        errors = fit.holdout_errors([shifted], exact_constants())["D-skew-c0"]
+        self.assertAlmostEqual(errors["relative_error"], 0, places=9)
+        self.assertAlmostEqual(errors["step_relative_error"], exact["step_ms"] / shifted["step_ms"] - 1, places=9)
+        without_device_time = {**exact, "forward_ct": 7, "ranks": [{**row, "gpu_ms": None} for row in exact["ranks"]]}
+        with self.assertRaises(AssertionError):
+            fit.holdout_errors([without_device_time], exact_constants())
 
 
 if __name__ == "__main__":

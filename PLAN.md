@@ -881,8 +881,14 @@ records which ran.
   - (c) rank 0's mixed-batch non-additivity: I minus (I-alone + D);
   - (d) MAX_LEN padding in M_i: Σ replaced by W · max.
 - **Hold-out.** D-skew and S are not fitted. The fitted law must predict
-  their step times (target: within 10 %). C3 then tests it at the
-  request level.
+  their step times (target: within 10 %), measured as the iteration's
+  GPU time, the device timer's max over the ranks (decision D, user,
+  2026-10-21); the step time (§7.1) is reported next to it. The laws
+  are fitted on GPU time, and the overlap scheduler shifts ~20 ms of an
+  injection iteration's GPU time into the step before it, its result
+  being handled after the CPU has launched the next forward (A100
+  bring-up: S 135 ms of step time, 155 ms of GPU time). C3 then tests
+  the law at the request level, where the shifts cancel.
 - **Output:** `qwen3_30b_<platform>_4w.yaml` with the simulator's keys,
   plus a residual report per configuration and the coupling terms.
 
@@ -912,7 +918,10 @@ from the previous iteration's result to its own, both the last rank's,
 or from its own launch after an idle period (B5). Not launch to launch:
 the overlap scheduler launches forward k, then waits for the result of
 k − 1 (`scheduler.py:2021-2034`), so the period after launch k is set by
-forward k − 1. Per rank, own work vs waiting comes from the traces.
+forward k − 1. A long launch delays the previous result, so a step can
+also hold part of the next forward's GPU time; the hold-outs therefore
+compare GPU time (§6.5). Per rank, own work vs waiting comes from the
+traces.
 Client-side TBT is the user-visible per-token latency.
 
 ### 7.2 Per-layer attribution from traces

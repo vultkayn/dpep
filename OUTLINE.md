@@ -801,7 +801,8 @@ simulated ceiling and real metrics; the ceiling's needs scipy, the trace's visua
 - *`fit.py`: coupling (d) takes only the MAX_LEN iterations that carry padding (Σ padded_tokens >
   Σ local_tokens); the unpadded ones (the D cells, decode-only iterations) made its median 0 by
   construction. `holdout_errors` takes the plain repeats only (PLAN §6.2): neither `profiled` nor
-  `profiler_overhead`.*
+  `profiler_overhead`. Since 2026-10-21 (decision D) it checks the prediction against the GPU time,
+  `iteration_gpu_ms` (the device timer's max over the ranks), the step time's error reported next to it.*
 - *`join.py`: a `profiler_overhead` flag on the forwards just before and just after each window. SGLang
   starts and stops the profiler (stop, chrome-trace export, barrier) inside `run_batch` of the window's
   first forward and of the one after its last (`scheduler.py:4515`,
@@ -863,7 +864,7 @@ def fit_transfer_law(iterations: list[dict]) -> dict:
 def coupling_residuals(iterations: list[dict], constants: dict) -> dict:
     """The four coupling terms of PLAN §6.5 (a)-(d)."""
 def holdout_errors(iterations: list[dict], constants: dict) -> dict:
-    """Predicted vs measured step time for D-skew, S and I-split."""
+    """Predicted step time vs measured GPU time (and step time) for D-skew, S and I-split."""
 def write_cost_file(path: Path, constants: dict, kv_pool_tokens: int) -> None:
     """Flat YAML with CostModel keys and memory_capacity, as --config reads it."""
 ```

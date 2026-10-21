@@ -248,12 +248,22 @@ def coupling_residuals(iterations: list[dict], constants: dict) -> dict:
             "max_len_padding_moe": median(max_len_moe), "max_len_padding_transfer": median(max_len_transfer)}
 
 
+def iteration_gpu_ms(iteration: dict) -> float:
+    """The iteration's GPU time: the max over its ranks of the device timer's gpu_ms (join.py), in ms.
+    Fails if a rank has none."""
+    gpu_ms = [rank["gpu_ms"] for rank in iteration["ranks"]]
+    assert None not in gpu_ms, f"forward {iteration['forward_ct']} lacks a device time"
+    return max(gpu_ms)
+
+
 def holdout_errors(iterations: list[dict], constants: dict) -> dict:
     """Per hold-out configuration (D-skew, S, I-split, I-split-large; label "<cell>-c<config_index>"),
-    the median measured step time (join.py's, of the plain repeats, PLAN §6.2: neither profiled nor
-    next to a profile window) and the median predicted one (predicted_step_ms), in ms, and their
-    relative error. An injection cell's iterations are those that ran an injection's chunk; D-skew's
-    are all."""
+    over the plain repeats (PLAN §6.2: neither profiled nor next to a profile window): the median
+    predicted step time (predicted_step_ms), the median measured GPU time (iteration_gpu_ms) and step
+    time (join.py's), in ms; relative_error, the prediction's against the GPU time, which the laws
+    are fitted on (decision D), and step_relative_error against the step time, which the overlap
+    scheduler shifts between iterations. An injection cell's iterations are those that ran an
+    injection's chunk; D-skew's are all."""
     costs = cost_model(constants)
     by_config = collections.defaultdict(list)
     for iteration in iterations:
@@ -263,10 +273,12 @@ def holdout_errors(iterations: list[dict], constants: dict) -> dict:
             by_config[f"{iteration['cell']}-c{iteration['config_index']}"].append(iteration)
     errors = {}
     for label, config_iterations in by_config.items():
-        measured_ms = numpy.median([iteration["step_ms"] for iteration in config_iterations])
         predicted_ms = numpy.median([predicted_step_ms(iteration, costs) for iteration in config_iterations])
-        errors[label] = {"measured_ms": measured_ms, "predicted_ms": predicted_ms,
-                         "relative_error": predicted_ms / measured_ms - 1}
+        measured_gpu_ms = numpy.median([iteration_gpu_ms(iteration) for iteration in config_iterations])
+        measured_step_ms = numpy.median([iteration["step_ms"] for iteration in config_iterations])
+        errors[label] = {"predicted_ms": predicted_ms, "measured_gpu_ms": measured_gpu_ms,
+                         "measured_step_ms": measured_step_ms, "relative_error": predicted_ms / measured_gpu_ms - 1,
+                         "step_relative_error": predicted_ms / measured_step_ms - 1}
     return errors
 
 
