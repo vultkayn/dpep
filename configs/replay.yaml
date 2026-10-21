@@ -23,6 +23,9 @@ sampled_windows:            # profile windows during each replay (D17): SGLang w
                             # the scheduler (profiler_manager.py:330-342), so the replay is traced in short samples
   interval_s: 120           # one window every ~2 min (PLAN §7.4)
   iterations: 30            # forwards per window
+  lead_iterations: 8        # a window starts this many forwards past the latest logged: start_profile reaches the
+                            # scheduler ~75-95 ms after it is sent, 4-6 decode steps of 14-23 ms (A100 bring-up)
+  step_log_read_s: 1        # how often the sampler reads the step log while it waits (a few ms of parsing each)
 
 simulated_ceiling_rate_per_ms: 2.0e-3   # about 4x the estimated ceiling (~5e-4 req/ms), so the run saturates
 simulated_ceiling_requests: 1000

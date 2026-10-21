@@ -67,7 +67,8 @@ class SampledWindowsTest(unittest.TestCase):
         read_config = lambda name: yaml.safe_load((CONFIGS / f"{name}.yaml").read_text())
         configs = {"engine": dict(read_config("engine"), server_url=self.fake_engine.start(),
                                   admission_gate_dir=str(gate_dir)),
-                   "replay": dict(read_config("replay"), sampled_windows={"interval_s": 0.1, "iterations": 6}),
+                   "replay": dict(read_config("replay"), sampled_windows={
+                       "interval_s": 0.1, "iterations": 6, "lead_iterations": 4, "step_log_read_s": 0.01}),
                    "cells": dict(read_config("cells"), step_log_poll_s=0.001, engine_wait_timeout_s=10)}
         self.run = run_stages.PlatformRun(configs, CONFIGS, "test", Path(self.directory.name), {})
         self.follower = inject.StepLogFollower(self.run_dir / engine.PLUGIN_LOGS_SUBDIR / "steplog", N_RANKS, 0.001, 10)

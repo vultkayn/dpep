@@ -227,20 +227,24 @@ def choose_rates(run: PlatformRun, stage_index: int, stage: dict, run_dir: Path)
 
 
 async def sample_profile_windows(follower: inject.StepLogFollower, engine_config: dict, sampling: dict,
-                                 lead_iterations: int, traces_dir: Path, run_name: str, windows: list[dict]) -> None:
+                                 traces_dir: Path, run_name: str, windows: list[dict]) -> None:
     """Every sampling['interval_s'] seconds, a profile window of sampling['iterations'] forwards from
-    lead_iterations past the step log's latest (D17): SGLang writes a window's trace synchronously in
-    the scheduler (profiler_manager.py:330-342), so a few short windows keep the replay's timing whole.
-    Each window's profile_window record is appended to windows when it is requested, its
-    last_forward_ct None until it has ended. The start is requested in a thread, since requests are
-    being timed meanwhile. Runs until cancelled."""
+    sampling['lead_iterations'] past the latest logged forward (D17): SGLang writes a window's trace
+    synchronously in the scheduler (profiler_manager.py:330-342), so a few short windows keep the
+    replay's timing whole. The step log is read every sampling['step_log_read_s'] seconds meanwhile: a
+    backlog of interval_s took ~180 ms to parse on the A100 bring-up, a stall of the loop that times the
+    requests, and the start, counted from a stale forward, was past when it reached the engine. Each
+    window's profile_window record is appended to windows when it is requested, its last_forward_ct None
+    until it has ended. The start is requested in a thread, since requests are being timed meanwhile.
+    Runs until cancelled."""
     for window_index in itertools.count():
-        await asyncio.sleep(sampling["interval_s"])
-        follower.read_new_rows()
+        for _ in range(round(sampling["interval_s"] / sampling["step_log_read_s"])):
+            await asyncio.sleep(sampling["step_log_read_s"])
+            follower.read_new_rows()
         profile_id = f"{run_name}-w{window_index}"
+        first_forward_ct = max(follower.logged_forward_cts()) + sampling["lead_iterations"]
         window = {"record": "profile_window", "profile_id": profile_id, "trace_dir": str(traces_dir / profile_id),
-                  "num_steps": sampling["iterations"], "first_forward_ct": follower.latest_forward_ct() + lead_iterations,
-                  "last_forward_ct": None}
+                  "num_steps": sampling["iterations"], "first_forward_ct": first_forward_ct, "last_forward_ct": None}
         windows.append(window)
         await asyncio.to_thread(engine.start_profile, engine_config["server_url"], Path(window["trace_dir"]),
                                 window["first_forward_ct"], window["num_steps"], engine_config["profile_activities"],
@@ -286,8 +290,7 @@ async def replay_with_sampled_windows(run: PlatformRun, run_dir: Path, request_l
                                       cells_config["engine_wait_timeout_s"])
     windows = []
     sampler = asyncio.create_task(sample_profile_windows(
-        follower, engine_config, replay_config["sampled_windows"], cells_config["profile_lead_iterations"],
-        run_dir / engine.TRACES_SUBDIR, run_name, windows))
+        follower, engine_config, replay_config["sampled_windows"], run_dir / engine.TRACES_SUBDIR, run_name, windows))
     measured = client_requests.measured_request_indices(len(request_list), replay_config["warmup_fraction"],
                                                         replay_config["cooldown_fraction"])
     try:

@@ -735,6 +735,10 @@ reduces its windows to trace_costs.jsonl; `fit` is a spawned process that `choos
 redoes in a rerun that lost it; the replay's sampled windows (D17: `sample_profile_windows`,
 `end_profile_windows`, `replay_with_sampled_windows`) live here, since replay.py cannot import inject.py.
 `choose_rates` writes fit/rates.json; there is no separate function.*
+*2026-10-21 (A100 bring-up): `sample_profile_windows` reads the step log every `step_log_read_s` while it
+waits, and counts its own lead (replay.yaml `sampled_windows.lead_iterations`, not the cells') from the
+most advanced rank: parsing a 2-min backlog at once (~180 ms) stalled the replay's loop and made the first
+window's start already past when `start_profile` reached the scheduler.*
 
 ## analysis/
 
