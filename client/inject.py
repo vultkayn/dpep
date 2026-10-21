@@ -27,8 +27,10 @@ with a `record` key, the records of each configuration once it has passed its ch
   last before the population's abort).
 """
 import asyncio
+import collections
 import itertools
 import json
+import statistics
 import time
 from pathlib import Path
 from typing import Callable, Iterator
@@ -37,12 +39,14 @@ import aiohttp
 
 from client import engine
 from client import requests as client_requests
-from client.replay import client_session
+from client.replay import NS_PER_MS, client_session
+
+RECENT_STEPS = 64   # rank 0's latest step rows whose result times StepLogFollower keeps, for median_step_ms
 
 
 class StepLogFollower:
     """An engine load's step log (ivsg.steplog), read as the ranks write it: each rank's latest step
-    row, and the chunks each request ran. A class because the read positions persist from one wait to
+    row, rank 0's latest result times, and the chunks each request ran. A class because the read positions persist from one wait to
     the next, as do the running population and the pending injections, which every wait checks."""
 
     def __init__(self, steplog_dir: Path, n_ranks: int, poll_s: float, timeout_s: float):
@@ -51,6 +55,7 @@ class StepLogFollower:
         self.log_paths = [steplog_dir / f"rank{rank}.jsonl" for rank in range(n_ranks)]
         self.read_offsets = [0] * n_ranks
         self.latest_steps: list[dict | None] = [None] * n_ranks
+        self.recent_result_ns: collections.deque[int] = collections.deque(maxlen=RECENT_STEPS)  # rank 0's
         self.chunks: dict[str, list[dict]] = {}  # rid → {rank, forward_ct, prefix_tokens, chunk_tokens} of each chunk
         self.poll_s = poll_s
         self.timeout_s = timeout_s
@@ -71,6 +76,8 @@ class StepLogFollower:
             for row in map(json.loads, complete_lines.splitlines()):
                 if row["record"] == "step":
                     self.latest_steps[rank] = row
+                    if rank == 0:
+                        self.recent_result_ns.append(row["result_ns"])
                     for chunk in row["chunks"]:
                         self.chunks.setdefault(chunk["rid"], []).append({
                             "rank": rank, "forward_ct": row["forward_ct"], "prefix_tokens": chunk["prefix_tokens"],
@@ -83,6 +90,14 @@ class StepLogFollower:
     def latest_forward_ct(self) -> int:
         """The latest forward every rank has logged (DP attention runs the ranks' forwards in lockstep)."""
         return min(self.logged_forward_cts())
+
+    def median_step_ms(self, n_steps: int) -> float:
+        """The median time between the results of rank 0's latest n_steps + 1 logged forwards, in ms:
+        robust to a chunk iteration or an idle gap among them. Fails before two forwards are logged."""
+        assert n_steps < RECENT_STEPS, (n_steps, RECENT_STEPS)
+        result_ns = list(self.recent_result_ns)[-(n_steps + 1):]
+        assert len(result_ns) > 1, "step log: fewer than two forwards logged"
+        return statistics.median(later - earlier for earlier, later in zip(result_ns, result_ns[1:])) / NS_PER_MS
 
     def decodes_per_rank(self) -> list[int]:
         """The decodes in each rank's latest step row, 0 before its first."""

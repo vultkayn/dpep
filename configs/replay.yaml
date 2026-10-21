@@ -19,12 +19,27 @@ ceiling_probe:              # closed loop on each policy's load, before any repl
   batch_count: 10           # batch means over the window: 30-s batches
   confidence: 0.90          # rates use the lower end of this interval
 
-sampled_windows:            # profile windows during each replay (D17): SGLang writes a window's trace synchronously in
-                            # the scheduler (profiler_manager.py:330-342), so the replay is traced in short samples
-  interval_s: 120           # one window every ~2 min (PLAN §7.4)
-  iterations: 30            # forwards per window
-  lead_iterations: 8        # a window starts this many forwards past the latest logged: start_profile reaches the
-                            # scheduler ~75-95 ms after it is sent, 4-6 decode steps of 14-23 ms (A100 bring-up)
+sampled_windows:            # profile windows during each replay (D17, chunk-triggered since 2026-10-21): SGLang writes a
+                            # window's trace synchronously in the scheduler (profiler_manager.py:330-342), so the replay
+                            # is traced in short samples, each placed to hold a sampled request's first chunk (chunks are
+                            # ~0.3 % of a replay's forwards: 90 of ~35,000 on the A100 bring-up, none in its 6 windows)
+  interval_s: 120           # after each window, the next request to arrive is sampled (PLAN §7.4)
+  iterations: 30            # forwards per window, every policy: its export stalls the scheduler 1.4-2.2 s (A100 bring-up)
+  pre_arrival_iterations: 6 # a busy engine's window opens ~this many forwards before the sampled request arrives. The
+                            # bring-up's Sarathi replay ran a busy arrival's first chunk 3-10 forwards after its send,
+                            # then 1-9 chunk forwards; placed on its 35 arrivals, 6 caught 32 first chunks, 2 caught 31
+  start_delivery_s: 0.1     # start_profile reaches the scheduler 75-95 ms after it is sent (A100 bring-up)
+  lead_margin_iterations: 4 # forwards past the delivery at the median step before a window's first: the overlap
+                            # scheduler launches 1-2 forwards ahead of the step log; 3 kept all 35 placements exact
+  step_estimate_iterations: 16   # the median step over rank 0's latest forwards (robust to a chunk iteration or a gap)
+  idle_request_lead_s: 0.5  # an idle engine runs no forward until the sampled request (none ran with no request in flight
+                            # on the bring-up): its window, from the next forward, is requested this long before
+  chunk_delay_iterations:   # per engine load, forwards a busy engine runs between a request's arrival and its first
+                            # chunk beyond the others' queueing: PrefillDelayer holds a lone rank's prefill
+                            # max_delay_passes - 1 = 29 passes (prefill_delayer.py:333-341, "mixed"), one forward each
+    baseline: 0
+    prefill_delayer: 29
+    sarathi: 0
   step_log_read_s: 1        # how often the sampler reads the step log while it waits (a few ms of parsing each)
 
 simulated_ceiling_rate_per_ms: 2.0e-3   # about 4x the estimated ceiling (~5e-4 req/ms), so the run saturates

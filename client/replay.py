@@ -101,7 +101,8 @@ def write_run_records(output_path: Path, header: dict, records: list[dict]) -> N
 
 
 async def replay_open_loop(server_url: str, request_list: list[dict], measured_indices: range, run_name: str,
-                           token_id_range: tuple[int, int], token_id_seed: int, output_path: Path) -> None:
+                           token_id_range: tuple[int, int], token_id_seed: int, output_path: Path,
+                           replay_started: asyncio.Future) -> None:
     """Send each request of request_list at its arrival_time after the start, whatever the others do
     (open loop); stop as soon as every measured request has completed, cancel the rest and abort what
     the engine still runs.
@@ -111,6 +112,8 @@ async def replay_open_loop(server_url: str, request_list: list[dict], measured_i
     run_name: the rids' prefix, unique per run.
     token_id_range, token_id_seed: random_token_ids'.
     output_path: the run's records (module docstring).
+    replay_started: resolved with (start_ns, the request records) once the clock starts; the records are
+        filled in place as the requests run (run_stages' window sampler reads them).
     Fails if any request fails. Side effect: the engine is left idle, its radix cache holding the run's
     prefixes; flush it before the next run (PLAN §6.3).
     """
@@ -119,6 +122,7 @@ async def replay_open_loop(server_url: str, request_list: list[dict], measured_i
     bodies = [replay_request_body(record, token_id_range, token_id_seed) for record in records]
     async with client_session(server_url) as session:
         start_ns = time.monotonic_ns()
+        replay_started.set_result((start_ns, records))
         due_ns = [start_ns + round(request["arrival_time"] * NS_PER_MS) for request in request_list]
         tasks = [asyncio.create_task(stream_request_at(session, request_due_ns, body, record))
                  for request_due_ns, body, record in zip(due_ns, bodies, records, strict=True)]

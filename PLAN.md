@@ -748,7 +748,8 @@ difference in definition changes. **Both are implemented (B1,
     allowing a prefill and delaying it for up to 29 passes.
 
 **Traces during the replay:** sampled windows, GPU kernels only, reduced
-on the pod (§7.4, D17): a ~30-forward window every ~2 min.
+on the pod (§7.4, D17): a ~30-forward window every ~2 min, placed to hold
+a sampled request's first chunk (D17 revised, 2026-10-21).
 
 ### 6.4 Pod time *(estimate, per platform)*
 
@@ -980,8 +981,9 @@ unserved_tokens, requests_in_system, arrivals, load_balance.
 
 **workers.cost is measured on sampled iterations (D17).** Replay
 iterations are traced in a ~30-forward window every ~2 min
-(`replay.yaml` sampled_windows), GPU kernels only (no CPU ops, stacks or
-shapes). Continuous tracing, the plan until B6, does not fit SGLang's
+(`replay.yaml` sampled_windows), each opening a few forwards before a
+sampled request arrives so that it holds that request's first chunk (D17
+revised), GPU kernels only (no CPU ops, stacks or shapes). Continuous tracing, the plan until B6, does not fit SGLang's
 profiler: a window's trace is exported synchronously in the scheduler,
 followed by a barrier on all ranks
 (`scheduler_components/profiler_manager.py:330-342`; the v2 manager
@@ -1376,4 +1378,14 @@ first engine contact is the bring-up pod.
   whatever PF7 finds: SGLang exports a window synchronously in the
   scheduler and refuses a start while one is open, so continuous tracing
   would stall the replay and leave gaps (§7.4). `to_sim_trace.py` writes
-  the untraced iterations without cost.
+  the untraced iterations without cost. **Revised** (user, 2026-10-21,
+  after the A100 bring-up, whose 6 windows traced none of its replay's 90
+  chunk forwards, ~0.3 % of ~35,000): chunk-triggered windows. After each
+  window's interval the next request to arrive is sampled, and its window
+  is placed from the step log, the sends untouched: on a busy engine ~6
+  forwards before the arrival at the median step (PrefillDelayer's 29
+  forwards later, its delay passes), on an idle one at the next forward,
+  which is the request's. Each window records whether it caught the
+  sampled request's first chunk, and its chunk forwards. Placed on the
+  bring-up's 35 arrivals, the rule caught 32 first chunks, every start
+  exact.

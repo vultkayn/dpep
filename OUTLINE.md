@@ -37,7 +37,7 @@ Three facts shape the whole outline:
 | `client/inject.py` | populations and injections of the controlled cells | 6.2 | 150 (B4: 359, 222 of code; B6: 395, 240 of code) |
 | `client/replay.py` | open-loop replay and closed-loop ceiling probe | 6.3 | 150 (B4: 176, 92 of code) |
 | `client/preflight.py` | PF1, PF2 and PF4-PF8 checks | 9 | 100 (B6: 252, 171 of code) |
-| `client/run_stages.py` | the ordered stages of one platform, resumable; the replay's sampled windows (B6) | 6.1, 6.4 | 100 (B6: 390, 269 of code) |
+| `client/run_stages.py` | the ordered stages of one platform, resumable; the replay's chunk-triggered windows (B6, 2026-10-21) | 6.1, 6.4 | 100 (B6: 390, 269 of code) |
 | `client/moe_scan.py` | the MoE staircase: one rank's expert compute over Σ, one GPU | 6.5 | 50 (B6: 91, 61 of code) |
 | `client/moe_tuning.py` | PF3's search space: the platform's grid less the configs that overflow shared memory | 9 | 2026-10-21: 48, 27 of code |
 | `analysis/join.py` | step log rows → one row per cluster iteration | 7.1 | 60 (B5: 86, 52 of code) |
@@ -742,6 +742,15 @@ redoes in a rerun that lost it; the replay's sampled windows (D17: `sample_profi
 waits, and counts its own lead (replay.yaml `sampled_windows.lead_iterations`, not the cells') from the
 most advanced rank: parsing a 2-min backlog at once (~180 ms) stalled the replay's loop and made the first
 window's start already past when `start_profile` reached the scheduler.*
+*2026-10-21 (user, chunk-triggered windows, D17 revised): `sample_profile_windows(follower, engine_config,
+sampling, load_name, replay_started, traces_dir, run_name, windows)` samples the next request to arrive
+after each interval and places its window from the step log (`read_step_log_until`, `requests_in_flight`,
+`window_lead_iterations`); `record_chunk_coverage` adds `sampled_first_chunk_forward_ct`,
+`caught_sampled_chunk` and `chunk_forwards` to the window record, which also holds `sampled_rid`,
+`engine_idle` and `requested_ns`. `replay.replay_open_loop` resolves `replay_started` with its start_ns and
+records; `StepLogFollower` keeps rank 0's latest result times (`median_step_ms`). replay.yaml:
+`lead_iterations` becomes `start_delivery_s` + `lead_margin_iterations`, with `pre_arrival_iterations`,
+`step_estimate_iterations`, `idle_request_lead_s` and `chunk_delay_iterations` per load.*
 
 ## analysis/
 

@@ -2,7 +2,8 @@
 from a thread of its own, and a step log written as ivsg.steplog writes it.
 
 It keeps only what the client relies on. While any request is in the system, every rank runs one
-forward per iteration, in lockstep, and writes its step row. A new request runs its input past its
+forward per iteration, in lockstep, and writes its step row (its launch and result host times the
+forward's). A new request runs its input past its
 mock prefix as one chunk, which emits its first token; a running request decodes one token per
 iteration; a request ends after max_new_tokens tokens, at an abort, or when its streaming client
 disconnects. Pinned requests run on their rank, the others round-robin. A request behind an admission
@@ -19,6 +20,7 @@ import asyncio
 import gzip
 import json
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -242,8 +244,9 @@ class FakeEngine:
             self.close_profile(self.forward_ct - 1)
         if self.profile is not None and self.profile["first"] == self.forward_ct:
             self.profile["open"] = True
-        rows = [{"record": "step", "rank": rank, "forward_ct": self.forward_ct, "decodes": 0, "chunks": []}
-                for rank in range(self.n_ranks)]
+        now_ns = time.monotonic_ns()
+        rows = [{"record": "step", "rank": rank, "forward_ct": self.forward_ct, "launch_ns": now_ns, "result_ns": now_ns,
+                 "decodes": 0, "chunks": []} for rank in range(self.n_ranks)]
         if self.retract_at_forward_ct == self.forward_ct:
             retracted = next(request for request in self.requests
                              if request.prefilled and request.body["sampling_params"]["max_new_tokens"] > 1)

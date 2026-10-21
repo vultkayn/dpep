@@ -38,6 +38,11 @@ class ReplayTest(unittest.TestCase):
         self.fake_engine.stop()
         self.directory.cleanup()
 
+    async def replay_open_loop(self, request_list: list[dict], measured: range) -> None:
+        """replay.replay_open_loop of request_list on the fake engine, its start published to a future."""
+        await replay.replay_open_loop(self.server_url, request_list, measured, "replay-test", TOKEN_ID_RANGE, 42,
+                                      self.output_path, asyncio.get_running_loop().create_future())
+
     def read_run(self) -> tuple[dict, list[dict]]:
         header, *records = (json.loads(line) for line in self.output_path.read_text().splitlines())
         return header, records
@@ -47,8 +52,7 @@ class ReplayTest(unittest.TestCase):
                         for index in range(8)]
         request_list.append({"arrival_time": 60_000.0, "prefix": 40, "n_prefill": 8, "n_decode": 4})
         measured = range(2, 7)
-        asyncio.run(replay.replay_open_loop(self.server_url, request_list, measured, "replay-test", TOKEN_ID_RANGE,
-                                            42, self.output_path))
+        asyncio.run(self.replay_open_loop(request_list, measured))
         header, records = self.read_run()
         self.assertEqual((header["record"], header["measured_indices"]), ("replay", [2, 7]))
         self.assertEqual([record["index"] for record in records], list(range(9)))

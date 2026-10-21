@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import itertools
 import json
+import math
 import multiprocessing
 import shutil
 import subprocess
@@ -226,41 +227,111 @@ def choose_rates(run: PlatformRun, stage_index: int, stage: dict, run_dir: Path)
     (fit_dir / "rates.json").write_text(json.dumps({"rates_per_ms": rates, "ceilings": ceilings}, indent=1, default=float))
 
 
+async def read_step_log_until(follower: inject.StepLogFollower, until_ns: int, read_s: float) -> None:
+    """Sleep until the host monotonic clock reaches until_ns, reading the step log every read_s seconds
+    meanwhile, and once more at the end: a backlog of minutes took ~180 ms to parse on the A100 bring-up,
+    a stall of the loop that times the requests, and a window counted from a stale forward starts late."""
+    while (remaining_s := (until_ns - time.monotonic_ns()) / replay.NS_PER_S) > 0:
+        await asyncio.sleep(min(read_s, remaining_s))
+        follower.read_new_rows()
+    follower.read_new_rows()
+
+
+def requests_in_flight(records: list[dict], due_ns: list[int], now_ns: int) -> int:
+    """The replay's requests due by now_ns that have not completed: sent, or about to be."""
+    return sum(1 for record, request_due_ns in zip(records, due_ns) if request_due_ns <= now_ns and record["end_ns"] is None)
+
+
+def window_lead_iterations(step_ms: float, sampling: dict) -> int:
+    """The forwards from the step log's latest to a window's first on a busy engine, so that every rank
+    accepts the start before launching that forward: as many as start_profile's delivery
+    (sampling['start_delivery_s']) lasts at step_ms per forward, plus sampling['lead_margin_iterations']
+    (the overlap scheduler launches forwards before their rows are logged)."""
+    return math.ceil(sampling["start_delivery_s"] * 1000 / step_ms) + sampling["lead_margin_iterations"]
+
+
+def record_chunk_coverage(follower: inject.StepLogFollower, window: dict) -> None:
+    """Fill an ended window's record from the step log: sampled_first_chunk_forward_ct (None if not
+    logged yet), caught_sampled_chunk (whether the window traced it) and chunk_forwards (its forwards in
+    which a rank ran a chunk)."""
+    first, last = window["first_forward_ct"], window["last_forward_ct"]
+    sampled_first = min((chunk["forward_ct"] for chunk in follower.chunks.get(window["sampled_rid"], ())), default=None)
+    window["sampled_first_chunk_forward_ct"] = sampled_first
+    window["caught_sampled_chunk"] = sampled_first is not None and first <= sampled_first <= last
+    window["chunk_forwards"] = len({chunk["forward_ct"] for chunks in follower.chunks.values() for chunk in chunks
+                                    if first <= chunk["forward_ct"] <= last})
+
+
 async def sample_profile_windows(follower: inject.StepLogFollower, engine_config: dict, sampling: dict,
-                                 traces_dir: Path, run_name: str, windows: list[dict]) -> None:
-    """Every sampling['interval_s'] seconds, a profile window of sampling['iterations'] forwards from
-    sampling['lead_iterations'] past the latest logged forward (D17): SGLang writes a window's trace
-    synchronously in the scheduler (profiler_manager.py:330-342), so a few short windows keep the
-    replay's timing whole. The step log is read every sampling['step_log_read_s'] seconds meanwhile: a
-    backlog of interval_s took ~180 ms to parse on the A100 bring-up, a stall of the loop that times the
-    requests, and the start, counted from a stale forward, was past when it reached the engine. Each
-    window's profile_window record is appended to windows when it is requested, its last_forward_ct None
-    until it has ended. The start is requested in a thread, since requests are being timed meanwhile.
-    Runs until cancelled."""
+                                 load_name: str, replay_started: asyncio.Future, traces_dir: Path, run_name: str,
+                                 windows: list[dict]) -> None:
+    """Profile windows of sampling['iterations'] forwards that catch a request's first chunk (D17, revised
+    2026-10-21): SGLang writes a window's trace synchronously in the scheduler (profiler_manager.py:330-342),
+    so a few short windows keep the replay's timing whole, and chunk iterations, ~0.3 % of a replay's
+    forwards, would escape windows placed by the clock alone. sampling['interval_s'] seconds after a window,
+    the next request to arrive is sampled; its arrival time comes from the replay (replay_started: its
+    start_ns and request records), whose sends the sampling does not touch.
+
+    On a busy engine (requests in flight), the start is requested (window_lead_iterations +
+    sampling['pre_arrival_iterations']) median steps (the follower's, over sampling['step_estimate_iterations'])
+    before the arrival, for window_lead_iterations past the step log's latest forward, plus the load's
+    sampling['chunk_delay_iterations'] (PrefillDelayer holds a lone rank's prefill for its delay passes): the
+    window opens ~pre_arrival_iterations forwards before the request. An idle engine runs no forward until
+    the request comes: the start is requested sampling['idle_request_lead_s'] before it, for the next forward.
+
+    Each window's profile_window record is appended to windows when it is requested, with sampled_rid,
+    engine_idle and requested_ns, its last_forward_ct None until it has ended, then record_chunk_coverage's
+    fields. The start is requested in a thread, since requests are being timed meanwhile. Fails if a start
+    reached the engine late. Runs until cancelled."""
+    start_ns, records = await replay_started
+    due_ns = [start_ns + round(record["arrival_time"] * replay.NS_PER_MS) for record in records]
+    read_s = sampling["step_log_read_s"]
     for window_index in itertools.count():
-        for _ in range(round(sampling["interval_s"] / sampling["step_log_read_s"])):
-            await asyncio.sleep(sampling["step_log_read_s"])
-            follower.read_new_rows()
+        await read_step_log_until(follower, time.monotonic_ns() + round(sampling["interval_s"] * replay.NS_PER_S), read_s)
+        decided_ns = time.monotonic_ns()
+        step_ms = (follower.median_step_ms(sampling["step_estimate_iterations"])
+                   if requests_in_flight(records, due_ns, decided_ns) else None)
+        request_lead_ns = round(sampling["idle_request_lead_s"] * replay.NS_PER_S if step_ms is None else
+                                (window_lead_iterations(step_ms, sampling) + sampling["pre_arrival_iterations"])
+                                * step_ms * replay.NS_PER_MS)
+        sampled_index = next((index for index, request_due_ns in enumerate(due_ns)
+                              if request_due_ns - request_lead_ns > decided_ns), None)
+        if sampled_index is None:   # every request has arrived: the replay ends with those in flight
+            await asyncio.Future()
+        await read_step_log_until(follower, due_ns[sampled_index] - request_lead_ns, read_s)
+        requested_ns = time.monotonic_ns()
+        engine_idle = requests_in_flight(records, due_ns, requested_ns) == 0
+        if engine_idle:
+            lead_iterations = 1
+        else:
+            step_ms = step_ms or follower.median_step_ms(sampling["step_estimate_iterations"])
+            lead_iterations = window_lead_iterations(step_ms, sampling) + sampling["chunk_delay_iterations"][load_name]
         profile_id = f"{run_name}-w{window_index}"
-        first_forward_ct = max(follower.logged_forward_cts()) + sampling["lead_iterations"]
         window = {"record": "profile_window", "profile_id": profile_id, "trace_dir": str(traces_dir / profile_id),
-                  "num_steps": sampling["iterations"], "first_forward_ct": first_forward_ct, "last_forward_ct": None}
+                  "num_steps": sampling["iterations"],
+                  "first_forward_ct": max(follower.logged_forward_cts()) + lead_iterations, "last_forward_ct": None,
+                  "sampled_rid": records[sampled_index]["rid"], "engine_idle": engine_idle, "requested_ns": requested_ns}
         windows.append(window)
         await asyncio.to_thread(engine.start_profile, engine_config["server_url"], Path(window["trace_dir"]),
                                 window["first_forward_ct"], window["num_steps"], engine_config["profile_activities"],
                                 profile_id)
         follower.read_new_rows()
-        assert max(follower.logged_forward_cts()) + 1 < window["first_forward_ct"], (profile_id, "late start")
+        # No rank launched the first forward before accepting the start: an idle engine has logged no forward
+        # since, a busy one is at least two short of it (it launches one ahead of its log).
+        assert max(follower.logged_forward_cts()) < window["first_forward_ct"] - (0 if engine_idle else 1), \
+            (profile_id, "late start")
         last_forward_ct = window["first_forward_ct"] + window["num_steps"] - 1
         await follower.wait_until(lambda: follower.latest_forward_ct() > last_forward_ct, f"end of {profile_id}")
         window["last_forward_ct"] = last_forward_ct
+        record_chunk_coverage(follower, window)
 
 
 def end_profile_windows(follower: inject.StepLogFollower, engine_config: dict, windows: list[dict]) -> None:
     """Once the replay has stopped and the engine is idle: end the last window if it has not, with a
-    stop if it started (its last forward the latest logged), or drop it if it never started, clearing
-    SGLang's pending start with an empty window (a start at once, then a stop, which resets it:
-    profiler_manager.py:395-397, 476-489); the next replay's forwards would otherwise open it."""
+    stop if it started (its last forward the latest logged), and record its chunk coverage; or drop it if
+    it never started, clearing SGLang's pending start with an empty window (a start at once, then a stop,
+    which resets it: profiler_manager.py:395-397, 476-489); the next replay's forwards would otherwise open
+    it."""
     follower.read_new_rows()
     if not windows or windows[-1]["last_forward_ct"] is not None:
         return
@@ -268,9 +339,11 @@ def end_profile_windows(follower: inject.StepLogFollower, engine_config: dict, w
     server_url, activities = engine_config["server_url"], engine_config["profile_activities"]
     if latest_forward_ct >= window["first_forward_ct"] + window["num_steps"]:   # it ended by itself
         window["last_forward_ct"] = window["first_forward_ct"] + window["num_steps"] - 1
+        record_chunk_coverage(follower, window)
     elif latest_forward_ct >= window["first_forward_ct"]:
         engine.stop_profile(server_url)
         window["last_forward_ct"] = latest_forward_ct
+        record_chunk_coverage(follower, window)
     else:
         engine.start_profile(server_url, Path(window["trace_dir"]), None, None, activities, window["profile_id"])
         engine.stop_profile(server_url)
@@ -279,23 +352,26 @@ def end_profile_windows(follower: inject.StepLogFollower, engine_config: dict, w
 
 
 async def replay_with_sampled_windows(run: PlatformRun, run_dir: Path, request_list: list[dict], run_name: str,
-                                      records_path: Path) -> list[dict]:
-    """replay.replay_open_loop with sample_profile_windows alongside; then, the cache flushed (which
-    waits for the engine to go idle), end_profile_windows. Returns the windows; fails, once the replay
-    is over, if the sampling failed."""
+                                      records_path: Path, load_name: str) -> list[dict]:
+    """replay.replay_open_loop on the engine load load_name with sample_profile_windows alongside; then,
+    the cache flushed (which waits for the engine to go idle), end_profile_windows. Returns the windows;
+    fails, once the replay is over, if the sampling failed."""
     configs = run.configs
     engine_config, replay_config, cells_config = configs["engine"], configs["replay"], configs["cells"]
     follower = inject.StepLogFollower(run_dir / engine.PLUGIN_LOGS_SUBDIR / "steplog",
                                       engine_config["server_flags"]["attn_dp_size"], cells_config["step_log_poll_s"],
                                       cells_config["engine_wait_timeout_s"])
     windows = []
+    replay_started = asyncio.get_running_loop().create_future()
     sampler = asyncio.create_task(sample_profile_windows(
-        follower, engine_config, replay_config["sampled_windows"], run_dir / engine.TRACES_SUBDIR, run_name, windows))
+        follower, engine_config, replay_config["sampled_windows"], load_name, replay_started,
+        run_dir / engine.TRACES_SUBDIR, run_name, windows))
     measured = client_requests.measured_request_indices(len(request_list), replay_config["warmup_fraction"],
                                                         replay_config["cooldown_fraction"])
     try:
         await replay.replay_open_loop(engine_config["server_url"], request_list, measured, run_name,
-                                      tuple(engine_config["random_token_id_range"]), replay_config["seed"], records_path)
+                                      tuple(engine_config["random_token_id_range"]), replay_config["seed"], records_path,
+                                      replay_started)
     finally:
         sampler.cancel()
         sampling_failure = (await asyncio.gather(sampler, return_exceptions=True))[0]
@@ -328,7 +404,7 @@ def replays(run: PlatformRun, stage_index: int, stage: dict, run_dir: Path) -> N
                                                client_requests.simulator_checkout_commit())
             engine.flush_cache(engine_config["server_url"], engine_config["flush_timeout_s"])
             windows = asyncio.run(replay_with_sampled_windows(run, run_dir, request_list, run_name,
-                                                              replays_dir / f"{run_name}.jsonl"))
+                                                              replays_dir / f"{run_name}.jsonl", settings["load"]))
             inject.append_records(replays_dir / f"{run_name}.windows.jsonl", windows)
             traces.reduce_traces(windows, run.configs_dir / "kernel_classes.yaml", engine_config["moe_layers"],
                                  run_dir / traces.TRACE_COSTS_FILE, delete_traces=False)
