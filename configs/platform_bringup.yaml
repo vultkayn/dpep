@@ -1,12 +1,12 @@
 # The bring-up pod before P1 (D8, revised by the user on 2026-10-20 from one GPU to two): every path of
 # the client, the plugins and the analysis at two attention-DP ranks, before the 4-GPU meter runs. One GPU
 # would run no collectives (tp = ep = 1), which analysis/traces.py needs to split the forwards. RTX PRO
-# 6000s as on P1, so that the JIT caches on the volume carry over.
+# 6000s as on P1.
 name: bringup
 gpu: RTX PRO 6000 Blackwell     # PF1 checks the SKU
 gpu_count: 2
 interconnect: pcie              # PF1 checks the topology matches
-cache_dir: /workspace/cache/sm_120   # shared with P1 (PLAN §6.1)
+cache_dir: /opt/cache/sm_120         # every JIT cache, on container disk (PLAN §6.1)
 moe_config_dir: /workspace/cache/sm_120/moe_configs   # SGLANG_MOE_CONFIG_DIR; EP 2 tunes its own E=64,N=768 file
 kv_pool_tokens: 458752          # KV tokens per rank: 448K, ~44 GB next to ~32 GB of weights per GPU (estimate; PF4)
 mem_fraction_static: null       # null: SGLang's default; raise it if PF4 reports a pool below kv_pool_tokens

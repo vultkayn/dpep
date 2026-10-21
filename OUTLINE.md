@@ -47,7 +47,7 @@ Three facts shape the whole outline:
 | **Python** | | | **~1,720** |
 | `pod/Dockerfile` | the image: SGLang by digest, ray, nccl-tests, the checkouts (2026-10-21) | 6.1 | 40 (52, 36 of code) |
 | `pod/entrypoint.sh` | the image's command: bootstrap, stages, the pod held open (2026-10-21) | 6.1 | 15 (19, 13 of code) |
-| `pod/bootstrap.sh` | every boot: caches on the volume, sshd, the weights | 6.1 | 80 (B6: 88, 65 of code; 2026-10-21: 73, 52 of code) |
+| `pod/bootstrap.sh` | every boot: the caches, sshd, the weights | 6.1 | 80 (B6: 88, 65 of code; 2026-10-21: 73, 52 of code) |
 | `pod/deploy.sh` | dev box: build the image, move a running pod forward (2026-10-21) | 6.1 | 50 (61, 50 of code) |
 | `pod/hardware_checks.sh` | PF1 topology, PF2 nccl-tests, PF3 MoE tuning | 9 | 60 (B6: 67, 52 of code) |
 | `pod/stages.sh` | tmux wrapper around `run_stages`, EXIT lines | 6.4 | 40 (B6: 18, 12 of code) |
@@ -133,7 +133,7 @@ name: rtx6000                   # a100
 gpu: RTX PRO 6000 Blackwell     # A100-SXM4-80GB; PF1 checks the SKU
 gpu_count: 4
 interconnect: pcie              # nvlink; PF1 checks the topology matches
-cache_dir: /workspace/cache/sm_120   # /workspace/cache/sm_80; every JIT cache and the tuned MoE config (PLAN §6.1)
+cache_dir: /opt/cache/sm_120         # /opt/cache/sm_80; every JIT cache, on container disk (PLAN §6.1)
 kv_pool_tokens: 688128          # 524288; KV tokens per rank: 672K / 512K, shared by the three replay loads (D6, PLAN §3)
 mem_fraction_static: null       # written by PF4: the fraction that holds kv_pool_tokens
 replay_rates: [nominal, high]   # [nominal]; names from replay.yaml rate_fractions (D5)

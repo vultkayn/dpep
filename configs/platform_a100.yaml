@@ -3,7 +3,7 @@ name: a100
 gpu: A100-SXM4-80GB             # PF1 checks the SKU
 gpu_count: 4
 interconnect: nvlink            # PF1 checks the topology matches
-cache_dir: /workspace/cache/sm_80    # every JIT cache and the tuned MoE config (PLAN §6.1)
+cache_dir: /opt/cache/sm_80          # every JIT cache, on container disk (PLAN §6.1)
 moe_config_dir: /workspace/cache/sm_80/moe_configs   # SGLANG_MOE_CONFIG_DIR: the tuned E=32,N=768 JSON under
                                      # configs/triton_<version>/ (D7; fused_moe_triton_config.py:89-103)
 kv_pool_tokens: 524288          # KV tokens per rank: 512K, shared by the three replay loads (D6, PLAN §3)

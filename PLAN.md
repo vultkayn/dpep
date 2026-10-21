@@ -479,12 +479,15 @@ platform, started six times:**
   every other flag, so the replays differ only in scheduling.
 - Flag spellings are from the source reading and are read back by PF4.
 
-**First-run artefacts persist on the network volume**, as
-`benchmarks/docker/workspace_env.sh` did for scheduling-hybrid-models.
-`pod/bootstrap.sh` points every cache at `/workspace/cache/<arch>/`
-(sm_120 for P1, sm_80 for P2) and links the default home paths there, so
-a second boot, or a second pod on the same volume, skips the compile
-work. The caches:
+**First-run artefacts: the JIT caches on container disk, the costlier ones on the network volume.**
+`pod/bootstrap.sh` points every JIT cache at the platform's `cache_dir`, `/opt/cache/<arch>/`
+(sm_120 for P1, sm_80 for P2), and links the default home paths there, so
+a second engine start skips the compile work; a new pod compiles once.
+*Revised 2026-10-21 (A100 bring-up): the JIT caches were on the volume, `/workspace/cache/<arch>/`, as
+`benchmarks/docker/workspace_env.sh` did for scheduling-hybrid-models. RunPod's volume is a geesefs FUSE
+mount over object storage: PF3's tuning died on `OSError: [Errno 5]` when Triton read back the kernel
+metadata it had just renamed into its cache, two workers compiling into a cold cache. The engine's ranks
+compile the same way, so no JIT cache stays there.* The caches:
 - `TRITON_CACHE_DIR`: fused MoE, the routing override, other Triton ops.
 - `FLASHINFER_WORKSPACE_BASE`: the JIT cache lands at
   `<base>/.cache/flashinfer`, a module constant, not a variable.
@@ -492,8 +495,8 @@ work. The caches:
   is `~/.cache/sglang`, `environ.py:1247`.
 - `TORCHINDUCTOR_CACHE_DIR`, `CUDA_CACHE_PATH` (PTX → SASS).
 - `SGLANG_MOE_CONFIG_DIR`: the tuned `E=32,N=768` JSON, the costliest
-  artefact (D7).
-- `HF_HOME`: the weights.
+  artefact (D7), on the volume (`moe_config_dir`): written once, by a move at the end of the tuning.
+- `HF_HOME`: the weights, on the volume unless the pod's template sets `HF_HOME` (`pod/config.sh`).
 - sshd's host keys, so that every pod on the volume has one fingerprint.
 
 nccl-tests is built into the image (`/opt/nccl-tests`, for sm_80 and sm_120), with ray and the two checkouts
@@ -1088,7 +1091,7 @@ values.
   pod/
     Dockerfile       the image: SGLang by digest, ray, nccl-tests, the two checkouts (D11)
     entrypoint.sh    the image's command: bootstrap, the stages if asked, the pod held open
-    bootstrap.sh     every boot: caches on the volume, sshd, the weights
+    bootstrap.sh     every boot: the caches, sshd, the weights
     deploy.sh        dev box: build the image; move a running pod's checkouts forward
     stages.sh        pf / tune / controlled / prof / ceiling / replay, tmux + EXIT lines
   analysis/

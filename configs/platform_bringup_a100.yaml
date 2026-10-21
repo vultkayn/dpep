@@ -1,10 +1,10 @@
 # The bring-up of platform_bringup.yaml on 2x A100-SXM4-80GB instead of 2x RTX PRO 6000 (user, 2026-10-21): the
-# same cells, stages and pool, on P2's GPUs, so that the JIT caches on the volume carry over to P2 instead of P1.
+# same cells, stages and pool, on P2's GPUs instead of P1's.
 name: bringup_a100
 gpu: A100-SXM4-80GB             # PF1 checks the SKU
 gpu_count: 2
 interconnect: nvlink            # PF1 checks the topology matches
-cache_dir: /workspace/cache/sm_80    # shared with P2 (PLAN §6.1)
+cache_dir: /opt/cache/sm_80          # every JIT cache, on container disk (PLAN §6.1)
 moe_config_dir: /workspace/cache/sm_80/moe_configs   # SGLANG_MOE_CONFIG_DIR; EP 2 tunes its own E=64,N=768 file
 kv_pool_tokens: 458752          # KV tokens per rank: 448K as platform_bringup.yaml, ~42 GiB next to ~30 GiB of weights;
                                 # PF4's sarathi peak needs ~423K (127 x (2048 + 1024 reserved) + 32768 + 384)

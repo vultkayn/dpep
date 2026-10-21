@@ -1,8 +1,8 @@
 # The pods
 
 How the study's code reaches RunPod (PLAN §6.1, D11): one image, built from commits and configured by two
-environment variables. The network volume keeps what a boot downloads or compiles: the weights, the JIT caches,
-the tuned MoE configs, sshd's host keys and the results.
+environment variables. The network volume keeps what a boot downloads or tunes: the weights, the tuned MoE
+configs, sshd's host keys and the results. The JIT caches stay on container disk (PLAN §6.1).
 
 ## 1. Build the image (dev box)
 
@@ -26,19 +26,20 @@ docker push docker.io/<user>/interference-validation:<tag>
 | Image | `docker.io/<user>/interference-validation:<tag>`, no registry credentials |
 | GPUs | bring-up: 2× RTX PRO 6000 (`bringup`) or 2× A100-SXM4-80GB (`bringup_a100`); P1: 4× RTX PRO 6000; P2: 4× A100-SXM4-80GB (`configs/platform_*.yaml`) |
 | CUDA filter | 13.0 or newer: the image needs a driver ≥ 580 |
-| Network volume | mounted at `/workspace`; ~100 GB *(estimate: 61 GB of weights, the caches of each GPU type, a few GB of results)* |
+| Network volume | mounted at `/workspace`; ~100 GB *(estimate: 61 GB of weights, the tuned MoE configs, a few GB of results)* |
+| Container disk | 20 GB beyond the image for the JIT caches *(estimate)*, and 61 GB more when `HF_HOME` puts the weights there |
 | Expose TCP ports | 22 |
 | SSH key | in the RunPod account settings; RunPod passes it as `PUBLIC_KEY`, and the boot refuses to go on without it |
 | Environment | `PLATFORM`: `bringup`, `bringup_a100`, `rtx6000` or `a100`. `STAGE`: `none` (an operator starts the stages) or `stages` (unattended). Optional: any `configs/pod.yaml` key in upper case, which supersedes it (`HF_HOME`, `RESULTS_DIR`; `pod/config.sh`) |
 | Start command | none: the image's command is `pod/entrypoint.sh` |
 
-The bring-up and P1 (both sm_120) can share a volume, which must then be in their datacenter: the weights and JIT
-caches carry over, the tuned MoE config does not (EP 2 against EP 4); likewise `bringup_a100` and P2 (sm_80).
+Pods can share a volume, which must then be in their datacenter: the weights carry over, the tuned MoE config
+does not from the bring-up (EP 2) to P1 or P2 (EP 4).
 
 ## 3. A boot
 
 `pod/entrypoint.sh` runs `pod/bootstrap.sh`, then `pod/stages.sh` when `STAGE=stages`, then holds the pod open,
-success or failure, until it is stopped from the console. The bootstrap points every cache at the volume, starts
+success or failure, until it is stopped from the console. The bootstrap points every cache at its directory, starts
 sshd, downloads the weights once and logs `du` of the caches. Its output is the pod's container log. The first boot
 on a volume takes ~20 min, later ones ~5 min *(estimates, PLAN §6.4)*.
 

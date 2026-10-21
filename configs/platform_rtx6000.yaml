@@ -3,7 +3,7 @@ name: rtx6000
 gpu: RTX PRO 6000 Blackwell     # PF1 checks the SKU
 gpu_count: 4
 interconnect: pcie              # PF1 checks the topology matches
-cache_dir: /workspace/cache/sm_120   # every JIT cache and the tuned MoE config (PLAN §6.1)
+cache_dir: /opt/cache/sm_120         # every JIT cache, on container disk (PLAN §6.1)
 moe_config_dir: /workspace/cache/sm_120/moe_configs   # SGLANG_MOE_CONFIG_DIR: the tuned E=32,N=768 JSON under
                                      # configs/triton_<version>/ (D7; fused_moe_triton_config.py:89-103)
 kv_pool_tokens: 688128          # KV tokens per rank: 672K, shared by the three replay loads (D6, PLAN §3)

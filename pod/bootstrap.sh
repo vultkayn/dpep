@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Every boot of the study's image (pod/Dockerfile), before any stage: the caches and the environment, sshd, the
-# weights. The image holds the code and what SGLang lacks; the network volume holds what a boot downloads or
-# compiles, so that a second boot, or a second pod on the same volume, finds it there (PLAN §6.1).
+# weights. The image holds the code and what SGLang lacks; the network volume holds what a boot downloads and the
+# tuned MoE config, so that a second pod on the same volume finds them there; the JIT caches stay on container
+# disk, since the volume (geesefs) failed Triton's read after rename (PLAN §6.1).
 #     bash pod/bootstrap.sh <platform_name>      (pod/entrypoint.sh runs it)
 set -euo pipefail
 REPOSITORY=$(cd "$(dirname "$0")/.." && pwd)
@@ -16,7 +17,7 @@ ENV_FILE=$(config pod env_file)
 RESULTS_DIR=$(config pod results_dir)
 HOST_KEY_DIR=$(config pod ssh_host_key_dir)
 
-# Every cache on the volume (PLAN §6.1). FlashInfer's JIT cache is <FLASHINFER_WORKSPACE_BASE>/.cache/flashinfer.
+# Every cache in its directory (PLAN §6.1). FlashInfer's JIT cache is <FLASHINFER_WORKSPACE_BASE>/.cache/flashinfer.
 mkdir -p "$CACHE"/{triton,sglang,inductor,cuda,.cache/flashinfer} "$(config "platform_$PLATFORM" moe_config_dir)/configs" \
     "$HF_HOME_DIR/hub" "$RESULTS_DIR"
 cp -r --update=none /root/.cache/huggingface/hub/. "$HF_HOME_DIR/hub/"   # the image's kernel references, before HF_HOME moves
