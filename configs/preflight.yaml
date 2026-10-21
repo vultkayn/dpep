@@ -8,9 +8,12 @@ max_unclassified_kernels: 0        # PF6
 traced_vs_plain_tolerance: 0.03    # PF7: traced and plain step times on the D cells (the replays' sampling is D17's)
 clock_skew_tolerance_us: 20        # PF8: one collective's end across ranks
 
-positional_kernel_patterns: [gemm, Gemm, nvjet, cutlass, xmma]   # PF6: kernels traces.py classes by their place in
-                                   # the layer (the GEMMs: projections before the MoE gather, the router after); any
-                                   # other kernel kernel_classes.yaml does not match is unclassified
+positional_kernel_patterns: [gemm, Gemm, gemv, nvjet, cutlass, xmma, splitKreduce,   # PF6: kernels traces.py classes
+                             "at::native::", "at_cuda_detail::cub::", triton_per_fused, memcpy, _small_copy]
+                                   # by their place in the layer: the GEMMs (projections before the MoE gather) and
+                                   # torch's glue (copies, index, fill, cat, scans), whose names do not say which
+                                   # phase they serve (A100 bring-up census, 2026-10-21); any other kernel
+                                   # kernel_classes.yaml does not match is unclassified
 
 routing_check:      # PF5: one injection per rank, then one placed by the load balancer
   history_tokens: 4096     # its mock prefix

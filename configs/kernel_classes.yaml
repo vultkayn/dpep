@@ -1,12 +1,17 @@
 # The kernel groups of PLAN §7.2: kernel-name regexes per group, the first matching group wins.
-# Starting patterns: the PF6 census on the pod lists every kernel name and fixes them before any
-# measurement. GEMMs cannot be told apart by name: analysis/traces.py classes an unmatched kernel by its
+# Starting patterns, fixed by the PF6 census of the A100 bring-up (SGLang v0.5.22, 2026-10-21): the census
+# on the pod lists every kernel name before any measurement. GEMMs cannot be told apart by name: analysis/traces.py classes an unmatched kernel by its
 # position, as moe_compute between a gather and its combine (the router), as attention_projections
 # elsewhere. The gathers and combines delimit the layers and the forwards (traces.py), so they come first.
 moe_gather:           [ncclDevKernel_AllReduce, ncclDevKernel_AllGather,   # SUM_LEN all-reduce, MAX_LEN all-gather
-                       cross_device_reduce]                                # P2's custom all-reduce (dp_attention.py:617-689)
+                       all_reduce_1shot, all_reduce_2shot,                 # SGLang's custom all-reduce over NVLink, the SUM_LEN
+                       cross_device_reduce]                                # gather of an extend (dp_attention.py:617-689;
+                                                                           # jit/csrc/distributed/custom_all_reduce.cuh:137-241)
 moe_combine:          [ncclDevKernel_Reduce, ncclDevKernel_ReduceScatter]  # reduce_scatterv: one ncclReduce per rank,
                                                                            # grouped (pynccl.py:254-271)
-attention:            [flashinfer, BatchPrefill, BatchDecode, set_kv_buffer, rotary, qk_norm]
-moe_compute:          [fused_moe_kernel, topk, moe_align, act_and_mul, moe_sum_reduce, round_robin]
-other:                [rmsnorm, embedding, sampling, argmax]
+attention:            [BatchPrefill, BatchDecode, MergeState, create_flashinfer_kv_indices, set_kv_buffer, rotary,
+                       fused_rope, qk_norm, qknorm]                        # not flashinfer alone: its RMSNorm is other
+moe_compute:          [fused_moe_kernel, topk, moe_align, act_and_mul, moe_sum_reduce, router_triton,
+                       balanced_routing, expert_tokens]                    # the router; SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS
+other:                [rmsnorm, embedding, sampling, argmax, ArgMax,       # greedy sampling: torch's ArgMaxOps reduce
+                       position_kernel, write_req_to_token]                # the batch's positions and req_to_token rows
