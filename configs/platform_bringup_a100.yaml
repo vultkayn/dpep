@@ -1,0 +1,25 @@
+# The bring-up of platform_bringup.yaml on 2x A100-SXM4-80GB instead of 2x RTX PRO 6000 (user, 2026-10-21): the
+# same cells, stages and pool, on P2's GPUs, so that the JIT caches on the volume carry over to P2 instead of P1.
+name: bringup_a100
+gpu: A100-SXM4-80GB             # PF1 checks the SKU
+gpu_count: 2
+interconnect: nvlink            # PF1 checks the topology matches
+cache_dir: /workspace/cache/sm_80    # shared with P2 (PLAN §6.1)
+moe_config_dir: /workspace/cache/sm_80/moe_configs   # SGLANG_MOE_CONFIG_DIR; EP 2 tunes its own E=64,N=768 file
+kv_pool_tokens: 458752          # KV tokens per rank: 448K as platform_bringup.yaml, ~42 GiB next to ~30 GiB of weights;
+                                # PF4's sarathi peak needs ~423K (127 x (2048 + 1024 reserved) + 32768 + 384)
+mem_fraction_static: 0.94       # SGLang's default (0.875 here) caps the pool near 403K: it keeps free memory before the
+                                # weights x (1 - fraction) out of the pool (kv_cache_configurator.py:2683). 0.94 only lifts
+                                # that cap: --max-total-tokens still sets the pool, leaving ~5.6 GiB for the graphs and
+                                # the activations (estimate; PF4 checks 2 GiB free at the peak)
+server_flags:                   # overrides of engine.yaml's server_flags: two ranks, still 128 running per rank
+  tp_size: 2
+  attn_dp_size: 2
+  ep_size: 2
+  max_running_requests: 256
+stages_file: stages_bringup.yaml
+cells_file: cells_bringup.yaml
+moe_tuning_batch_sizes: [64, 512, 2048]   # three sizes: the tuning path, not P2's configs (estimate: ~5 min)
+requests_per_run: 40            # one short replay: its path, not a measurement
+replay_rates: [nominal]         # names from replay.yaml rate_fractions
+probe_requests_in_system: 24    # about twice what the pool holds: ~6 resident per rank x 2 ranks x 2 (estimate)

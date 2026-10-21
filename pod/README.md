@@ -24,16 +24,16 @@ docker push docker.io/<user>/interference-validation:<tag>
 | Field | Value |
 |---|---|
 | Image | `docker.io/<user>/interference-validation:<tag>`, no registry credentials |
-| GPUs | bring-up: 2× RTX PRO 6000; P1: 4× RTX PRO 6000; P2: 4× A100-SXM4-80GB (`configs/platform_*.yaml`) |
+| GPUs | bring-up: 2× RTX PRO 6000 (`bringup`) or 2× A100-SXM4-80GB (`bringup_a100`); P1: 4× RTX PRO 6000; P2: 4× A100-SXM4-80GB (`configs/platform_*.yaml`) |
 | CUDA filter | 13.0 or newer: the image needs a driver ≥ 580 |
 | Network volume | mounted at `/workspace`; ~100 GB *(estimate: 61 GB of weights, the caches of each GPU type, a few GB of results)* |
 | Expose TCP ports | 22 |
 | SSH key | in the RunPod account settings; RunPod passes it as `PUBLIC_KEY`, and the boot refuses to go on without it |
-| Environment | `PLATFORM`: `bringup`, `rtx6000` or `a100`. `STAGE`: `none` (an operator starts the stages) or `stages` (unattended) |
+| Environment | `PLATFORM`: `bringup`, `bringup_a100`, `rtx6000` or `a100`. `STAGE`: `none` (an operator starts the stages) or `stages` (unattended) |
 | Start command | none: the image's command is `pod/entrypoint.sh` |
 
 The bring-up and P1 (both sm_120) can share a volume, which must then be in their datacenter: the weights and JIT
-caches carry over, the tuned MoE config does not (EP 2 against EP 4).
+caches carry over, the tuned MoE config does not (EP 2 against EP 4); likewise `bringup_a100` and P2 (sm_80).
 
 ## 3. A boot
 
