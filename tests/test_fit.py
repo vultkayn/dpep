@@ -1,6 +1,7 @@
 """analysis/fit.py (PLAN §6.5) on synthetic cell iterations drawn from known constants: the laws recover
 them, the MoE law comes back from a synthetic scan and matches the cells' MoE phases, the predicted
-step equals the simulator's own, and the hold-outs of an exact law have no error. CPU only; from the repository root:
+step equals the simulator's own, the hold-outs of an exact law have no error, and the wave law of a
+chunk batch's attention (decision E) has its terms and comes back from synthetic prefill kernels. CPU only; from the repository root:
     PYTHONPATH=~/thunderagent-replay python3 -m unittest discover -s tests
 """
 import math
@@ -18,6 +19,8 @@ TRUE = {"latency": 5.0, "decode_per_request": 0.1, "beta_decode": 2e-5, "gamma":
 MOE = {"intercept": 3.0, "per_token": 0.004, "width": 256, "per_unpadded_token": 0.001}   # one rank's, ms
 TRANSFER = {"intercept": 1.0, "per_token": 0.002}                 # the transfer phase, ms
 N_RANKS = 4
+GEOMETRY = {"attn_tile_tokens": 16, "attn_kv_heads": 4, "attn_sms": 108}   # A100, Qwen3-30B-A3B (bring-up traces)
+WAVE = {"beta_wave": 3.4e-5, "alpha_wave": 1.6e-5, "omega_wave": 0.01, "gamma": 0.012}   # ms
 
 
 def rank_row(decodes: int, context_tokens: int, chunk: tuple[int, int] | None = None,
@@ -171,6 +174,84 @@ class FitTest(unittest.TestCase):
         self.assertEqual(system.cost.moe_staircase_width, 256)
         self.assertAlmostEqual(system.cost.moe_per_unpadded_token, MOE["per_unpadded_token"] * N_RANKS)
         self.assertAlmostEqual(system.cost.beta_decode, TRUE["beta_decode"])
+
+
+def wave_costs(ctas_per_sm: int = 1, **constants) -> simulator.CostModel:
+    """The wave model of GEOMETRY with ctas_per_sm CTAs per SM's throughput, and constants."""
+    return simulator.CostModel(attn_tile_tokens=GEOMETRY["attn_tile_tokens"], attn_kv_heads=GEOMETRY["attn_kv_heads"],
+                               attn_wave_slots=GEOMETRY["attn_sms"] * ctas_per_sm, **constants)
+
+
+def wave_iterations() -> list[dict]:
+    """The chunk law's cells, one traced iteration each, the chunk rank's prefill kernels and worker cost
+    by the true wave law (WAVE, TRUE's latency and latency_prefill), the kernels' grids FlashInfer's."""
+    costs, iterations = wave_costs(), []
+    chunk_cells = [("I", "eager", 8, [(0, 128), (0, 504), (32768, 128), (32768, 504), (131072, 504)]),
+                   ("I-alone", "eager", 0, [(0, 504), (32768, 504)]),
+                   ("L", "prefill_graph", 8, [(0, 1024), (0, 4088), (131072, 1024), (131072, 4088)])]
+    for cell, graph_mode, decodes, chunks in chunk_cells:
+        for index, (history, tokens) in enumerate(chunks):
+            row = rank_row(decodes, 16384, (history, tokens), graph_mode, "SUM_LEN")
+            prefix_walk, new_walk, prefix_waves, new_waves = costs.wave_attention_terms(*fit.logged_attention_inputs(row))
+            grid = [math.ceil(tokens / GEOMETRY["attn_tile_tokens"]) + decodes, 1, GEOMETRY["attn_kv_heads"]]
+            launch = {"grid": grid, "blocks_per_sm": math.prod(grid) / GEOMETRY["attn_sms"]}
+            kernels = {"ragged": {**launch, "ms": WAVE["alpha_wave"] * new_walk + WAVE["omega_wave"] * new_waves}}
+            if prefix_waves:
+                kernels["paged"] = {**launch, "ms": WAVE["beta_wave"] * prefix_walk + WAVE["omega_wave"] * prefix_waves}
+            worker_cost = (TRUE["latency"] + TRUE["latency_prefill_by_graph_mode"][graph_mode]
+                           + WAVE["gamma"] * row["local_tokens"] + sum(kernel["ms"] for kernel in kernels.values()))
+            iterations.append({"cell": cell, "config_index": index, "ranks": [row],
+                               "injections": [{"rank": 0, "history_tokens": history, "chunk_tokens": tokens}],
+                               "costs": {"ranks": [{"worker_cost_ms": worker_cost, "prefill_attention": kernels}]}})
+    return iterations
+
+
+class WaveAttentionTest(unittest.TestCase):
+    def test_uniform_ctas_run_in_waves(self):
+        costs = wave_costs()
+        # 504 tokens: 32 tiles x 4 KV heads = 128 CTAs, 2 waves of 108; 4088 tokens: 1024 CTAs, 10 waves.
+        self.assertEqual(costs.wave_attention_terms([(504, 32768)], []), (2 * 32768, 2 * 504, 2, 2))
+        self.assertEqual(costs.wave_attention_terms([(4088, 32768)], []), (10 * 32768, 10 * 4088, 10, 10))
+
+    def test_decodes_ride_in_the_tail_wave_slack(self):
+        costs = wave_costs()
+        # 8 decodes: 32 CTAs in the 88 free slots of the chunk's second wave; 30 decodes: 120, one more wave.
+        self.assertEqual(costs.wave_attention_terms([(504, 32768)], [8192] * 8), (2 * 32768, 2 * 504, 2, 2))
+        self.assertEqual(costs.wave_attention_terms([(504, 32768)], [8192] * 30), (2 * 32768 + 8192, 3 * 504, 3, 3))
+        # No prefix: the decodes are the longer class, one wave of their 32 CTAs.
+        self.assertEqual(costs.wave_attention_terms([(504, 0)], [8192] * 8), (8192, 2 * 504, 1, 2))
+        self.assertEqual(costs.wave_attention_terms([(504, 0)], []), (0, 2 * 504, 0, 2))
+
+    def test_batch_cost_uses_the_wave_model_for_a_chunk_batch(self):
+        costs = wave_costs(**WAVE, alpha=0.02, beta_decode=2e-5)
+        chunk, decode = simulator.Request(0, 504, 1, 32768), simulator.Request(0, 0, 1, 8192)
+        mixed, decode_only = simulator.Batch([(chunk, 504), (decode, 1)]), simulator.Batch([(decode, 1)])
+        self.assertAlmostEqual(mixed.cost(costs), costs.mixed_batch_attention([(504, 32768)], [8192]) + 0.012 * 505)
+        self.assertAlmostEqual(decode_only.cost(costs), 0.02 + 2e-5 * 8192 + 0.012)
+
+    def test_wave_law_from_synthetic_kernels(self):
+        iterations = wave_iterations()
+        geometry = fit.attention_geometry(iterations)
+        self.assertEqual(geometry, GEOMETRY)
+        wave_law = fit.fit_wave_attention(iterations, geometry, [1, 2])
+        self.assertEqual(wave_law["attn_wave_slots"], GEOMETRY["attn_sms"])
+        for name in ("beta_wave", "alpha_wave", "omega_wave"):
+            self.assertAlmostEqual(wave_law[name] / WAVE[name], 1, places=6)
+        chunk_law = fit.fit_wave_chunk_law(iterations, TRUE["latency"])
+        self.assertAlmostEqual(chunk_law["gamma"] / WAVE["gamma"], 1, places=6)
+        for mode in ("eager", "prefill_graph"):
+            self.assertAlmostEqual(chunk_law["latency_prefill_by_graph_mode"][mode],
+                                   TRUE["latency_prefill_by_graph_mode"][mode], places=5)
+
+    def test_wave_constants_round_trip_the_cost_file(self):
+        constants = {**exact_constants(), **WAVE, "attn_tile_tokens": 16, "attn_kv_heads": 4, "attn_wave_slots": 108}
+        with tempfile.TemporaryDirectory() as directory:
+            cost_path = Path(directory) / "qwen3_30b_a100_2w.yaml"
+            fit.write_cost_file(cost_path, constants, 458752)
+            system, _, _ = simulator.setup(["--config", str(cost_path), "--shy", "--requests", "1"])
+        self.assertEqual((system.cost.attn_tile_tokens, system.cost.attn_wave_slots, system.cost.attn_kv_heads),
+                         (16, 108, 4))
+        self.assertAlmostEqual(system.cost.beta_wave, WAVE["beta_wave"])
 
 
 if __name__ == "__main__":

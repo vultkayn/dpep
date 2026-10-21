@@ -781,6 +781,22 @@ simulated ceiling and real metrics; the ceiling's needs scipy, the trace's visua
   unpadded slopes (`fit_staircase_with_slope`); the law fitted on the cells' M_i is gone, and
   `moe_engine_check(iterations, costs)` reports M_i over the scan's law per gathered Σ instead.
   `fit_gathered_law` becomes `fit_transfer_law(iterations)`, `rank_spread(iterations, phase)` serving both.*
+- *Wave attention (decision E, user 2026-10-21; branch `wave-attention` of both repos, not on main).
+  Outline. thunderagent-replay `simulator.py` (~45 lines): `CostModel` gains `attn_tile_tokens` (u),
+  `attn_wave_slots` (S), `attn_kv_heads` (h_kv), `beta_wave`, `alpha_wave`, `omega_wave` (S = 0: the pairs
+  model, as today); `wave_attention_terms(chunks, decode_kv_tokens) -> (prefix_walk_tokens,
+  new_walk_tokens, prefix_waves, new_waves)` and `mixed_batch_attention(chunks, decode_kv_tokens)`;
+  `Batch.cost` uses the latter for a batch holding a chunk. `analysis/traces.py` (~15): `read_gpu_kernels`
+  keeps each kernel's grid and blocks per SM; `iteration_costs` adds per rank `prefill_attention`, FlashInfer's
+  paged and ragged prefill kernels (ms, grid, blocks per SM). `analysis/fit.py` (~80):
+  `attention_geometry(iterations)` (u, SMs and h_kv from the ragged kernel's grids),
+  `fit_wave_attention(iterations, geometry, ctas_per_sm_candidates)` (beta_wave, alpha_wave, omega_wave on
+  the chunk rank's two kernels, S = SMs x the best candidate), `fit_wave_chunk_law(iterations)` (gamma and
+  latency_prefill per graph mode on A_w minus the two kernels); `worker_cost_ms` calls `Batch.cost`'s
+  terms; `fit_platform` writes the wave law, alpha = c_d - gamma (the per-decode term of decode-only
+  batches), and keeps the pairs law and its hold-outs in the report. Config: `preflight.yaml`
+  `attention_waves.ctas_per_sm_candidates: [1, 2]`. Tests (~60): the wave terms (uniform CTAs reduce to
+  waves; decodes ride in the tail-wave slack), recovery of the wave constants, the cost file round trip.*
 - *`ceiling.py`: `probe_completion_times_s(path)` reads a probe's records; Student's t comes from scipy.*
 - *`compare.py`: `simulated_ceiling(simulator_args, cost_file)` takes the workload's arguments with the
   rest and fails if the run did not saturate; `real_metrics(client_records, start_ns, trace, warmup,
