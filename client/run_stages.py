@@ -364,7 +364,9 @@ def run_platform(configs_dir: Path, platform_name: str, results_dir: Path) -> No
             continue
         stage_name = f"{stage_index}-{stage['load'] or 'no_engine'}"
         run_dir = platform_dir / f"{stage_name}-{len(list(platform_dir.glob(f'{stage_name}-*'))) + 1}"
-        shutil.copytree(configs_dir, run_dir / "configs")
+        (run_dir / "configs").mkdir(parents=True)
+        for config_path in configs_dir.glob("*.yaml"):   # contents only: the network volume refuses chmod (copytree)
+            shutil.copyfile(config_path, run_dir / "configs" / config_path.name)
         if stage["load"] is None:
             for step in pending:
                 run_step(run, stage_index, stage, step, run_dir)
