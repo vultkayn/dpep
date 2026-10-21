@@ -1,10 +1,11 @@
 # check=skip=InvalidDefaultArgInFrom
-# (SGLANG_IMAGE has no default on purpose: configs/engine.yaml holds the digest, deploy.sh passes it.)
 # The study's image (PLAN §6.1, D11 revised 2026-10-21): SGLang v0.5.22 pinned by digest, what it lacks, and the
 # two checkouts the pod runs. Each checkout is a one-commit clone: `git describe` names the code of every run, and
 # no history ships in the image, which is public. Built by `bash pod/deploy.sh image <simulator_checkout>` from a
 # staging directory holding the two clones as interference-validation/ and thunderagent-replay/ (pod/README.md).
 ARG SGLANG_IMAGE
+# SGLANG_IMAGE blank? Build with `bash pod/deploy.sh image <simulator_checkout>`: it passes the digest of
+# configs/engine.yaml and assembles the build context. A plain `docker build` of this repository cannot work.
 FROM ${SGLANG_IMAGE}
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 ARG REPOSITORY
