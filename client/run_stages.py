@@ -157,7 +157,7 @@ def fit_and_simulate(configs: dict, cell_run_dirs: list[Path], moe_scan_path: Pa
     preflight_config, platform_config, replay_config = configs["preflight"], configs["platform"], configs["replay"]
     cost_file = fit_dir / "costs.yaml"
     fit.fit_platform(cell_run_dirs, moe_scan_path, range(*preflight_config["moe_scan"]["staircase_width_candidates"]),
-                     platform_config["kv_pool_tokens"], cost_file)
+                     preflight_config["attention_waves"], platform_config["kv_pool_tokens"], cost_file)
     workload_args = client_requests.simulator_workload_args(
         replay_config["workload"], replay_config["simulated_ceiling_requests"],
         replay_config["simulated_ceiling_rate_per_ms"], replay_config["seed"])

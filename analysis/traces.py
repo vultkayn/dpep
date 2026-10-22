@@ -19,7 +19,10 @@ Per rank and forward, in ms:
   only while the GPU is busy, so an idle period before the forward does not count (rank_layers);
 - moe_ms: per layer, from the end of its gather to the start of its combine, summed;
 - per collective, wait = the latest start over the ranks - its start, and transfer = its end - the
-  latest start (§7.2); gather_wait_ms, combine_wait_ms and transfer_ms are their sums.
+  latest start (§7.2); gather_wait_ms, combine_wait_ms and transfer_ms are their sums;
+- prefill_attention: FlashInfer's batch prefill kernels in a forward that holds a chunk, the paged one
+  (the chunks' cached prefixes and the decodes) and the ragged one (the new tokens): per kernel its ms,
+  summed over the layers, and the grid and blocks per SM of its launches, which fit.py's wave law reads.
 Per forward: transfer_ms (X_i) and moe_ms (M_i), means over the ranks, and layer_barrier_ms (H6),
 Σ_layers max_w (layer's own work) - max_w A_w.
 """
@@ -35,6 +38,8 @@ import yaml
 TRACE_COSTS_FILE = "trace_costs.jsonl"     # in the engine load's run directory: reduce_traces' rows
 TRACE_RANK = re.compile(r"-DP-(\d+)-")      # the attention-DP rank in a trace's file name
 GATHER, COMBINE = "moe_gather", "moe_combine"
+PREFILL_ATTENTION_KERNELS = {"paged": "BatchPrefillWithPagedKVCacheKernel",
+                             "ragged": "BatchPrefillWithRaggedKVCacheKernel"}   # name prefixes after "void flashinfer::"
 US_PER_MS = 1000
 
 
@@ -50,9 +55,10 @@ def kernel_group(name: str, kernel_classes: list[tuple[str, re.Pattern]]) -> str
 
 def read_gpu_kernels(trace_path: Path) -> list[dict]:
     """The GPU kernels of a trace (Chrome trace events of category "kernel"), by start time: name,
-    start_us, duration_us."""
+    start_us, duration_us, grid and blocks_per_sm (the profiler's launch arguments, None if absent)."""
     events = json.loads(gzip.decompress(trace_path.read_bytes()))["traceEvents"]
-    return sorted(({"name": event["name"], "start_us": event["ts"], "duration_us": event["dur"]}
+    return sorted(({"name": event["name"], "start_us": event["ts"], "duration_us": event["dur"],
+                    "grid": event.get("args", {}).get("grid"), "blocks_per_sm": event.get("args", {}).get("blocks per SM")}
                    for event in events if event.get("cat") == "kernel"), key=lambda kernel: kernel["start_us"])
 
 
@@ -138,17 +144,32 @@ def rank_layers(kernels: list[dict]) -> tuple[list[dict], dict[str, float]]:
     return layers, dict(group_ms)
 
 
+def prefill_attention(kernels: list[dict]) -> dict:
+    """One rank's FlashInfer batch prefill kernels in one forward, per kind of PREFILL_ATTENTION_KERNELS
+    that ran: ms (summed over the layers), grid and blocks_per_sm. Fails if a kind's launches differ in
+    grid, as they cannot within a forward (one plan for every layer)."""
+    by_kind = {}
+    for kind, prefix in PREFILL_ATTENTION_KERNELS.items():
+        launches = [kernel for kernel in kernels if prefix in kernel["name"]]
+        if launches:
+            assert len({str(kernel["grid"]) for kernel in launches}) == 1, f"{kind} launches of several grids"
+            by_kind[kind] = {"ms": sum(kernel["duration_us"] for kernel in launches) / US_PER_MS,
+                             "grid": launches[0]["grid"], "blocks_per_sm": launches[0]["blocks_per_sm"]}
+    return by_kind
+
+
 def iteration_costs(kernels_by_rank: dict[int, list[dict]]) -> dict:
     """The costs of one forward (module docstring) from each rank's kernels (split_iterations'): its
     transfer_ms, moe_ms and layer_barrier_ms, and ranks, in rank order, with worker_cost_ms,
-    transfer_ms, moe_ms, gather_wait_ms, combine_wait_ms and kernel_group_ms. Fails if the ranks ran
-    different numbers of layers."""
+    transfer_ms, moe_ms, gather_wait_ms, combine_wait_ms, kernel_group_ms and prefill_attention. Fails
+    if the ranks ran different numbers of layers."""
     layers_by_rank, group_ms_by_rank = zip(*(rank_layers(kernels_by_rank[rank]) for rank in sorted(kernels_by_rank)))
     assert len({len(layers) for layers in layers_by_rank}) == 1, "the ranks ran different numbers of layers"
     rank_costs = [{"worker_cost_ms": sum(layer["own_us"] for layer in layers) / US_PER_MS,
                    "moe_ms": sum(layer[COMBINE][0] - layer[GATHER][1] for layer in layers) / US_PER_MS,
-                   "transfer_ms": 0.0, "gather_wait_ms": 0.0, "combine_wait_ms": 0.0, "kernel_group_ms": group_ms}
-                  for layers, group_ms in zip(layers_by_rank, group_ms_by_rank)]
+                   "transfer_ms": 0.0, "gather_wait_ms": 0.0, "combine_wait_ms": 0.0, "kernel_group_ms": group_ms,
+                   "prefill_attention": prefill_attention(kernels_by_rank[rank])}
+                  for rank, layers, group_ms in zip(sorted(kernels_by_rank), layers_by_rank, group_ms_by_rank)]
     for same_layer in zip(*layers_by_rank):   # one layer, every rank
         for collective, wait_key in ((GATHER, "gather_wait_ms"), (COMBINE, "combine_wait_ms")):
             latest_start_us = max(layer[collective][0] for layer in same_layer)

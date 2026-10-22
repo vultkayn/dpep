@@ -6,7 +6,9 @@ Every law is fitted by least squares on relative error over per-configuration me
 and the MoE phase M_i are traces.py's; step times are join.py's. The MoE law is the MoE scan's (one
 rank's expert compute, client/moe_scan.py), checked against the cells' MoE phases. The transfer law is
 fitted on the rows the MoE gather actually holds, padding included. The simulator charges both on the
-iteration's tokens, and coupling term (d) is the difference. thunderagent-replay's checkout must be on
+iteration's tokens, and coupling term (d) is the difference. The attention of a batch holding a chunk
+follows the wave law of FlashInfer's two prefill kernels (fit_wave_attention, decision E); the pairs law
+(fit_chunk_law) is kept in the report for comparison. thunderagent-replay's checkout must be on
 PYTHONPATH.
 """
 import collections
@@ -120,6 +122,101 @@ def fit_chunk_law(iterations: list[dict], decode_law: dict) -> dict:
             "chunk_residuals": residuals.tolist()}
 
 
+def chunk_rank_points(iterations: list[dict]) -> list[tuple[dict, dict, dict]]:
+    """The chunk law's points: per injection of the traced I, I-alone and L iterations, the iteration,
+    the chunk rank's step row and its trace costs."""
+    return [(iteration, iteration["ranks"][injection["rank"]], iteration["costs"]["ranks"][injection["rank"]])
+            for iteration in traced(iterations, CHUNK_LAW_CELLS) for injection in iteration["injections"]]
+
+
+def attention_geometry(iterations: list[dict]) -> dict:
+    """The wave model's structural constants from the chunk rank's ragged prefill kernel (traces.py's
+    prefill_attention; one CTA per KV head and query tile, a decode a tile of its own, the KV never
+    split): attn_kv_heads, the grid's z; attn_sms, its CTAs over blocks per SM; attn_tile_tokens, the
+    power of two of chunk tokens per tile that gives every launch's tile count. Fails if the launches
+    disagree."""
+    launches = [(row, cost["prefill_attention"]["ragged"]) for _, row, cost in chunk_rank_points(iterations)]
+    kv_heads = {launch["grid"][2] for _, launch in launches}
+    sms = {round(math.prod(launch["grid"]) / launch["blocks_per_sm"]) for _, launch in launches}
+    tile_tokens = [tokens for tokens in (2 ** power for power in range(11))
+                   if all(sum(math.ceil(chunk["chunk_tokens"] / tokens) for chunk in row["chunks"]) + row["decodes"]
+                          == launch["grid"][0] for row, launch in launches)]
+    assert len(kv_heads) == len(sms) == len(tile_tokens) == 1, f"ragged launches disagree: {kv_heads} {sms} {tile_tokens}"
+    return {"attn_kv_heads": kv_heads.pop(), "attn_sms": sms.pop(), "attn_tile_tokens": tile_tokens[0]}
+
+
+def wave_law_describes(row: dict, cost: dict, costs: simulator.CostModel) -> bool:
+    """Whether the wave law (costs) describes a rank's paged prefill kernel (traces.py's prefill_attention):
+    its grid's x is the CTAs per KV head the law's KV split gives (CostModel.kv_chunk_tokens), and a chunk
+    leads its walk; decode CTAs that outwalk the chunks share SMs in pairs, twice as slow, which the
+    waves do not see."""
+    chunks, decode_kv_tokens = logged_attention_inputs(row)
+    tiles_and_walks = costs.prefix_tiles_and_walks(chunks, decode_kv_tokens)
+    chunk_tokens = costs.kv_chunk_tokens(tiles_and_walks)
+    ctas_per_kv_head = sum(tiles * math.ceil(max(walk, 1) / chunk_tokens) for tiles, walk in tiles_and_walks)
+    return (cost["prefill_attention"]["paged"]["grid"][0] == ctas_per_kv_head
+            and min(max(prefix for _, prefix in chunks), chunk_tokens)
+            >= min(max(decode_kv_tokens, default=0), chunk_tokens))
+
+
+def fit_wave_attention(iterations: list[dict], geometry: dict, attention_waves: dict) -> dict:
+    """beta_wave, alpha_wave and omega_wave (ms) from the chunk rank's two prefill kernels in the chunk
+    law's iterations (traces.py's prefill_attention ms) against CostModel.wave_attention_terms of its
+    logged batch: paged = beta_wave · prefix walk + omega_wave · prefix waves, ragged = alpha_wave ·
+    new-token walk + omega_wave · new waves, one median per configuration and kernel, fitted jointly.
+    The paged kernel's points are those the law describes (wave_law_describes).
+
+    geometry: attention_geometry's. attention_waves: preflight.yaml's; attn_wave_slots is attn_sms x
+        the ctas_per_sm_candidates entry (CTAs sharing an SM's throughput) whose fit has the least
+        root-mean-square relative error, attn_split_tiles FlashInfer's planner_ctas_per_sm x attn_sms /
+        attn_kv_heads, attn_min_kv_chunk its min_kv_chunk_tokens.
+    Returns the wave model's CostModel fields and the medians' relative residuals (wave_residuals).
+    """
+    structure = {"attn_tile_tokens": geometry["attn_tile_tokens"], "attn_kv_heads": geometry["attn_kv_heads"],
+                 "attn_split_tiles": attention_waves["planner_ctas_per_sm"] * geometry["attn_sms"] // geometry["attn_kv_heads"],
+                 "attn_min_kv_chunk": attention_waves["min_kv_chunk_tokens"]}
+
+    def fit_with_slots(ctas_per_sm: int) -> tuple:
+        costs = simulator.CostModel(**structure, attn_wave_slots=geometry["attn_sms"] * ctas_per_sm)
+        points = []
+        for iteration, row, cost in chunk_rank_points(iterations):
+            prefix_walk, new_walk, prefix_waves, new_waves = costs.wave_attention_terms(*logged_attention_inputs(row))
+            for kind, walks, waves in (("paged", (prefix_walk, 0), prefix_waves), ("ragged", (0, new_walk), new_waves)):
+                if kind in cost["prefill_attention"] and (kind == "ragged" or wave_law_describes(row, cost, costs)):
+                    points.append({"key": (iteration["cell"], iteration["config_index"], kind), "prefix_walk": walks[0],
+                                   "new_walk": walks[1], "waves": waves, "ms": cost["prefill_attention"][kind]["ms"]})
+        prefix_walk, new_walk, waves, kernel_ms = fit_costs.medians(
+            points, lambda p: p["key"], ("prefix_walk", "new_walk", "waves", "ms")).T
+        return fit_costs.fit(numpy.column_stack([prefix_walk, new_walk, waves]), kernel_ms)
+    rms_error = lambda ctas_per_sm: math.sqrt(numpy.mean(fit_with_slots(ctas_per_sm)[1] ** 2))
+    ctas_per_sm = min(attention_waves["ctas_per_sm_candidates"], key=rms_error)
+    (beta_wave, alpha_wave, omega_wave), residuals = fit_with_slots(ctas_per_sm)
+    return {**structure, "attn_wave_slots": geometry["attn_sms"] * ctas_per_sm, "beta_wave": beta_wave,
+            "alpha_wave": alpha_wave, "omega_wave": omega_wave, "wave_residuals": residuals.tolist()}
+
+
+def fit_wave_chunk_law(iterations: list[dict], latency: float) -> dict:
+    """gamma and latency_prefill per realised graph mode from the chunk rank's worker cost in the chunk
+    law's iterations beyond its two prefill kernels (measured): A_w - paged - ragged = latency +
+    latency_prefill(mode) + gamma · (C + N), one median per configuration and graph mode; latency is
+    the decode law's. Returns them, in ms, with chunk_iterations_by_graph_mode and the medians'
+    relative residuals (beyond_attention_residuals)."""
+    points = [{"key": (iteration["cell"], iteration["config_index"], row["graph_mode"]), "graph_mode": row["graph_mode"],
+               "tokens": row["local_tokens"],
+               "cost": cost["worker_cost_ms"] - sum(kernel["ms"] for kernel in cost["prefill_attention"].values())}
+              for iteration, row, cost in chunk_rank_points(iterations)]
+    graph_modes = sorted({point["graph_mode"] for point in points})
+    for point in points:
+        point["mode_index"] = graph_modes.index(point["graph_mode"])
+    mode_index, tokens, cost_ms = fit_costs.medians(points, lambda p: p["key"], ("mode_index", "tokens", "cost")).T
+    intercepts = [(mode_index == index).astype(float) for index in range(len(graph_modes))]
+    coefficients, residuals = fit_costs.fit(numpy.column_stack([*intercepts, tokens]), cost_ms)
+    return {"gamma": coefficients[-1],
+            "latency_prefill_by_graph_mode": {mode: coefficients[index] - latency for index, mode in enumerate(graph_modes)},
+            "chunk_iterations_by_graph_mode": dict(collections.Counter(point["graph_mode"] for point in points)),
+            "beyond_attention_residuals": residuals.tolist()}
+
+
 def fit_staircase_with_slope(tokens: numpy.ndarray, time_ms: numpy.ndarray, staircase_width: int) -> tuple:
     """intercept + per_token · ⌈tokens / staircase_width⌉ · staircase_width + per_unpadded_token · tokens
     by fit_costs.fit: ((intercept, per_token, per_unpadded_token), relative residuals). Where the width
@@ -190,12 +287,20 @@ def iteration_latency_ms(iteration: dict, costs: simulator.CostModel) -> float:
     return costs.latency + (costs.latency_prefill if any(rank["chunks"] for rank in iteration["ranks"]) else 0.0)
 
 
+def logged_attention_inputs(rank: dict) -> tuple[list[tuple[int, int]], list[int]]:
+    """A rank's logged batch (a step row) as the simulator's attention inputs: its chunks (chunk tokens,
+    cached prefix tokens) and its decodes' cached tokens, spread evenly (the row holds their sum)."""
+    per_decode, extra = divmod(rank["decode_kv_tokens"], rank["decodes"]) if rank["decodes"] else (0, 0)
+    return ([(chunk["chunk_tokens"], chunk["prefix_tokens"]) for chunk in rank["chunks"]],
+            [per_decode + (index < extra) for index in range(rank["decodes"])])
+
+
 def worker_cost_ms(rank: dict, costs: simulator.CostModel) -> float:
-    """Batch.cost of a rank's logged batch (a step row): its decodes, each attending to its cached
-    tokens, its chunks, and gamma per token."""
-    return (costs.attn_scale * (costs.alpha * rank["decodes"] + costs.beta_decode * rank["decode_kv_tokens"])
-            + sum(costs.attention(chunk["chunk_tokens"], chunk["prefix_tokens"]) for chunk in rank["chunks"])
-            + costs.gamma * rank["local_tokens"])
+    """Batch.cost of a rank's logged batch (a step row, as logged_attention_inputs reads it)."""
+    chunks, decode_kv_tokens = logged_attention_inputs(rank)
+    return simulator.Batch([(simulator.Request(0.0, tokens, 1, prefix), tokens) for tokens, prefix in chunks]
+                           + [(simulator.Request(0.0, 0, 1, kv_tokens), 1) for kv_tokens in decode_kv_tokens]
+                           ).cost(costs)
 
 
 def predicted_step_ms(iteration: dict, costs: simulator.CostModel) -> float:
@@ -292,40 +397,48 @@ def write_cost_file(path: Path, constants: dict, kv_pool_tokens: int) -> None:
                     f"in {path.stem}.report.json\n" + "\n".join([*lines, f"memory_capacity: {kv_pool_tokens}"]) + "\n")
 
 
-def fit_platform(cell_run_dirs: list[Path], moe_scan_path: Path, width_candidates: range, kv_pool_tokens: int,
-                 cost_file_path: Path) -> dict:
+def fit_platform(cell_run_dirs: list[Path], moe_scan_path: Path, width_candidates: range,
+                 attention_waves: dict, kv_pool_tokens: int, cost_file_path: Path) -> dict:
     """Every law of PLAN §6.5 for one platform, from the controlled cells of its engine loads.
 
     cell_run_dirs: the run directories of the loads that ran cells (large_chunk, sarathi).
     moe_scan_path, width_candidates: fit_moe_scan's (preflight.yaml's staircase_width_candidates as a
         range).
+    attention_waves: fit_wave_attention's (preflight.yaml's).
     kv_pool_tokens: the platform's KV pool per rank (D6), the cost file's memory_capacity.
     cost_file_path: where to write the cost file; the report (every fitted value, residuals, the MoE
-        law's engine check, coupling terms, hold-out errors) goes next to it as <stem>.report.json.
-    Returns the constants. latency_prefill is that of the graph mode most chunk iterations realised;
-    the others are in the report. The simulator's MoE convention is single-GPU equivalents divided by
-    the workers, so the scan's one-rank MoE law is multiplied by them; the transfer law is not.
+        law's engine check, coupling terms, hold-out errors, and the pairs law of attention with its
+        hold-outs, for comparison) goes next to it as <stem>.report.json.
+    Returns the constants. The attention of a batch holding a chunk is the wave law's; alpha is then
+    only the per-decode term of decode-only batches, c_d beyond gamma. latency_prefill is that of the
+    graph mode most chunk iterations realised; the others are in the report. The simulator's MoE
+    convention is single-GPU equivalents divided by the workers, so the scan's one-rank MoE law is
+    multiplied by them; the transfer law is not.
     """
     iterations = [iteration for run_dir in cell_run_dirs for iteration in cell_iterations(run_dir)]
     n_workers = len(iterations[0]["ranks"])
     decode_law = fit_decode_law(iterations)
-    chunk_law = fit_chunk_law(iterations, decode_law)
+    wave_attention = fit_wave_attention(iterations, attention_geometry(iterations), attention_waves)
+    wave_chunk_law = fit_wave_chunk_law(iterations, decode_law["latency"])
     moe_law = fit_moe_scan(moe_scan_path, width_candidates)
     transfer_law = fit_transfer_law(iterations)
-    modes = chunk_law["chunk_iterations_by_graph_mode"]
-    constants = {**decode_law, **chunk_law, **moe_law,
-                 "latency_prefill": chunk_law["latency_prefill_by_graph_mode"][max(modes, key=modes.get)],
+    most_realised = lambda law: law["latency_prefill_by_graph_mode"][
+        max(law["chunk_iterations_by_graph_mode"], key=law["chunk_iterations_by_graph_mode"].get)]
+    constants = {**decode_law, **wave_attention, **wave_chunk_law, **moe_law,
+                 "latency_prefill": most_realised(wave_chunk_law),
+                 "alpha": decode_law["decode_per_request"] - wave_chunk_law["gamma"],
                  "moe_intercept": moe_law["scan_intercept_ms"] * n_workers,
                  "moe_per_token": moe_law["scan_per_token_ms"] * n_workers,
                  "moe_per_unpadded_token": moe_law["scan_per_unpadded_token_ms"] * n_workers,
                  "ep_transfer_intercept": transfer_law["intercept"], "ep_transfer_per_token": transfer_law["per_token"],
                  "attn_scale": 1.0}
-    # The simulator's per-decode term is alpha + gamma; what c_d has beyond it is a per-request decode cost.
-    constants["delta_decode"] = decode_law["decode_per_request"] - chunk_law["alpha"] - chunk_law["gamma"]
+    pairs_law = fit_chunk_law(iterations, decode_law)
+    pairs_constants = {**constants, **pairs_law, "latency_prefill": most_realised(pairs_law), "attn_wave_slots": 0}
     write_cost_file(cost_file_path, constants, kv_pool_tokens)
     report = {"constants": constants, "moe_engine_check": moe_engine_check(iterations, cost_model(constants)),
               "transfer_law": transfer_law, "coupling": coupling_residuals(iterations, constants),
-              "holdout": holdout_errors(iterations, constants)}
+              "holdout": holdout_errors(iterations, constants),
+              "pairs_law": {**pairs_law, "holdout": holdout_errors(iterations, pairs_constants)}}
     report_path = cost_file_path.with_name(cost_file_path.stem + ".report.json")
     report_path.write_text(json.dumps(report, indent=1, default=float))
     return constants

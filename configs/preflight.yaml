@@ -47,3 +47,9 @@ moe_scan:   # after PF3's tuning, on one GPU: the staircase of the MoE expert co
                                            # = 8,704; a stair is 16 x BLOCK_SIZE_M >= 256 tokens: >= 16 points each
   repeats: 20                              # timed runs per point, the median kept (estimate)
   staircase_width_candidates: [16, 2064, 16]  # the widths the fit tries (tokens): start, stop (exclusive), step
+
+attention_waves:   # the wave law of a chunk batch's attention, FlashInfer's prefill kernels (PLAN §6.5, decision E)
+  ctas_per_sm_candidates: [1, 2]   # CTAs sharing one SM's throughput, a wave being SMs x this many; the fit
+                                   # keeps the best
+  planner_ctas_per_sm: 2           # FlashInfer's KV split plans for 2 CTAs per SM (scheduler.cuh num_blocks_per_sm)
+  min_kv_chunk_tokens: 128         # and its shortest KV chunk, 128 / page size 1 (scheduler.cuh min_kv_chunk_size)
