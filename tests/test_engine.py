@@ -36,7 +36,8 @@ class BuildServerCommandTest(unittest.TestCase):
                     self.assertEqual(flags.get("--max-total-tokens"), str(platform_config["kv_pool_tokens"]) if pinned else None)
                     self.assertEqual(flags["--attn-dp-size"], str({**ENGINE["server_flags"], **platform_config["server_flags"]}["attn_dp_size"]))
                     self.assertEqual("--enable-prefill-delayer" in flags, load_name == "prefill_delayer")
-                    self.assertEqual("--chunked-prefill-size" in flags, load_name in ("large_chunk", "sarathi"))
+                    self.assertEqual("--chunked-prefill-size" in flags,
+                                     load_name in ("large_chunk", "sarathi", "sarathi_256"))
                     self.assertNotIn("--pin-kv-pool", flags)
                     self.assertNotIn("--export-metrics-to-file-dir", flags)
                     self.assertEqual(environment["IVSG_GATE_DIR"], ENGINE["admission_gate_dir"])

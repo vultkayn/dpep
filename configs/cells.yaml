@@ -57,6 +57,14 @@ cells:
       - {population: {all: [8, 16384]}, injections: [[0, 32768, 504]]}
       - {population: {all: [8, 16384]}, injections: [[0, 131072, 128]]}
       - {population: {all: [8, 16384]}, injections: [[0, 131072, 504]]}
+  - name: I-256             # I's population at Sarathi's half budget, 248 = 256 - 8, between I's C = 128 and 504
+    load: sarathi_256       # at every H (P2's stage 9 alone; user, 2026-10-22: chunk 512 interferes)
+    plain_repeats: 5
+    profiled_repeats: 2
+    configs:
+      - {population: {all: [8, 16384]}, injections: [[0, 0, 248]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 32768, 248]]}
+      - {population: {all: [8, 16384]}, injections: [[0, 131072, 248]]}
   - name: I-alone           # a chunk with no decodes anywhere; eager by construction (PLAN §4)
     load: sarathi
     plain_repeats: 5

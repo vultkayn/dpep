@@ -51,6 +51,9 @@ loads:   # flag overrides per engine load (PLAN §6.1); an absent flag keeps SGL
   sarathi:           # controlled cells, then the Sarathi replays
     chunked_prefill_size: 2048     # 512 per rank: the simulator's sarathi token_budget
     enable_mixed_chunk: true       # running decodes count against the chunk budget (the Sarathi rule)
+  sarathi_256:       # cell I-256 alone, P2's stage 9 (user, 2026-10-22): Sarathi at half its chunk budget
+    chunked_prefill_size: 1024     # 256 per rank
+    enable_mixed_chunk: true
   baseline: {}       # SGLang's default scheduling: 8192 -> 2048 per rank, prefill-only batches
   prefill_delayer:   # baseline + the delayer, with its defaults (30 delay passes, watermark and queue trigger off)
     enable_prefill_delayer: true

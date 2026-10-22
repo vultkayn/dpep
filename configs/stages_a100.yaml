@@ -1,0 +1,14 @@
+# P2's run order: stages.yaml's (PLAN §6.1), then stage 9 (user, 2026-10-22): chunk 512 interferes (cell I), so
+# a short controlled run at Sarathi's half budget, cell I-256 alone, after the replays. No census: the kernels
+# are Sarathi's, whose census ran in stage 4.
+- {load: null,            steps: [hardware_checks]}
+- {load: baseline,        steps: [readback]}
+- {load: prefill_delayer, steps: [readback]}
+- {load: large_chunk,     steps: [readback, census, cells]}
+- {load: sarathi,         steps: [readback, routing_check, census, cells, overhead_check, peak_memory,
+                                  fit, ceiling_probe]}
+- {load: baseline,        steps: [readback, peak_memory, ceiling_probe]}
+- {load: prefill_delayer, steps: [readback, ceiling_probe, choose_rates, replays]}
+- {load: baseline,        steps: [readback, replays]}
+- {load: sarathi,         steps: [readback, replays]}
+- {load: sarathi_256,     steps: [readback, cells]}

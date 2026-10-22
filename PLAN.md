@@ -559,6 +559,12 @@ iteration (1-token extends) plus 10 settle steps, which are discarded.
 | **I-split** | population (8, 16K) on ranks 1-3, rank 0 empty; rank 0 injects (128K, 504) on load 1, and (0, 2040), (128K, 2040) on load 2 | 3 | 5 + 2 | 242 (72) | hold-out: a prefill-only rank next to decoding ranks, the chunk iteration of the baseline and PrefillDelayer policies |
 | **Total, per platform** | **loads 2 and 1** | **27** | | **~1,730 (~485)** ≈ 6,900 rank forwards | |
 
+*Added 2026-10-22, P2 only (user). Cell I shows that chunk 512 interferes: at H = 0 one rank's
+504-token chunk takes every rank's iteration from 23.5 to 73.6 ms, and at H = 128K to 480 ms. So
+**I-256** runs after the replays, as stage 9 (`stages_a100.yaml`), on a load `sarathi_256` that is
+Sarathi at a 256-token budget per rank. It keeps I's population and injects (H, 248) at H ∈ {0, 32K,
+128K}, between I's C = 128 and 504 at every H. It costs ~6 min of pod time and feeds no fit.*
+
 A profiled repeat is a ~12-iteration window around its injection (or 20
 steps of a population), traced on all 4 ranks. The measurement itself is
 ~2-3 min of GPU time per platform. The stage's ~20 min of wall time is

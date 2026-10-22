@@ -13,7 +13,7 @@ mem_fraction_static: 0.90       # SGLang's default caps the pool below 524288: 0
                                 # the image, 2026-10-22). 0.90 only lifts that cap, to ~570K (estimate): --max-total-tokens
                                 # still sets the pool, leaving ~13 GiB for the graphs and the activations
 server_flags: {}                # overrides of engine.yaml's server_flags: none (the bring-up's single rank sets some)
-stages_file: stages.yaml        # the stages run (client/run_stages.py)
+stages_file: stages_a100.yaml   # the stages run (client/run_stages.py): stages.yaml's, then stage 9, cell I-256
 cells_file: cells.yaml          # the controlled cells, and the pacing of every cell
 moe_tuning_batch_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192]
                                 # PF3 tunes these Σ (D7): the tuning script's defaults, plus 6144 and 8192 for the
