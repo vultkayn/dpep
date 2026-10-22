@@ -102,7 +102,10 @@ def real_metrics(client_records: list[dict], start_ns: int, trace: dict, warmup:
         simulator's); a request's TBT are the gaps between its tokens' arrivals at the client.
     trace: the run in the simulator's trace schema (to_sim_trace.build_trace): the iterations, the
         retractions as preemptions, and the backlog (the requests waiting in the first iteration
-        that starts after the last arrival).
+        that starts after the last arrival). Under sampled windows (steps.traced, D17) an untraced
+        iteration's time is its latency and host, as visualize.py reads it; dp_util and the MoE and
+        transfer totals and shares cover the window's traced iterations only, which the windows place
+        around requests' first chunks.
     Returns the metrics in ms and tokens per ms.
     """
     n_requests = len(client_records)
@@ -110,13 +113,17 @@ def real_metrics(client_records: list[dict], start_ns: int, trace: dict, warmup:
     measured = client_records[first:max(first + 1, n_requests - int(cooldown * n_requests))]
     completed = [(record["arrival_time"], [(t - start_ns) / NS_PER_MS for t in record["token_ns"]])
                  for record in measured if record["end_ns"] is not None]
-    steps = {name: numpy.array(values, float) for name, values in trace["steps"].items()}
-    step_ms = steps["latency"] + steps["attn_max"] + steps["ep_transfer"] + steps["moe"] + steps["host"]
+    steps = {name: numpy.array(values, float) for name, values in trace["steps"].items()}   # None: NaN
+    traced = steps.get("traced", numpy.ones_like(steps["start"])).astype(bool)
+    cost = {part: numpy.nan_to_num(steps[part]) for part in ("attn_max", "attn_mean", "ep_transfer", "moe")}
+    step_ms = steps["latency"] + cost["attn_max"] + cost["ep_transfer"] + cost["moe"] + steps["host"]
     window_start, window_end = measured[0]["arrival_time"], measured[-1]["arrival_time"]
     in_window = (steps["start"] >= window_start) & (steps["start"] < window_end)
     if not in_window.any():
         in_window[:] = True
     span_ms = step_ms[in_window].sum()
+    costed = in_window & traced
+    costed_ms = step_ms[costed].sum()
     last_arrival = client_records[-1]["arrival_time"]
     after_last_arrival = numpy.flatnonzero(steps["start"] >= last_arrival)
     backlog = sum(trace["workers"]["waiting"][after_last_arrival[0]]) if len(after_last_arrival) else 0
@@ -132,10 +139,10 @@ def real_metrics(client_records: list[dict], start_ns: int, trace: dict, warmup:
             "iteration_mean": span_ms / in_window.sum(),
             "prefill_only_share": step_ms[in_window & (steps["decode_tokens"] == 0)].sum() / span_ms,
             "decode_only_share": step_ms[in_window & (steps["prefill_tokens"] == 0)].sum() / span_ms,
-            "dp_util": steps["attn_mean"][in_window].sum() / steps["attn_max"][in_window].sum(),
-            "moe_total": steps["moe"][in_window].sum(), "moe_share": steps["moe"][in_window].sum() / span_ms,
-            "ep_transfer_total": steps["ep_transfer"][in_window].sum(),
-            "ep_transfer_share": steps["ep_transfer"][in_window].sum() / span_ms}
+            "dp_util": cost["attn_mean"][costed].sum() / cost["attn_max"][costed].sum(),
+            "moe_total": cost["moe"][costed].sum(), "moe_share": cost["moe"][costed].sum() / costed_ms,
+            "ep_transfer_total": cost["ep_transfer"][costed].sum(),
+            "ep_transfer_share": cost["ep_transfer"][costed].sum() / costed_ms}
 
 
 def comparison_table(real: dict, simulated: dict) -> list[dict]:

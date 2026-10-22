@@ -120,8 +120,9 @@ def build_trace(run_dir: Path, replay_records_path: Path, profile_windows_path: 
         assert all(previous_key(rank) in step_rows for rank in ranks), \
             f"forward {iteration['forward_ct'] - 1} missing from the step log of a rank"
         at_start = [step_rows[previous_key(rank)] for rank in ranks]   # the queue and KV at the iteration's start
-        prefill_ms = [sum(costs.attention(chunk["chunk_tokens"], chunk["prefix_tokens"])
-                          + costs.gamma * chunk["chunk_tokens"] for chunk in rank["chunks"]) for rank in ranks]
+        # The chunks alone as a batch, as simulator.Trace.iteration's prefill_share (the wave model's too).
+        prefill_ms = [fit.worker_cost_ms({**rank, "decodes": 0, "decode_kv_tokens": 0}, costs) if rank["chunks"] else 0.0
+                      for rank in ranks]
         worker_rows = {
             "cost": [None if cost is None else round(cost, 3) for cost in worker_costs], "prefill_tokens": prefill_tokens,
             "decode_tokens": [rank["decodes"] for rank in ranks],

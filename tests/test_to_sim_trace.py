@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import simulator
 import yaml
 
 from analysis import compare, to_sim_trace, traces
@@ -136,6 +137,21 @@ class BuildTraceTest(unittest.TestCase):
                                         if json.loads(line).get("forward_ct") != 0))
         with self.assertRaises(AssertionError):
             to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.windows_path, self.simulator_args, self.cost_file)
+
+    def test_prefill_share_is_the_simulators_under_the_wave_model(self):
+        # Forward 3 on rank 0: request 2's chunk beside request 0's decode. The chunks alone as a batch over the
+        # whole batch, simulator.Trace.iteration's rule, whatever the attention model.
+        wave = {**COSTS, "attn_tile_tokens": 16, "attn_kv_heads": 4, "attn_wave_slots": 108, "beta_wave": 3e-5,
+                "alpha_wave": 2e-5, "omega_wave": 0.01}
+        self.cost_file.write_text(yaml.safe_dump(wave))
+        trace = to_sim_trace.build_trace(self.run_dir, self.replay_records_path, self.windows_path, self.simulator_args,
+                                         self.cost_file)
+        prefix, n_prefill = self.request_list[2]["prefix"], self.request_list[2]["n_prefill"]
+        chunk = (simulator.Request(0.0, n_prefill, 1, prefix), n_prefill)
+        decode = (simulator.Request(0.0, 0, 1, sum(self.request_list[0][key] for key in ("prefix", "n_prefill")) + 1), 1)
+        costs = simulator.CostModel(**wave)
+        self.assertEqual(trace["workers"]["prefill_share"][2][0],
+                         round(simulator.Batch([chunk]).cost(costs) / simulator.Batch([chunk, decode]).cost(costs), 4))
 
     def test_request_without_a_pick(self):
         # A cooldown request the replay cancelled before the controller dispatched it: None, as the
