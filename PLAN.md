@@ -590,6 +590,13 @@ fitted per realised mode (§6.5).
 written to JSONL (arrival, prefix, n_prefill, n_decode) together with the
 simulator commit. The client and the simulator read the same list.
 
+*Revised 2026-10-22, from P2 on (user): the prefixes are scaled down to a
+50K median and drawn from a log-t, `logt:mu=10.820,sigma=0.2789,df=3`
+(thunderagent-replay's `logt` family), for a sharper centre and heavier
+tails than the lognormal at the same log-space SD: ~9 resident requests
+per rank on P2 instead of ~6, 0.78 % clipped at 200K
+(`analysis/p2_prefix_distribution/`). P2 replays at the high rate only.*
+
 Caps applied identically to both (D4): prefix `hi=200000` (clips ~1.5 %),
 n_decode `hi=8192` (clips ~2.4 %). Without the cap, a single 65K-token
 decode would keep a run alive for ~40 min.
