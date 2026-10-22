@@ -166,6 +166,18 @@ scheduling, so the pool must fit the baseline's margin. Weights take
 - **Load 2 (cell L) does not pin the pool.** Its 4096-token chunk raises
   SGLang's reserve to ~27 GB, which leaves a default pool of ~400K (A100)
   to ~570K (RTX) tokens per GPU, above the ~260K that L needs.
+- *Revised 2026-10-22, before P2: SGLang's own resolution of P2's launch
+  commands (in the image, the GPU's 81,920 MiB faked) gives default
+  fractions of 0.825 on Sarathi, 0.713 on the baseline and PrefillDelayer,
+  0.562 on load 2. Its reserve also counts the decode CUDA graphs of 512
+  running requests over 4 DP ranks, ~10 GiB
+  (`arg_groups/memory_hook.py:359-401`), which the margins above leave
+  out. At the bring-up's measured memory (78.06 GiB free before the
+  weights) the default caps P2's pool at ~522K and ~427K tokens, below
+  512K, so `platform_a100.yaml` sets 0.90, which only lifts the cap. Load
+  2's default pool is ~298K, not ~400K: above L's ~275K at its largest
+  configuration. The same check predicts the bring-up's load-2 pool within
+  2.4 % (238,583 vs 233,038 measured).*
 - **FP8 KV is not proposed.** It would double every figure, but it
   changes the attention cost being measured, and the A100 has no FP8
   tensor cores.

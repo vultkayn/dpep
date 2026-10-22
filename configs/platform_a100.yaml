@@ -7,7 +7,11 @@ cache_dir: /opt/cache/sm_80          # every JIT cache, on container disk (PLAN 
 moe_config_dir: /workspace/cache/sm_80/moe_configs   # SGLANG_MOE_CONFIG_DIR: the tuned E=32,N=768 JSON under
                                      # configs/triton_<version>/ (D7; fused_moe_triton_config.py:89-103)
 kv_pool_tokens: 524288          # KV tokens per rank: 512K, shared by the three replay loads (D6, PLAN §3)
-mem_fraction_static: null       # null: SGLang's default; raise it if PF4 reports a pool below kv_pool_tokens
+mem_fraction_static: 0.90       # SGLang's default caps the pool below 524288: 0.825 on sarathi (~522K), 0.713 on
+                                # baseline and prefill_delayer (~427K), its reserve counting the decode graphs of 512
+                                # running requests over 4 ranks (arg_groups/memory_hook.py:283-401; resolved by SGLang in
+                                # the image, 2026-10-22). 0.90 only lifts that cap, to ~570K (estimate): --max-total-tokens
+                                # still sets the pool, leaving ~13 GiB for the graphs and the activations
 server_flags: {}                # overrides of engine.yaml's server_flags: none (the bring-up's single rank sets some)
 stages_file: stages.yaml        # the stages run (client/run_stages.py)
 cells_file: cells.yaml          # the controlled cells, and the pacing of every cell
