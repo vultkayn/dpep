@@ -32,9 +32,12 @@ NS_PER_S = 1_000_000_000
 def client_session(server_url: str) -> aiohttp.ClientSession:
     """The HTTP session of every client request to the engine at server_url. No overall timeout: a
     request lives as long as its queueing and decode, minutes. No connection limit: every request in
-    the system holds a connection, and aiohttp's default limit (100) would hold back a population."""
+    the system holds a connection, and aiohttp's default limit (100) would hold back a population.
+    Idle connections are dropped after 1 s, before SGLang's uvicorn closes them (SGLANG_TIMEOUT_KEEP_ALIVE,
+    5 s): with aiohttp's default 15 s, a request sent on a connection as the server closes it fails with
+    ServerDisconnectedError (P2's stage 4 cells, I-alone, 2026-10-22)."""
     return aiohttp.ClientSession(base_url=server_url, timeout=aiohttp.ClientTimeout(total=None),
-                                 connector=aiohttp.TCPConnector(limit=0),
+                                 connector=aiohttp.TCPConnector(limit=0, keepalive_timeout=1),
                                  headers={"Content-Type": "application/json"})
 
 
