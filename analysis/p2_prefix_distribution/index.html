@@ -1,0 +1,123 @@
+<title>P2 Prefix Distributions</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+  /* Layout: one reading column; the plots sit on white plates so they read in both themes; the table scrolls on its own. */
+  :root {
+    --bg: #f6f7f9; --fg: #1c2230; --muted: #5a6475; --rule: #d9dde5; --plate: #ffffff;
+    --accent: #c4541f; --accent-soft: #fbe9df;
+    --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #12161d; --fg: #e4e8ef; --muted: #9aa4b5; --rule: #2a3140; --plate: #ffffff;
+      --accent: #f08a55; --accent-soft: #3a2419; color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #12161d; --fg: #e4e8ef; --muted: #9aa4b5; --rule: #2a3140; --plate: #ffffff;
+    --accent: #f08a55; --accent-soft: #3a2419; color-scheme: dark;
+  }
+  body { background: var(--bg); color: var(--fg); font: 15px/1.55 var(--sans); }
+  main {
+    max-width: 980px; margin: 0 auto; display: grid; gap: 28px;
+    padding-block: 32px 56px;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+  }
+  header { display: grid; gap: 6px; }
+  .eyebrow { font: 500 12px/1.2 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  h1 { font-size: 28px; line-height: 1.2; margin: 0; font-weight: 600; text-wrap: balance; }
+  h2 { font-size: 18px; margin: 0; font-weight: 600; text-wrap: balance; }
+  p { margin: 0; max-width: 68ch; }
+  .lede { color: var(--muted); }
+  code, .mono { font-family: var(--mono); font-size: 13px; }
+  .pick {
+    display: grid; gap: 8px; padding: 16px 18px; border-radius: 8px;
+    background: var(--accent-soft); border: 1px solid var(--accent);
+  }
+  .pick code { font-size: 14px; color: var(--fg); overflow-wrap: anywhere; }
+  section { display: grid; gap: 12px; min-width: 0; }
+  figure { margin: 0; display: grid; gap: 8px; }
+  figure img { display: block; width: 100%; height: auto; background: var(--plate); border: 1px solid var(--rule); border-radius: 6px; }
+  figcaption { color: var(--muted); font-size: 14px; max-width: 72ch; }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--rule); border-radius: 6px; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: 13.5px; }
+  th, td { padding: 8px 10px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--rule); }
+  th { font-weight: 500; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  th:first-child, td:first-child { text-align: left; }
+  tr:last-child td { border-bottom: 0; }
+  tr.rec td { background: var(--accent-soft); font-weight: 500; }
+  td .sub { display: block; font: 12px var(--mono); color: var(--muted); font-weight: 400; }
+  ul { margin: 0; padding-left: 20px; display: grid; gap: 6px; max-width: 72ch; }
+  .note { color: var(--muted); font-size: 13.5px; }
+</style>
+
+<main>
+  <header>
+    <span class="eyebrow">Interference validation · P2, 4× A100-SXM4-80GB · 2026-10-22</span>
+    <h1>Cached-prefix distribution for the P2 replay</h1>
+    <p class="lede">The agent_70k replay's mock prefixes, scaled down to a 50K median with a sharper centre and heavier tails. Each candidate is compared with today's 70K log-normal. Every candidate keeps the 200K cap (D4).</p>
+  </header>
+
+  <div class="pick">
+    <span class="eyebrow">Recommended</span>
+    <code>logt:mu=10.820,sigma=0.2789,df=3,hi=200000</code>
+    <p>Log-t, df 3, with the same log-space standard deviation as today's log-normal (0.483). 52 % of prefixes fall within 0.8–1.25× the median, against 36 % for a log-normal. Its p99 is 177K against 154K. It clips 0.78 % at 200K, about 2 requests in 300, and gives ~8.9 resident requests per rank against 6.4 today. A milder fallback is df 5: <code>logt:mu=10.820,sigma=0.3741,df=5,hi=200000</code>.</p>
+  </div>
+
+  <section>
+    <h2>Density</h2>
+    <figure>
+      <img src="prefix_density.png" alt="Density of the prefix length on a log axis: the log-t df 3 peaks highest at 50K, the log-normals are broader, the current distribution is centred at 70K; the 200K cap is marked.">
+      <figcaption>Density per unit of ln(tokens). Matching the standard deviation forces a lower df to put more mass at the median and in the far tails, and less in between.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Upper tail</h2>
+    <figure>
+      <img src="prefix_survival.png" alt="Survival function on log-log axes: past about 150K tokens the log-t curves stay above the 50K log-normal, which falls off steeply; at the 200K cap df 3 is at 0.78 %.">
+      <figcaption>P(prefix &gt; x) before the cap; its value at 200K is the fraction clipped. The dotted line marks one request in a 300-request replay.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>The 300 prefixes a replay would get (seed 42)</h2>
+    <figure>
+      <img src="prefix_draws_300_seed42.png" alt="Histograms of 300 draws: the 50K log-normal is broad, the log-t df 5 is narrower, the log-t df 3 is the most concentrated around 50K with a few requests near 200K.">
+      <figcaption>Drawn through thunderagent-replay's own request generator, with a log-t sampler added at run time. The exact 300-request list depends on how the sampler is written once it is in the simulator.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Candidates</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Candidate</th><th>p10</th><th>p50</th><th>p90</th><th>p99</th><th>Mean (capped)</th><th>Clipped at 200K</th><th>Within 0.8–1.25×</th><th>Resident / rank</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Current, 70K log-normal<span class="sub">lognormal:mu=11.156,sigma=0.483</span></td><td>37.7K</td><td>70.0K</td><td>130.0K</td><td>200K*</td><td>78.0K</td><td>1.49 %</td><td>35.6 %</td><td>6.38</td></tr>
+          <tr><td>Log-normal, 50K<span class="sub">lognormal:mu=10.820,sigma=0.483</span></td><td>26.9K</td><td>50.0K</td><td>92.9K</td><td>153.8K</td><td>56.1K</td><td>0.21 %</td><td>35.6 %</td><td>8.69</td></tr>
+          <tr class="rec"><td>Log-t df 3, matched SD<span class="sub">logt:mu=10.820,sigma=0.2789,df=3</span></td><td>31.7K</td><td>50.0K</td><td>79.0K</td><td>177.4K</td><td>54.5K</td><td>0.78 %</td><td>51.8 %</td><td>8.94</td></tr>
+          <tr><td>Log-t df 5, matched SD<span class="sub">logt:mu=10.820,sigma=0.3741,df=5</span></td><td>28.8K</td><td>50.0K</td><td>86.9K</td><td>176.1K</td><td>55.6K</td><td>0.70 %</td><td>42.3 %</td><td>8.77</td></tr>
+          <tr><td>Log-t df 8, matched SD<span class="sub">logt:mu=10.820,sigma=0.4183,df=8</span></td><td>27.9K</td><td>50.0K</td><td>89.7K</td><td>168.0K</td><td>55.9K</td><td>0.53 %</td><td>39.2 %</td><td>8.73</td></tr>
+          <tr><td>Log-t df 5, matched IQR<span class="sub">logt:mu=10.820,sigma=0.4483,df=5</span></td><td>25.8K</td><td>50.0K</td><td>96.9K</td><td>200K*</td><td>57.7K</td><td>1.36 %</td><td>36.0 %</td><td>8.48</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">All with <code>hi=200000</code>. 200K* is at the cap. Resident per rank = 524,288 / (mean prefix + 2,959 new tokens + 1,208 decode tokens), using the P2 pool per rank.</p>
+  </section>
+
+  <section>
+    <h2>What it changes on the pod</h2>
+    <ul>
+      <li>thunderagent-replay has no log-t family yet. It needs one new entry in <code>DISTS</code> (<code>simulator.py:254</code>). The client and the simulator then read the same string.</li>
+      <li>The ceiling probes and the replays both draw from <code>replay.yaml</code>'s <code>prefix_dist</code>, so the change must reach the pod before the first ceiling probe (stage 4).</li>
+      <li>About 9 requests are resident per rank instead of 6, so the probe's in-system count rises from 48 to about 72 (twice what the pool holds).</li>
+      <li>No lower floor is needed. 0.5 % of df 3 draws fall below 10K, and short prefixes are cheap. <code>lo=12500</code> would mirror the cap if you want the clipping symmetric.</li>
+    </ul>
+  </section>
+</main>

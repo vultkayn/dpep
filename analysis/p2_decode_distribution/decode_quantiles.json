@@ -1,0 +1,42 @@
+{
+  "note": "n_decode of the agent_70k replay: ln ln X ~ N(mu, sigma), X rounded and clipped to [1, hi] (simulator.sample). Quantiles analytic, rounded to integers; 'after_cap' applies hi=8192. Means by numerical integration of E[min(X, hi)] (rounding ignored). draw_300_seed42: client/requests.py generate_request_list(replay.yaml workload, 300, rate, seed 42). Decode times are a rough estimate: tokens x 30 ms per decode step.",
+  "decode_dist": "loglognormal:mu=1.854,sigma=0.174,hi=8192",
+  "original_fit_hi": 65536,
+  "quantiles_before_cap": {
+    "p1": 71,
+    "p10": 166,
+    "p25": 292,
+    "p50": 593,
+    "p75": 1313,
+    "p90": 2923,
+    "p99": 14349
+  },
+  "quantiles_after_cap": {
+    "p1": 71,
+    "p10": 166,
+    "p25": 292,
+    "p50": 593,
+    "p75": 1313,
+    "p90": 2923,
+    "p99": 8192
+  },
+  "mean_after_cap": 1207.876220839634,
+  "mean_original_fit_hi65536": 1439.8290367297502,
+  "fraction_clipped_at_8192": 0.023880948340054824,
+  "fraction_above_65536": 0.00075476420490202,
+  "fraction_above_4096_sglang_reservation_clip": 0.06430721133730212,
+  "draw_300_seed42": {
+    "median": 580.5,
+    "mean": 1056.89,
+    "min": 41,
+    "max": 8192,
+    "n_at_cap": 2,
+    "n_above_4096": 13
+  },
+  "decode_time_estimate_s_at_30ms_step": {
+    "mean": 36.236286625189024,
+    "p90": 87.69,
+    "p99": 245.76,
+    "at_cap": 245.76
+  }
+}

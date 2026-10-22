@@ -1,0 +1,321 @@
+{
+  "note": "Cached-prefix candidates for the agent_70k replay at median 50K. ln(prefix) ~ mu + sigma*N(0,1) (lognormal) or mu + sigma*StudentT(df) (logt, proposed family, not yet in simulator.DISTS). Quantiles analytic; 'capped' applies hi=200000. Means are E[min(X, 200000)] by numerical integration (rounding ignored). Resident requests per rank = pool / (mean prefix + mean new tokens + mean decode). draw_300_seed42: the replay's own RequestGenerator draw (seed 42, 300 requests); for logt it depends on the proposed sampler Z / sqrt(Gamma(df/2, 2)/df).",
+  "pool_tokens_per_rank": 524288,
+  "prefill_dist": "lognormal:mu=7.42,sigma=1.07",
+  "decode_dist": "loglognormal:mu=1.854,sigma=0.174,hi=8192",
+  "mean_new_tokens": 2958.5365018527755,
+  "mean_decode_tokens_capped": 1207.876220839634,
+  "recommended": "logt_50k_df3_sd",
+  "candidates": [
+    {
+      "key": "lognormal_70k_current",
+      "label": "lognormal 70K (current)",
+      "dist": "lognormal:mu=11.156,sigma=0.4830,hi=200000",
+      "family": "lognormal",
+      "params": {
+        "mu": 11.156,
+        "sigma": 0.483
+      },
+      "hi": 200000,
+      "log_space_sd": 0.483,
+      "log_space_iqr": 0.6515570986894161,
+      "quantiles_tokens_capped": {
+        "p1": 22751.218351068845,
+        "p10": 37684.74289739103,
+        "p25": 50524.89432118538,
+        "p50": 69982.46572423945,
+        "p75": 96933.31524279468,
+        "p90": 129960.96383566978,
+        "p99": 200000,
+        "p99.9": 200000
+      },
+      "quantiles_tokens_uncapped": {
+        "p1": 22751.218351068845,
+        "p10": 37684.74289739103,
+        "p25": 50524.89432118538,
+        "p50": 69982.46572423945,
+        "p75": 96933.31524279468,
+        "p90": 129960.96383566978,
+        "p99": 215265.19737411177,
+        "p99.9": 311321.7442703665
+      },
+      "mean_prefix_capped": 78039.46692108168,
+      "clipped_fraction_at_hi": 0.01485018526816666,
+      "share_within_0p8x_1p25x_median": 0.3559150439377432,
+      "fraction_below_10k": 2.8093105834609387e-05,
+      "fraction_below_5k": 2.3359217184259895e-08,
+      "fraction_below_12p5k_mirrored_floor": 0.00018103819701587072,
+      "mean_context_tokens": 82205.8796437741,
+      "mean_resident_per_rank": 6.377743322885387,
+      "draw_300_seed42": {
+        "median": 69552.0,
+        "mean": 75086.44,
+        "min": 14552,
+        "max": 200000,
+        "n_clipped_at_hi": 5,
+        "n_below_10k": 0,
+        "mean_context": 79383.41666666667,
+        "mean_resident_per_rank": 6.604502829621215
+      }
+    },
+    {
+      "key": "lognormal_50k",
+      "label": "lognormal 50K, sigma 0.483",
+      "dist": "lognormal:mu=10.820,sigma=0.4830,hi=200000",
+      "family": "lognormal",
+      "params": {
+        "mu": 10.82,
+        "sigma": 0.483
+      },
+      "hi": 200000,
+      "log_space_sd": 0.483,
+      "log_space_iqr": 0.6515570986894161,
+      "quantiles_tokens_capped": {
+        "p1": 16258.546319140092,
+        "p10": 26930.388011213177,
+        "p25": 36106.25690083356,
+        "p50": 50011.087008521754,
+        "p75": 69270.78679585288,
+        "p90": 92873.10761109462,
+        "p99": 153833.4839215943,
+        "p99.9": 200000
+      },
+      "quantiles_tokens_uncapped": {
+        "p1": 16258.546319140092,
+        "p10": 26930.388011213177,
+        "p25": 36106.25690083356,
+        "p50": 50011.087008521754,
+        "p75": 69270.78679585288,
+        "p90": 92873.10761109462,
+        "p99": 153833.4839215943,
+        "p99.9": 222477.71179856118
+      },
+      "mean_prefix_capped": 56131.61701675399,
+      "clipped_fraction_at_hi": 0.0020542055525303075,
+      "share_within_0p8x_1p25x_median": 0.35591504393774187,
+      "fraction_below_10k": 0.00043014846061875786,
+      "fraction_below_5k": 9.316311100549132e-07,
+      "fraction_below_12p5k_mirrored_floor": 0.0020482495968802594,
+      "mean_context_tokens": 60298.0297394464,
+      "mean_resident_per_rank": 8.694944134418638,
+      "draw_300_seed42": {
+        "median": 49703.5,
+        "mean": 54260.78,
+        "min": 10399,
+        "max": 200000,
+        "n_clipped_at_hi": 1,
+        "n_below_10k": 0,
+        "mean_context": 58557.75666666667,
+        "mean_resident_per_rank": 8.953348451930108
+      }
+    },
+    {
+      "key": "logt_50k_df3_sd",
+      "label": "log-t 50K, df 3 (SD-matched)",
+      "dist": "logt:mu=10.820,sigma=0.2789,df=3,hi=200000",
+      "family": "logt",
+      "params": {
+        "mu": 10.82,
+        "sigma": 0.2789,
+        "df": 3.0
+      },
+      "hi": 200000,
+      "log_space_sd": 0.48306897023095985,
+      "log_space_iqr": 0.4266569407839427,
+      "quantiles_tokens_capped": {
+        "p1": 14095.318116423412,
+        "p10": 31673.419284783125,
+        "p25": 40403.49336364083,
+        "p50": 50011.087008521754,
+        "p75": 61903.28151240223,
+        "p90": 78965.54525060521,
+        "p99": 177442.52404347778,
+        "p99.9": 200000
+      },
+      "quantiles_tokens_uncapped": {
+        "p1": 14095.318116423412,
+        "p10": 31673.419284783125,
+        "p25": 40403.49336364083,
+        "p50": 50011.087008521754,
+        "p75": 61903.28151240223,
+        "p90": 78965.54525060521,
+        "p99": 177442.52404347778,
+        "p99.9": 863572.3272567461
+      },
+      "mean_prefix_capped": 54464.05187272729,
+      "clipped_fraction_at_hi": 0.007825100753296461,
+      "share_within_0p8x_1p25x_median": 0.5178432120489871,
+      "fraction_below_10k": 0.00517048057662242,
+      "fraction_below_5k": 0.0018601286463007386,
+      "fraction_below_12p5k_mirrored_floor": 0.007818249474032556,
+      "mean_context_tokens": 58630.4645954197,
+      "mean_resident_per_rank": 8.942245360289336,
+      "draw_300_seed42": {
+        "median": 50227.5,
+        "mean": 55783.986666666664,
+        "min": 13506,
+        "max": 200000,
+        "n_clipped_at_hi": 2,
+        "n_below_10k": 0,
+        "mean_context": 60029.956666666665,
+        "mean_resident_per_rank": 8.73377275468076
+      }
+    },
+    {
+      "key": "logt_50k_df5_sd",
+      "label": "log-t 50K, df 5 (SD-matched)",
+      "dist": "logt:mu=10.820,sigma=0.3741,df=5,hi=200000",
+      "family": "logt",
+      "params": {
+        "mu": 10.82,
+        "sigma": 0.3741,
+        "df": 5.0
+      },
+      "hi": 200000,
+      "log_space_sd": 0.4829610232720649,
+      "log_space_iqr": 0.5437070965314774,
+      "quantiles_tokens_capped": {
+        "p1": 14202.59093857948,
+        "p10": 28792.544967922608,
+        "p25": 38106.74012871698,
+        "p50": 50011.087008521754,
+        "p75": 65634.28976936065,
+        "p90": 86866.542244195,
+        "p99": 176102.29250354588,
+        "p99.9": 200000
+      },
+      "quantiles_tokens_uncapped": {
+        "p1": 14202.59093857948,
+        "p10": 28792.544967922608,
+        "p25": 38106.74012871698,
+        "p50": 50011.087008521754,
+        "p75": 65634.28976936065,
+        "p90": 86866.542244195,
+        "p99": 176102.29250354588,
+        "p99.9": 453491.58272944624
+      },
+      "mean_prefix_capped": 55599.1060846573,
+      "clipped_fraction_at_hi": 0.006962850281313323,
+      "share_within_0p8x_1p25x_median": 0.4231684708701666,
+      "fraction_below_10k": 0.003847663780701659,
+      "fraction_below_5k": 0.0008228995383502575,
+      "fraction_below_12p5k_mirrored_floor": 0.00695429318859575,
+      "mean_context_tokens": 59765.51880734971,
+      "mean_resident_per_rank": 8.772416109864427,
+      "draw_300_seed42": {
+        "median": 50197.5,
+        "mean": 56313.04,
+        "min": 9450,
+        "max": 200000,
+        "n_clipped_at_hi": 3,
+        "n_below_10k": 1,
+        "mean_context": 60657.863333333335,
+        "mean_resident_per_rank": 8.643364127728644
+      }
+    },
+    {
+      "key": "logt_50k_df8_sd",
+      "label": "log-t 50K, df 8 (SD-matched)",
+      "dist": "logt:mu=10.820,sigma=0.4183,df=8,hi=200000",
+      "family": "logt",
+      "params": {
+        "mu": 10.82,
+        "sigma": 0.4183,
+        "df": 8.0
+      },
+      "hi": 200000,
+      "log_space_sd": 0.48301123520404093,
+      "log_space_iqr": 0.5909630401386714,
+      "quantiles_tokens_capped": {
+        "p1": 14889.492071230661,
+        "p10": 27881.31850592044,
+        "p25": 37216.908997471284,
+        "p50": 50011.087008521754,
+        "p75": 67203.56126146512,
+        "p90": 89705.54327417612,
+        "p99": 167978.1158288504,
+        "p99.9": 200000
+      },
+      "quantiles_tokens_uncapped": {
+        "p1": 14889.492071230661,
+        "p10": 27881.31850592044,
+        "p25": 37216.908997471284,
+        "p50": 50011.087008521754,
+        "p75": 67203.56126146512,
+        "p90": 89705.54327417612,
+        "p99": 167978.1158288504,
+        "p99.9": 328627.72284832544
+      },
+      "mean_prefix_capped": 55914.98637722679,
+      "clipped_fraction_at_hi": 0.005320616003074343,
+      "share_within_0p8x_1p25x_median": 0.3917825078375495,
+      "fraction_below_10k": 0.0024453474141138726,
+      "fraction_below_5k": 0.0002851331716510716,
+      "fraction_below_12p5k_mirrored_floor": 0.005312222608485731,
+      "mean_context_tokens": 60081.3990999192,
+      "mean_resident_per_rank": 8.726294790973085,
+      "draw_300_seed42": {
+        "median": 49791.5,
+        "mean": 56699.63,
+        "min": 11027,
+        "max": 200000,
+        "n_clipped_at_hi": 3,
+        "n_below_10k": 0,
+        "mean_context": 60913.863333333335,
+        "mean_resident_per_rank": 8.607039043493055
+      }
+    },
+    {
+      "key": "logt_50k_df5_iqr",
+      "label": "log-t 50K, df 5 (IQR-matched)",
+      "dist": "logt:mu=10.820,sigma=0.4483,df=5,hi=200000",
+      "family": "logt",
+      "params": {
+        "mu": 10.82,
+        "sigma": 0.4483,
+        "df": 5.0
+      },
+      "hi": 200000,
+      "log_space_sd": 0.5787528113682616,
+      "log_space_iqr": 0.6515474241514596,
+      "quantiles_tokens_capped": {
+        "p1": 11064.553303954337,
+        "p10": 25805.97106891462,
+        "p25": 36106.43155693242,
+        "p50": 50011.087008521754,
+        "p75": 69270.45171523525,
+        "p90": 96919.77167201902,
+        "p99": 200000,
+        "p99.9": 200000
+      },
+      "quantiles_tokens_uncapped": {
+        "p1": 11064.553303954337,
+        "p10": 25805.97106891462,
+        "p25": 36106.43155693242,
+        "p50": 50011.087008521754,
+        "p75": 69270.45171523525,
+        "p90": 96919.77167201902,
+        "p99": 226046.97677944828,
+        "p99.9": 702235.754259148
+      },
+      "mean_prefix_capped": 57677.585356608135,
+      "clipped_fraction_at_hi": 0.013551373385421311,
+      "share_within_0p8x_1p25x_median": 0.3602278083755093,
+      "fraction_below_10k": 0.007849176128265935,
+      "fraction_below_5k": 0.0018276409124108545,
+      "fraction_below_12p5k_mirrored_floor": 0.013536175272780004,
+      "mean_context_tokens": 61843.998079300545,
+      "mean_resident_per_rank": 8.477589035038172,
+      "draw_300_seed42": {
+        "median": 50234.5,
+        "mean": 58516.91333333333,
+        "min": 6790,
+        "max": 200000,
+        "n_clipped_at_hi": 5,
+        "n_below_10k": 1,
+        "mean_context": 62861.736666666664,
+        "mean_resident_per_rank": 8.340335914995668
+      }
+    }
+  ]
+}
