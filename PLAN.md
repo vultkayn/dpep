@@ -587,7 +587,9 @@ same walk. `injection_attempts` stays, for a release that falls between
 two ranks' walks (~0.1 ms of a 27 ms step). In L, chunks above 2048 per rank exceed the
 prefill graph's clamp and always run eager. alpha is fitted from GPU
 kernel time, which the graph mode does not change; latency_prefill is
-fitted per realised mode (§6.5).
+fitted per realised mode (§6.5). *P2 (2026-10-22): every chunk iteration
+of every cell replayed the prefill graph, L's 4088-token chunks too
+(padded to 4096 per rank, MAX_LEN), so P2 has one latency_prefill.*
 
 ### 6.3 Replay of agent_70k
 
@@ -1024,8 +1026,9 @@ iterations carry null costs in the trace, their step past the fitted
 latency in `steps.host`, and `steps.traced` false; the views that need
 cost (attention_slack, waste_by_iteration, unserved_tokens, parts) use
 the sampled iterations only. That last part is a visualize.py change in
-thunderagent-replay, still to make: today its dt is NaN on an untraced
-step. A window still pending when a replay stops is cleared, so that the
+thunderagent-replay, made on its main (75784c8, 2026-10-20): an untraced
+step's null costs read as 0, its host holding the step past latency. A
+window still pending when a replay stops is cleared, so that the
 next replay's forwards do not open it.
 
 ## 8. Hypotheses

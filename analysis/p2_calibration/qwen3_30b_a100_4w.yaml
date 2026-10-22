@@ -1,0 +1,22 @@
+# simulator.py cost model (ms), fitted by interference-validation analysis/fit.py; residuals in qwen3_30b_a100_4w.report.json
+alpha: 0.0261207
+beta_decode: 5.67044e-05
+gamma: 0.0105912
+latency: 3.4282
+latency_prefill: 2.28427
+moe_intercept: 25.2924
+moe_per_token: 0.0086923
+moe_staircase_width: 2048
+moe_per_unpadded_token: 0.0164004
+ep_transfer_intercept: 1.5522
+ep_transfer_per_token: 0.00252833
+attn_scale: 1
+attn_tile_tokens: 16
+attn_wave_slots: 108
+attn_kv_heads: 4
+beta_wave: 0.00165801
+alpha_wave: 0.000796864
+omega_wave: 0.458242
+attn_split_tiles: 54
+attn_min_kv_chunk: 128
+memory_capacity: 524288

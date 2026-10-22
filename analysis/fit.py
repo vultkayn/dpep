@@ -133,15 +133,19 @@ def attention_geometry(iterations: list[dict]) -> dict:
     """The wave model's structural constants from the chunk rank's ragged prefill kernel (traces.py's
     prefill_attention; one CTA per KV head and query tile, a decode a tile of its own, the KV never
     split): attn_kv_heads, the grid's z; attn_sms, its CTAs over blocks per SM; attn_tile_tokens, the
-    power of two of chunk tokens per tile that gives every launch's tile count. Fails if the launches
-    disagree."""
+    smallest power of two of chunk tokens per tile whose tile count reaches no launch's grid x beyond it,
+    and equals it at least once. A launch under the prefill CUDA graph has a grid x of FlashInfer's
+    padded_batch_size, an upper bound of the tiles, whose extra CTAs do no work (scheduler.cuh
+    PrefillSplitQOKVIndptr, v0.7.1); eager launches have the tile count. Fails if the launches disagree."""
     launches = [(row, cost["prefill_attention"]["ragged"]) for _, row, cost in chunk_rank_points(iterations)]
     kv_heads = {launch["grid"][2] for _, launch in launches}
     sms = {round(math.prod(launch["grid"]) / launch["blocks_per_sm"]) for _, launch in launches}
+    tile_counts = lambda tokens: [(sum(math.ceil(chunk["chunk_tokens"] / tokens) for chunk in row["chunks"])
+                                   + row["decodes"], launch["grid"][0]) for row, launch in launches]
     tile_tokens = [tokens for tokens in (2 ** power for power in range(11))
-                   if all(sum(math.ceil(chunk["chunk_tokens"] / tokens) for chunk in row["chunks"]) + row["decodes"]
-                          == launch["grid"][0] for row, launch in launches)]
-    assert len(kv_heads) == len(sms) == len(tile_tokens) == 1, f"ragged launches disagree: {kv_heads} {sms} {tile_tokens}"
+                   if all(tiles <= grid for tiles, grid in tile_counts(tokens))
+                   and any(tiles == grid for tiles, grid in tile_counts(tokens))]
+    assert len(kv_heads) == len(sms) == 1 and tile_tokens, f"ragged launches disagree: {kv_heads} {sms} {tile_tokens}"
     return {"attn_kv_heads": kv_heads.pop(), "attn_sms": sms.pop(), "attn_tile_tokens": tile_tokens[0]}
 
 

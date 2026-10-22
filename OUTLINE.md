@@ -817,6 +817,11 @@ simulated ceiling and real metrics; the ceiling's needs scipy, the trace's visua
   case) build `wave_attention_terms`. `fit_wave_attention(iterations, geometry, attention_waves)` takes
   `preflight.yaml` `attention_waves` (`planner_ctas_per_sm: 2`, `min_kv_chunk_tokens: 128`);
   `wave_law_describes` checks the paged grid against the law's split.*
+- *Wave attention on P2 (2026-10-22, branch `worktree-p2-analysis`): every P2 chunk iteration replayed the
+  prefill CUDA graph, whose ragged grid x is FlashInfer's padded_batch_size, an upper bound of the tiles
+  (40 for 248 or 256 chunk tokens and 8 decodes, 24 tiles; scheduler.cuh `PrefillSplitQOKVIndptr`,
+  v0.7.1). `attention_geometry` takes the smallest tile whose counts reach no grid beyond it and equal one
+  at least, instead of the tile that equals every grid.*
 - *`ceiling.py`: `probe_completion_times_s(path)` reads a probe's records; Student's t comes from scipy.*
 - *`compare.py`: `simulated_ceiling(simulator_args, cost_file)` takes the workload's arguments with the
   rest and fails if the run did not saturate; `real_metrics(client_records, start_ns, trace, warmup,

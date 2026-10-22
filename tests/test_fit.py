@@ -276,6 +276,23 @@ class WaveAttentionTest(unittest.TestCase):
             self.assertAlmostEqual(chunk_law["latency_prefill_by_graph_mode"][mode],
                                    TRUE["latency_prefill_by_graph_mode"][mode], places=5)
 
+    def test_geometry_under_padded_cuda_graph_grids(self):
+        # Under the prefill CUDA graph FlashInfer launches padded_batch_size CTAs, an upper bound of the
+        # tiles (P2: a grid x of 40 for 248 chunk tokens and 8 decodes, 24 tiles); the extra CTAs do no work.
+        def with_ragged_grid_x(iteration: dict, grid_x: int) -> dict:
+            ragged = iteration["costs"]["ranks"][0]["prefill_attention"]["ragged"]
+            launch = {**ragged, "grid": [grid_x, 1, GEOMETRY["attn_kv_heads"]],
+                      "blocks_per_sm": grid_x * GEOMETRY["attn_kv_heads"] / GEOMETRY["attn_sms"]}
+            rank_costs = iteration["costs"]["ranks"][0]
+            return {**iteration, "costs": {"ranks": [{**rank_costs, "prefill_attention": {
+                **rank_costs["prefill_attention"], "ragged": launch}}]}}
+        iterations = wave_iterations()
+        exact_grid_x = iterations[0]["costs"]["ranks"][0]["prefill_attention"]["ragged"]["grid"][0]
+        self.assertEqual(fit.attention_geometry([with_ragged_grid_x(iterations[0], exact_grid_x + 16)] + iterations[1:]),
+                         GEOMETRY)
+        with self.assertRaises(AssertionError):   # a grid below the tiles is no launch FlashInfer makes
+            fit.attention_geometry([with_ragged_grid_x(iterations[0], exact_grid_x - 1)] + iterations[1:])
+
     def test_wave_constants_round_trip_the_cost_file(self):
         constants = {**exact_constants(), **WAVE, "attn_tile_tokens": 16, "attn_kv_heads": 4, "attn_wave_slots": 108}
         with tempfile.TemporaryDirectory() as directory:
