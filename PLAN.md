@@ -595,7 +595,8 @@ simulator commit. The client and the simulator read the same list.
 (thunderagent-replay's `logt` family), for a sharper centre and heavier
 tails than the lognormal at the same log-space SD: ~9 resident requests
 per rank on P2 instead of ~6, 0.78 % clipped at 200K
-(`analysis/p2_prefix_distribution/`). P2 replays at the high rate only.*
+(`analysis/p2_prefix_distribution/`), and floored at `lo=20000` (2.3 % at
+the floor). P2 replays at the high rate only.*
 
 Caps applied identically to both (D4): prefix `hi=200000` (clips ~1.5 %),
 n_decode `hi=8192` (clips ~2.4 %). Without the cap, a single 65K-token

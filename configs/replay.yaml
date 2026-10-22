@@ -3,11 +3,12 @@
 workload:   # thunderagent-replay distribution strings (tokens), from workloads/agent_70k.yaml with the D4 caps
   prefill_dist: lognormal:mu=7.42,sigma=1.07                  # n_prefill, the new tokens
   decode_dist: loglognormal:mu=1.854,sigma=0.174,hi=8192      # n_decode; the file's hi=65536 capped at 8192 (D4)
-  prefix_dist: logt:mu=10.820,sigma=0.2789,df=3,hi=200000     # the cached prefix, made a mock prefix; capped (D4).
-                            # Scaled down from agent_70k's lognormal:mu=11.156,sigma=0.483 (median 70K) to a 50K median,
-                            # log-t for a sharper centre and heavier tails at the same log-space SD of 0.483 (user,
+  prefix_dist: logt:mu=10.820,sigma=0.2789,df=3,lo=20000,hi=200000   # the cached prefix, made a mock prefix; capped
+                            # (D4). Scaled down from agent_70k's lognormal:mu=11.156,sigma=0.483 (median 70K) to a 50K
+                            # median, log-t for a sharper centre and heavier tails at the same log-space SD of 0.483 (user,
                             # 2026-10-22): 52 % within 0.8-1.25x the median (lognormal 36 %), p99 177K, 0.78 % at the cap
-                            # (analysis/p2_prefix_distribution/)
+                            # (analysis/p2_prefix_distribution/). Floored at 20K (user, 2026-10-22): 2.3 % at the floor,
+                            # 5 of seed 42's 300 replay requests; a clip after the draw, so the other lengths are unchanged
   decode_estimate: oracle   # the true n_decode: SGLang reserves an ignore_eos request's true remaining output, <= 4,096 (D15)
 seed: 42                    # arrivals and lengths; the simulator's default seed
 warmup_fraction: 0.1        # first 10 % of arrivals, by count, not measured (as the simulator)
