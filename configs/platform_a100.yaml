@@ -18,10 +18,16 @@ cells_file: cells.yaml          # the controlled cells, and the pacing of every 
 moe_tuning_batch_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192]
                                 # PF3 tunes these Σ (D7): the tuning script's defaults, plus 6144 and 8192 for the
                                 # baseline's largest iterations (4 x 2176), which would get the 4096 config
-moe_tuning_search_space:        # PF3's grid, SGLang's own (benchmark/kernels/fused_moe_triton/common_utils.py:251-272),
-                                # 1920 configs, less those whose tiles overflow shared memory (client/moe_tuning.py): 1336 at A100's 166912 bytes
-  {num_stages: [2, 3, 4, 5], BLOCK_SIZE_M: [16, 32, 64, 128, 256], BLOCK_SIZE_K: [64, 128, 256],
-   BLOCK_SIZE_N: [32, 64, 128, 256], num_warps: [4, 8], GROUP_SIZE_M: [1, 16, 32, 64]}
+moe_tuning_search_space:        # PF3's grid: SGLang's own (benchmark/kernels/fused_moe_triton/common_utils.py:251-272)
+                                # without the values that seldom win on sm_80, so that the tuning takes ~10 min rather
+                                # than ~40, a less perfect config accepted (user, 2026-10-22). Dropped: num_stages 5,
+                                # BLOCK_SIZE_M 256, BLOCK_SIZE_N 32, BLOCK_SIZE_K 256, GROUP_SIZE_M 32 and 64; of the
+                                # 567 entries of SGLang's 29 A100 / A800 bf16 configs, 56 have num_stages 5, 28
+                                # BLOCK_SIZE_N 32, none BLOCK_SIZE_M 256, and the A800's E=128,N=768 has no
+                                # BLOCK_SIZE_K 256. 288 configs, less those whose tiles overflow shared memory
+                                # (client/moe_tuning.py): 264 at A100's 166912 bytes, of the full grid's 1336
+  {num_stages: [2, 3, 4], BLOCK_SIZE_M: [16, 32, 64, 128], BLOCK_SIZE_K: [64, 128],
+   BLOCK_SIZE_N: [64, 128, 256], num_warps: [4, 8], GROUP_SIZE_M: [1, 16]}
 requests_per_run: 300           # 300-400 (D5); 300 keeps a run near 15-20 min at the nominal rate (PLAN §6.4, estimate)
 replay_rates: [nominal]         # names from replay.yaml rate_fractions (D5)
 probe_requests_in_system: 48    # about twice what the pool holds: ~6 resident per rank x 4 ranks x 2 (PLAN §6.3, estimate)

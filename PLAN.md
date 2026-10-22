@@ -1057,7 +1057,10 @@ next replay's forwards do not open it.
   configs on P1 and P2) less the configs whose tiles cannot fit the GPU's shared memory: Triton
   compiles each before refusing it at launch, at 1.2-2.9 s a config on the A100 bring-up
   (`client/moe_tuning.py`, 2026-10-21; 1336 left on A100). Then the MoE staircase scan
-  with that config, on one GPU (§6.5, D16).
+  with that config, on one GPU (§6.5, D16). *Revised 2026-10-22 (user: tune in well under an
+  hour, a less perfect config accepted): P2's grid drops the values that seldom win on sm_80
+  in SGLang's shipped A100 / A800 configs, 264 configs left (`platform_a100.yaml`), ~10 min
+  instead of ~40 at the 1.3 configs/s per GPU measured on the P2 pod.*
 - **PF4 boot readback:** attn-dp/ep/tp sizes, a2a backend, attention
   backend, KV pool per rank (`KV Cache is allocated … #tokens`), max
   running requests per rank, capture sizes, and the peak memory over the
