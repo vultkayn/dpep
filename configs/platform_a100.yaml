@@ -29,5 +29,6 @@ moe_tuning_search_space:        # PF3's grid: SGLang's own (benchmark/kernels/fu
   {num_stages: [2, 3, 4], BLOCK_SIZE_M: [16, 32, 64, 128], BLOCK_SIZE_K: [64, 128],
    BLOCK_SIZE_N: [64, 128, 256], num_warps: [4, 8], GROUP_SIZE_M: [1, 16]}
 requests_per_run: 300           # 300-400 (D5); 300 keeps a run near 15-20 min at the nominal rate (PLAN §6.4, estimate)
-replay_rates: [nominal]         # names from replay.yaml rate_fractions (D5)
+replay_rates: [high]            # names from replay.yaml rate_fractions (D5): the high rate instead of the nominal one
+                                # (user, 2026-10-22), next to each policy's measured ceiling (fit/rates.json)
 probe_requests_in_system: 48    # about twice what the pool holds: ~6 resident per rank x 4 ranks x 2 (PLAN §6.3, estimate)
