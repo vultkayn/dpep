@@ -1,11 +1,17 @@
 """P2's replay plots (PLAN §6.3, C3): latency distributions, percentiles and the policies' ranking, iteration times,
 ceilings, and the laws on the replays' traced forwards, each real replay next to its simulated twins.
 
-Run after twins.py, from the repository root, with numpy and matplotlib:
+Every plot states its sample: "whole run" and the count of requests, gaps or iterations where it takes every one of
+them; "sampled" and the traced forwards out of the run's steps, in how many windows, where it takes the real replay's
+sampled windows only (replay_forwards.png); the probe's completions for the measured ceilings.
+
+Run after twins.py, from the repository root, with numpy, matplotlib and pyyaml:
   PYTHONPATH=. python analysis/p2_replay/plots.py <work dir>
-Reads twins.json next to this file and <work dir>/distributions/; writes the PNGs next to this file.
+Reads twins.json next to this file, configs/replay.yaml (the ceiling probe), <work dir>/distributions/ and the real
+replays' traces in <work dir>/traces/; writes the PNGs next to this file.
 """
 import argparse
+import gzip
 import json
 from pathlib import Path
 
@@ -14,8 +20,10 @@ import matplotlib.ticker
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy  # noqa: E402
+import yaml  # noqa: E402
 
 OUT = Path(__file__).resolve().parent
+CEILING_PROBE = yaml.safe_load((OUT.parents[1] / "configs" / "replay.yaml").read_text())["ceiling_probe"]
 POLICY_NAMES = {"baseline": "baseline (SGLang default)", "prefill_delayer": "PrefillDelayer", "sarathi": "Sarathi (512 per rank)"}
 
 # The reference palette (dataviz skill), slots in fixed order; the real run in primary ink.
@@ -45,6 +53,21 @@ def run_legend(fig, labels: tuple[str, ...], with_markers: bool = False) -> None
                           marker=RUNS[label]["marker"] if with_markers else None, markersize=7, label=RUNS[label]["label"])
                for label in labels]
     fig.legend(handles=handles, loc="outside lower center", ncols=len(labels))
+
+
+def whole_run(by_label: dict, metric: str, labels: tuple[str, ...], what: str) -> str:
+    """The sample of a distribution taking every request or gap of each run: its count, per run when they differ."""
+    counts = {label: len(by_label[f"{label}.{metric}"]) for label in labels}
+    if len(set(counts.values())) == 1:
+        return f"whole run: {next(iter(counts.values())):,} {what} per run"
+    return f"whole run, {what}: " + ", ".join(f"{label} {count:,}" for label, count in counts.items())
+
+
+def real_sample(work_dir: Path, policy: str) -> tuple[int, int]:
+    """The real replay's steps and its sampled windows (runs of consecutive traced steps), from its trace."""
+    traced = json.loads(gzip.decompress((work_dir / "traces" / f"{policy.replace('_', '')}_real.json.gz").read_bytes())
+                        )["steps"]["traced"]
+    return len(traced), sum(1 for index, step in enumerate(traced) if step and (index == 0 or not traced[index - 1]))
 
 
 def save(fig, name: str) -> None:
@@ -82,11 +105,15 @@ def latency_plot(summary: dict, distributions: dict) -> None:
                 plain_log_ticks(ax.xaxis, [30, 50, 100, 200])
             if row == 0:
                 ax.set_title(POLICY_NAMES[policy])
+            ax.text(0.02, 0.03 if metric == "tbt" else 0.97, whole_run(by_label, metric, ("real", "wave", "pairs"),
+                                                                        "gaps" if metric == "tbt" else "requests"),
+                    transform=ax.transAxes, va="bottom" if metric == "tbt" else "top", fontsize=8, color=INK2)
             ax.set_xlabel(xlabel)
             if column == 0:
                 ax.set_ylabel(ylabel)
     stalls = [stall for entry in summary["policies"].values() for stall in entry["export_stalls_ms"]]
-    fig.suptitle("Latencies of the 240 measured requests, P2 at 0.307 req/s (85 % of the lowest measured ceiling)\n"
+    fig.suptitle("Latencies of the 240 measured requests (whole run), P2 at 0.307 req/s (85 % of the lowest measured "
+                 "ceiling)\n"
                  f"Real replays only: {len(stalls) // len(summary['policies'])} trace exports of the sampled windows each, "
                  f"{min(stalls) / 1000:.1f}-{max(stalls) / 1000:.1f} s, stall every request in flight",
                  x=0.01, ha="left", fontsize=10)
@@ -128,8 +155,10 @@ def percentile_plot(summary: dict) -> None:
             ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda value, _: f"{value:g}"))
             if row == len(metrics) - 1:
                 ax.set_xlabel("ms")
-    fig.suptitle("Percentiles per policy (ms); ranking: whether the twin orders the three policies as the real replay",
-                 x=0.01, ha="left", fontsize=10.5)
+    measured = {entry["metrics"][label]["measured"] for entry in summary["policies"].values() for label in labels}
+    fig.suptitle("Percentiles per policy (ms); ranking: whether the twin orders the three policies as the real replay\n"
+                 "Whole run: " + (f"the {measured.pop()} measured requests of each run" if len(measured) == 1 else
+                                  "every measured request of each run"), x=0.01, ha="left", fontsize=10.5)
     run_legend(fig, labels, with_markers=True)
     save(fig, "latency_percentiles.png")
 
@@ -154,7 +183,8 @@ def step_plot(summary: dict, distributions: dict) -> None:
         ax.legend(loc="lower left", fontsize=7.5)
     axes[0].set_ylabel("share of iterations longer")
     stalls = [stall for entry in summary["policies"].values() for stall in entry["export_stalls_ms"]]
-    fig.suptitle("Iteration times (real: step time, result to result). Real replays only: "
+    fig.suptitle("Iteration times, whole run: every iteration between the first and last measured arrival, n per run "
+                 "(real: step time, result to result).\nReal replays only: "
                  f"{len(stalls) // len(summary['policies'])} steps of {min(stalls) / 1000:.1f}-{max(stalls) / 1000:.1f} s "
                  "each are the sampled windows' trace exports", x=0.01, ha="left", fontsize=10)
     save(fig, "iteration_times.png")
@@ -171,6 +201,8 @@ def ceiling_plot(summary: dict) -> None:
     for y, policy in enumerate(policies):
         ceiling = summary["policies"][policy]["ceiling_per_ms"]
         ax.plot([ceiling["lower"] * 1000, ceiling["upper"] * 1000], [y, y], color=INK, lw=1.4, zorder=2)
+        completions = round(ceiling["measured"] * 1000 * CEILING_PROBE["window_s"])   # the batch rates' mean
+        ax.text(ceiling["upper"] * 1000, y, f"  n = {completions} completions", va="center", fontsize=8, color=INK2)
         for key, label, offset in (("measured", "real", 0.0), ("simulated_wave", "wave", -0.18),
                                    ("simulated_pairs_pod", "pairs", 0.18)):
             style = RUNS[label]
@@ -181,7 +213,9 @@ def ceiling_plot(summary: dict) -> None:
     ax.grid(axis="y", visible=False)
     ax.set_xlabel("completions per second")
     ax.set_title("Ceilings: measured by the closed-loop probe (90 % interval), simulated by each law")
-    handles = [plt.Line2D([], [], color=INK, marker="o", lw=1.4, markersize=7, label="measured, with its 90 % interval"),
+    handles = [plt.Line2D([], [], color=INK, marker="o", lw=1.4, markersize=7,
+                          label=f"measured, with its 90 % interval: n completions in the probe's "
+                                f"{CEILING_PROBE['window_s']} s ({CEILING_PROBE['batch_count']} batches)"),
                *(plt.Line2D([], [], lw=0, marker=RUNS[label]["marker"], color=RUNS[label]["color"], markersize=7,
                             label=text) for label, text in (("wave", "simulated, wave law"),
                                                              ("pairs", "simulated, pairs law (pod, chose the rates)")))]
@@ -189,11 +223,12 @@ def ceiling_plot(summary: dict) -> None:
     save(fig, "ceilings.png")
 
 
-def forwards_plot(summary: dict) -> None:
+def forwards_plot(summary: dict, work_dir: Path) -> None:
     """13. The laws' step against the measured GPU time on the replays' traced forwards, chunk forwards apart."""
     fig, axes = plt.subplots(1, 3, figsize=(12.5, 4.6), sharey=True, layout="constrained")
     for ax, (policy, entry) in zip(axes, summary["policies"].items()):
         rows = entry["traced_forwards"]
+        steps, windows = real_sample(work_dir, policy)
         ax.axhspan(-10, 10, color=BAND, zorder=0)
         ax.axhline(0, color=INK2, lw=0.8)
         decode = [r for r in rows if not r["chunk"]]
@@ -213,7 +248,8 @@ def forwards_plot(summary: dict) -> None:
         ax.set_xscale("log")
         plain_log_ticks(ax.xaxis, [10, 20, 50, 100, 200, 500, 1000, 2000])
         ax.set_ylim(-60, 60)
-        ax.set_title(f"{POLICY_NAMES[policy]}: {len(rows)} traced forwards")
+        ax.set_title(f"{POLICY_NAMES[policy]}\nsampled: {len(rows)} traced forwards in {windows} windows,\n"
+                     f"of the run's {steps:,} steps ({len(rows) / steps:.1%})", fontsize=9.5)
         ax.set_xlabel("measured GPU time (ms)")
     axes[0].set_ylabel("predicted step / GPU time − 1 (%)")
     handles = [plt.Line2D([], [], lw=0, marker="o", color=MUTED, markersize=5, label="decode-only forward (wave law)"),
@@ -237,7 +273,7 @@ def main() -> None:
     percentile_plot(summary)
     step_plot(summary, distributions)
     ceiling_plot(summary)
-    forwards_plot(summary)
+    forwards_plot(summary, arguments.work_dir)
 
 
 if __name__ == "__main__":

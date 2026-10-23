@@ -7,40 +7,40 @@
   "worktime/png/worktime_baseline+prefilldelayer+sarathi.png",
   "worktime/pdf/worktime_baseline+prefilldelayer+sarathi.pdf"
  ],
- "created": "2026-10-23T15:19:51+02:00",
+ "created": "2026-10-23T15:58:58+02:00",
  "visualize": {
   "command": [
    "/home/priou/.claude/jobs/1dcd8970/tmp/venv/bin/python",
-   "/home/priou/thunderagent-replay/visualize.py",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_wave.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_pairs.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_real.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_wave.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_pairs.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_real.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/sarathi_wave.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/sarathi_pairs.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/sarathi_real.json.gz",
+   "/home/priou/thunderagent-replay/.claude/worktrees/real-sample-size/visualize.py",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/baseline_wave.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/baseline_pairs.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/baseline_real.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/prefilldelayer_wave.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/prefilldelayer_pairs.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/prefilldelayer_real.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/sarathi_wave.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/sarathi_pairs.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/sarathi_real.json.gz",
    "-o",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/visualize",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/visualize",
    "--stamp",
    ""
   ],
-  "cwd": "/home/priou/interference-validation",
-  "script": "/home/priou/thunderagent-replay/visualize.py",
-  "sha256": "82e7b7df4a2b27f97a59802d84fb08a7a1bf2d4cc498896cbaea894491c6e7da",
+  "cwd": "/home/priou/interference-validation/.claude/worktrees/real-sample-size",
+  "script": "/home/priou/thunderagent-replay/.claude/worktrees/real-sample-size/visualize.py",
+  "sha256": "26f58ebf461ee12038e2f075e8b07c95fc11d139a5c60bbdd09837f9c4f0fa54",
   "python": "3.12.13",
   "matplotlib": "3.11.2",
   "numpy": "2.5.4",
   "simulator_imported": {
-   "path": "/home/priou/thunderagent-replay/simulator.py",
+   "path": "/home/priou/thunderagent-replay/.claude/worktrees/real-sample-size/simulator.py",
    "sha256": "f500fb3b2101ae02a0e1a39a52b2142761820bc0d173d9ed7be10e9f09670571"
   },
   "params": {}
  },
  "traces": [
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_wave.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/baseline_wave.json.gz",
    "sha256": "f987b707df343747527867809528858076bd1c846f5810227051f9a2362a3708",
    "group": "baseline",
    "label": "wave",
@@ -202,7 +202,7 @@
    }
   },
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_pairs.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/baseline_pairs.json.gz",
    "sha256": "c866b59e072844ba5379cb4e6af516d3633c648a161be65d26d2aa0d2f322b83",
    "group": "baseline",
    "label": "pairs",
@@ -364,7 +364,7 @@
    }
   },
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_real.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/baseline_real.json.gz",
    "sha256": "1efba76d78c51b13f7d8d5b491824024b3fd79006532713b01df20d510bb823d",
    "group": "baseline",
    "label": "real",
@@ -487,7 +487,7 @@
    }
   },
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_wave.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/prefilldelayer_wave.json.gz",
    "sha256": "f88216f4696a790da8ed809970f7442bf16f3190f4b3864c3cdd2e8446af4d8a",
    "group": "prefilldelayer",
    "label": "wave",
@@ -664,7 +664,7 @@
    }
   },
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_pairs.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/prefilldelayer_pairs.json.gz",
    "sha256": "7b3e644bb3f3fcca2a77ac491464ab5a61106973eaa3826ff1b21e33f4e41567",
    "group": "prefilldelayer",
    "label": "pairs",
@@ -841,7 +841,7 @@
    }
   },
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_real.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/prefilldelayer_real.json.gz",
    "sha256": "1a905cfca12078de614d0edacf16a3f93de72875ebd2fbe2be2011c7472e4149",
    "group": "prefilldelayer",
    "label": "real",
@@ -973,7 +973,7 @@
    }
   },
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/sarathi_wave.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/sarathi_wave.json.gz",
    "sha256": "d48dd9d35cd1a3e9aa6851b6c6e406e9176132ff19ae3dd319cfe73b862e7fc7",
    "group": "sarathi",
    "label": "wave",
@@ -1128,7 +1128,7 @@
    }
   },
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/sarathi_pairs.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/sarathi_pairs.json.gz",
    "sha256": "c6d04906509002177284a99d067ef6a755cdb027106ddabd01b0c09e7ed76947",
    "group": "sarathi",
    "label": "pairs",
@@ -1283,7 +1283,7 @@
    }
   },
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/sarathi_real.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work_merged/traces/sarathi_real.json.gz",
    "sha256": "8814d8c0e675ecb60b7c4901031853975a90d78894d474bb6ac2fd9f2f4634b8",
    "group": "sarathi",
    "label": "real",
