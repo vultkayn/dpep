@@ -85,6 +85,7 @@ def build_trace(run_dir: Path, replay_records_path: Path, profile_windows_path: 
                  if record["record"] == "step"}
     trace_costs = traces.read_trace_costs(run_dir / traces.TRACE_COSTS_FILE)
     decision_codes = getattr(system.policy, "DECISIONS", {})
+    prompt_tokens = {record["rid"]: record["prefix"] + record["n_prefill"] for record in records}
 
     steps = {name: [] for name in (*simulator.StepLog._fields, "host", "traced")}
     workers = {name: [] for name in simulator.Trace.WORKER}
@@ -132,7 +133,10 @@ def build_trace(run_dir: Path, replay_records_path: Path, profile_windows_path: 
             "prefill_share": [round(prefill / total, 4) if total else 0
                               for prefill, total in zip(prefill_ms, modelled_ms)],
             "decision": [delayer_decision_code(rank["delayer_decision"], admits) if decision_codes and rank["chunks"]
-                         else None for rank, admits in zip(ranks, admits_request)]}
+                         else None for rank, admits in zip(ranks, admits_request)],
+            # A chunk's history: SGLang's prefix_lens, the request's cached prefix and earlier chunks (steplog.py).
+            "chunks": [[[chunk["chunk_tokens"], chunk["prefix_tokens"], prompt_tokens[chunk["rid"]]]
+                        for chunk in rank["chunks"]] for rank in ranks]}
         for name, row in worker_rows.items():
             workers[name].append(row)
 

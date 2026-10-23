@@ -7,11 +7,11 @@
   "load/png/load_baseline.png",
   "load/pdf/load_baseline.pdf"
  ],
- "created": "2026-10-22T15:24:16+02:00",
+ "created": "2026-10-23T15:19:30+02:00",
  "visualize": {
   "command": [
    "/home/priou/.claude/jobs/1dcd8970/tmp/venv/bin/python",
-   "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/visualize.py",
+   "/home/priou/thunderagent-replay/visualize.py",
    "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_wave.json.gz",
    "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_pairs.json.gz",
    "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_real.json.gz",
@@ -26,15 +26,15 @@
    "--stamp",
    ""
   ],
-  "cwd": "/home/priou/interference-validation/.claude/worktrees/p2-analysis",
-  "script": "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/visualize.py",
-  "sha256": "0675634545d7c62f3a7880d4844f42808ca8c700d77a5e606da203b27542c776",
+  "cwd": "/home/priou/interference-validation",
+  "script": "/home/priou/thunderagent-replay/visualize.py",
+  "sha256": "82e7b7df4a2b27f97a59802d84fb08a7a1bf2d4cc498896cbaea894491c6e7da",
   "python": "3.12.13",
   "matplotlib": "3.11.2",
   "numpy": "2.5.4",
   "simulator_imported": {
-   "path": "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/simulator.py",
-   "sha256": "8484471bdf8aee97d6bd57f7c0c30790b237a74b93cd8ee9fa512305ee841f98"
+   "path": "/home/priou/thunderagent-replay/simulator.py",
+   "sha256": "f500fb3b2101ae02a0e1a39a52b2142761820bc0d173d9ed7be10e9f09670571"
   },
   "params": {
    "bins": 120,
@@ -44,7 +44,7 @@
  "traces": [
   {
    "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_wave.json.gz",
-   "sha256": "11afb5854ece108c6a0511ef1113f23ef07662785c20c1e1df2459cac6a16ccb",
+   "sha256": "f987b707df343747527867809528858076bd1c846f5810227051f9a2362a3708",
    "group": "baseline",
    "label": "wave",
    "stdout": null,
@@ -87,17 +87,17 @@
      "--lb",
      "sglang_total_tokens",
      "--config",
-     "/home/priou/interference-validation/.claude/worktrees/p2-analysis/analysis/p2_calibration/qwen3_30b_a100_4w.yaml",
+     "/home/priou/interference-validation/analysis/p2_calibration/qwen3_30b_a100_4w.yaml",
      "--shy",
      "--trace",
      "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_wave.json.gz"
     ],
-    "created": "2026-10-22T15:21:18+02:00",
+    "created": "2026-10-23T15:10:52+02:00",
     "policy": "SchedulingPolicy(max_batch_size=128, max_tokens=65536, max_num_batched_tokens=2048, prefill_max_requests=0, allow_local_mixed_pd_batches=False, allow_global_mixed_pd_batches=True, chunk_sizes=(2048,), chunk_strategy='max', prefill_priority=True, allow_preemption=False)",
     "cost_model": "CostModel(alpha=0.0261207, beta=1.6e-05, beta_decode=5.67044e-05, gamma=0.0105912, latency=3.4282, latency_prefill=2.28427, moe_intercept=25.2924, moe_per_token=0.0086923, moe_staircase_width=2048, moe_per_unpadded_token=0.0164004, ep_transfer_intercept=1.5522, ep_transfer_per_token=0.00252833, attn_scale=1, attn_tile_tokens=16, attn_wave_slots=108, attn_kv_heads=4, beta_wave=0.00165801, alpha_wave=0.000796864, omega_wave=0.458242, attn_split_tiles=54, attn_min_kv_chunk=128)",
     "options": {
      "config": [
-      "/home/priou/interference-validation/.claude/worktrees/p2-analysis/analysis/p2_calibration/qwen3_30b_a100_4w.yaml"
+      "/home/priou/interference-validation/analysis/p2_calibration/qwen3_30b_a100_4w.yaml"
      ],
      "shy": true,
      "workers": 4,
@@ -183,14 +183,14 @@
     },
     "decode_estimate": "oracle",
     "configs": {
-     "/home/priou/interference-validation/.claude/worktrees/p2-analysis/analysis/p2_calibration/qwen3_30b_a100_4w.yaml": "# simulator.py cost model (ms), fitted by interference-validation analysis/fit.py; residuals in qwen3_30b_a100_4w.report.json\nalpha: 0.0261207\nbeta_decode: 5.67044e-05\ngamma: 0.0105912\nlatency: 3.4282\nlatency_prefill: 2.28427\nmoe_intercept: 25.2924\nmoe_per_token: 0.0086923\nmoe_staircase_width: 2048\nmoe_per_unpadded_token: 0.0164004\nep_transfer_intercept: 1.5522\nep_transfer_per_token: 0.00252833\nattn_scale: 1\nattn_tile_tokens: 16\nattn_wave_slots: 108\nattn_kv_heads: 4\nbeta_wave: 0.00165801\nalpha_wave: 0.000796864\nomega_wave: 0.458242\nattn_split_tiles: 54\nattn_min_kv_chunk: 128\nmemory_capacity: 524288\n"
+     "/home/priou/interference-validation/analysis/p2_calibration/qwen3_30b_a100_4w.yaml": "# simulator.py cost model (ms), fitted by interference-validation analysis/fit.py; residuals in qwen3_30b_a100_4w.report.json\nalpha: 0.0261207\nbeta_decode: 5.67044e-05\ngamma: 0.0105912\nlatency: 3.4282\nlatency_prefill: 2.28427\nmoe_intercept: 25.2924\nmoe_per_token: 0.0086923\nmoe_staircase_width: 2048\nmoe_per_unpadded_token: 0.0164004\nep_transfer_intercept: 1.5522\nep_transfer_per_token: 0.00252833\nattn_scale: 1\nattn_tile_tokens: 16\nattn_wave_slots: 108\nattn_kv_heads: 4\nbeta_wave: 0.00165801\nalpha_wave: 0.000796864\nomega_wave: 0.458242\nattn_split_tiles: 54\nattn_min_kv_chunk: 128\nmemory_capacity: 524288\n"
     },
     "code_sha256": {
-     "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/simulator.py": "8484471bdf8aee97d6bd57f7c0c30790b237a74b93cd8ee9fa512305ee841f98",
-     "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/policies/__init__.py": "e0d23dcacf585d3bfdca83186596d68c00e91ad8eeaa9a36e615266eed3e710a",
-     "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/policies/sarathi_greedy_policy.py": "ede70b3fafaa9f5551efbd725b681c0f8ad2539ac36e78f7438de7d9bb4d132b",
-     "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/policies/sglang_prefill_delayer.py": "e2574d09a3cc6b0b750db0599054ae336f966485a5b1179d3119a5289296ad46",
-     "/home/priou/interference-validation/.claude/worktrees/p2-analysis/analysis/p2_calibration/qwen3_30b_a100_4w.yaml": "8e2717d95fc98f8db323a5db2f95af550a12c28dc1512a2f6b66917a87a6dc1c"
+     "/home/priou/thunderagent-replay/simulator.py": "f500fb3b2101ae02a0e1a39a52b2142761820bc0d173d9ed7be10e9f09670571",
+     "/home/priou/thunderagent-replay/policies/__init__.py": "e0d23dcacf585d3bfdca83186596d68c00e91ad8eeaa9a36e615266eed3e710a",
+     "/home/priou/thunderagent-replay/policies/sarathi_greedy_policy.py": "ede70b3fafaa9f5551efbd725b681c0f8ad2539ac36e78f7438de7d9bb4d132b",
+     "/home/priou/thunderagent-replay/policies/sglang_prefill_delayer.py": "e2574d09a3cc6b0b750db0599054ae336f966485a5b1179d3119a5289296ad46",
+     "/home/priou/interference-validation/analysis/p2_calibration/qwen3_30b_a100_4w.yaml": "8e2717d95fc98f8db323a5db2f95af550a12c28dc1512a2f6b66917a87a6dc1c"
     },
     "n_workers": 4,
     "capacity": 524288,
@@ -206,7 +206,7 @@
   },
   {
    "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_pairs.json.gz",
-   "sha256": "5444ce2142686faa445fb78bb481abf158d64b795f686668ffff12bb3f15fdf3",
+   "sha256": "c866b59e072844ba5379cb4e6af516d3633c648a161be65d26d2aa0d2f322b83",
    "group": "baseline",
    "label": "pairs",
    "stdout": null,
@@ -254,7 +254,7 @@
      "--trace",
      "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_pairs.json.gz"
     ],
-    "created": "2026-10-22T15:21:21+02:00",
+    "created": "2026-10-23T15:10:54+02:00",
     "policy": "SchedulingPolicy(max_batch_size=128, max_tokens=65536, max_num_batched_tokens=2048, prefill_max_requests=0, allow_local_mixed_pd_batches=False, allow_global_mixed_pd_batches=True, chunk_sizes=(2048,), chunk_strategy='max', prefill_priority=True, allow_preemption=False)",
     "cost_model": "CostModel(alpha=7.27836e-06, beta=4.91701e-06, beta_decode=5.67044e-05, gamma=0.0188835, latency=3.4282, latency_prefill=3.05656, moe_intercept=25.2924, moe_per_token=0.0086923, moe_staircase_width=2048, moe_per_unpadded_token=0.0164004, ep_transfer_intercept=1.5522, ep_transfer_per_token=0.00252833, attn_scale=1, attn_tile_tokens=0, attn_wave_slots=0, attn_kv_heads=0, beta_wave=0.0, alpha_wave=0.0, omega_wave=0.0, attn_split_tiles=0, attn_min_kv_chunk=128)",
     "options": {
@@ -348,10 +348,10 @@
      "/home/priou/interference-validation/results/a100/fit/costs.yaml": "# simulator.py cost model (ms), fitted by interference-validation analysis/fit.py; residuals in costs.report.json\nalpha: 7.27836e-06\nbeta: 4.91701e-06\nbeta_decode: 5.67044e-05\ngamma: 0.0188835\nlatency: 3.4282\nlatency_prefill: 3.05656\nmoe_intercept: 25.2924\nmoe_per_token: 0.0086923\nmoe_staircase_width: 2048\nmoe_per_unpadded_token: 0.0164004\nep_transfer_intercept: 1.5522\nep_transfer_per_token: 0.00252833\nattn_scale: 1\nmemory_capacity: 524288\n"
     },
     "code_sha256": {
-     "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/simulator.py": "8484471bdf8aee97d6bd57f7c0c30790b237a74b93cd8ee9fa512305ee841f98",
-     "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/policies/__init__.py": "e0d23dcacf585d3bfdca83186596d68c00e91ad8eeaa9a36e615266eed3e710a",
-     "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/policies/sarathi_greedy_policy.py": "ede70b3fafaa9f5551efbd725b681c0f8ad2539ac36e78f7438de7d9bb4d132b",
-     "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/policies/sglang_prefill_delayer.py": "e2574d09a3cc6b0b750db0599054ae336f966485a5b1179d3119a5289296ad46",
+     "/home/priou/thunderagent-replay/simulator.py": "f500fb3b2101ae02a0e1a39a52b2142761820bc0d173d9ed7be10e9f09670571",
+     "/home/priou/thunderagent-replay/policies/__init__.py": "e0d23dcacf585d3bfdca83186596d68c00e91ad8eeaa9a36e615266eed3e710a",
+     "/home/priou/thunderagent-replay/policies/sarathi_greedy_policy.py": "ede70b3fafaa9f5551efbd725b681c0f8ad2539ac36e78f7438de7d9bb4d132b",
+     "/home/priou/thunderagent-replay/policies/sglang_prefill_delayer.py": "e2574d09a3cc6b0b750db0599054ae336f966485a5b1179d3119a5289296ad46",
      "/home/priou/interference-validation/results/a100/fit/costs.yaml": "1ed267d3615aacf23ab66083ebb4107b738a3b4aa71ed4c337c1927d399b970d"
     },
     "n_workers": 4,
@@ -368,7 +368,7 @@
   },
   {
    "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_real.json.gz",
-   "sha256": "2825fd06e3a380a523b19bf413d51a94beda828c88853d027a89d199c5010b99",
+   "sha256": "1efba76d78c51b13f7d8d5b491824024b3fd79006532713b01df20d510bb823d",
    "group": "baseline",
    "label": "real",
    "stdout": null,
@@ -377,7 +377,7 @@
     "cost_model": "CostModel(alpha=0.0261207, beta=1.6e-05, beta_decode=5.67044e-05, gamma=0.0105912, latency=3.4282, latency_prefill=2.28427, moe_intercept=25.2924, moe_per_token=0.0086923, moe_staircase_width=2048, moe_per_unpadded_token=0.0164004, ep_transfer_intercept=1.5522, ep_transfer_per_token=0.00252833, attn_scale=1, attn_tile_tokens=16, attn_wave_slots=108, attn_kv_heads=4, beta_wave=0.00165801, alpha_wave=0.000796864, omega_wave=0.458242, attn_split_tiles=54, attn_min_kv_chunk=128)",
     "options": {
      "config": [
-      "/home/priou/interference-validation/.claude/worktrees/p2-analysis/analysis/p2_calibration/qwen3_30b_a100_4w.yaml"
+      "/home/priou/interference-validation/analysis/p2_calibration/qwen3_30b_a100_4w.yaml"
      ],
      "shy": true,
      "workers": 4,
@@ -463,14 +463,14 @@
     },
     "decode_estimate": "oracle",
     "configs": {
-     "/home/priou/interference-validation/.claude/worktrees/p2-analysis/analysis/p2_calibration/qwen3_30b_a100_4w.yaml": "# simulator.py cost model (ms), fitted by interference-validation analysis/fit.py; residuals in qwen3_30b_a100_4w.report.json\nalpha: 0.0261207\nbeta_decode: 5.67044e-05\ngamma: 0.0105912\nlatency: 3.4282\nlatency_prefill: 2.28427\nmoe_intercept: 25.2924\nmoe_per_token: 0.0086923\nmoe_staircase_width: 2048\nmoe_per_unpadded_token: 0.0164004\nep_transfer_intercept: 1.5522\nep_transfer_per_token: 0.00252833\nattn_scale: 1\nattn_tile_tokens: 16\nattn_wave_slots: 108\nattn_kv_heads: 4\nbeta_wave: 0.00165801\nalpha_wave: 0.000796864\nomega_wave: 0.458242\nattn_split_tiles: 54\nattn_min_kv_chunk: 128\nmemory_capacity: 524288\n"
+     "/home/priou/interference-validation/analysis/p2_calibration/qwen3_30b_a100_4w.yaml": "# simulator.py cost model (ms), fitted by interference-validation analysis/fit.py; residuals in qwen3_30b_a100_4w.report.json\nalpha: 0.0261207\nbeta_decode: 5.67044e-05\ngamma: 0.0105912\nlatency: 3.4282\nlatency_prefill: 2.28427\nmoe_intercept: 25.2924\nmoe_per_token: 0.0086923\nmoe_staircase_width: 2048\nmoe_per_unpadded_token: 0.0164004\nep_transfer_intercept: 1.5522\nep_transfer_per_token: 0.00252833\nattn_scale: 1\nattn_tile_tokens: 16\nattn_wave_slots: 108\nattn_kv_heads: 4\nbeta_wave: 0.00165801\nalpha_wave: 0.000796864\nomega_wave: 0.458242\nattn_split_tiles: 54\nattn_min_kv_chunk: 128\nmemory_capacity: 524288\n"
     },
     "code_sha256": {
-     "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/simulator.py": "8484471bdf8aee97d6bd57f7c0c30790b237a74b93cd8ee9fa512305ee841f98",
-     "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/policies/__init__.py": "e0d23dcacf585d3bfdca83186596d68c00e91ad8eeaa9a36e615266eed3e710a",
-     "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/policies/sarathi_greedy_policy.py": "ede70b3fafaa9f5551efbd725b681c0f8ad2539ac36e78f7438de7d9bb4d132b",
-     "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/policies/sglang_prefill_delayer.py": "e2574d09a3cc6b0b750db0599054ae336f966485a5b1179d3119a5289296ad46",
-     "/home/priou/interference-validation/.claude/worktrees/p2-analysis/analysis/p2_calibration/qwen3_30b_a100_4w.yaml": "8e2717d95fc98f8db323a5db2f95af550a12c28dc1512a2f6b66917a87a6dc1c"
+     "/home/priou/thunderagent-replay/simulator.py": "f500fb3b2101ae02a0e1a39a52b2142761820bc0d173d9ed7be10e9f09670571",
+     "/home/priou/thunderagent-replay/policies/__init__.py": "e0d23dcacf585d3bfdca83186596d68c00e91ad8eeaa9a36e615266eed3e710a",
+     "/home/priou/thunderagent-replay/policies/sarathi_greedy_policy.py": "ede70b3fafaa9f5551efbd725b681c0f8ad2539ac36e78f7438de7d9bb4d132b",
+     "/home/priou/thunderagent-replay/policies/sglang_prefill_delayer.py": "e2574d09a3cc6b0b750db0599054ae336f966485a5b1179d3119a5289296ad46",
+     "/home/priou/interference-validation/analysis/p2_calibration/qwen3_30b_a100_4w.yaml": "8e2717d95fc98f8db323a5db2f95af550a12c28dc1512a2f6b66917a87a6dc1c"
     },
     "real_run": {
      "run_dir": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/7-baseline-1",

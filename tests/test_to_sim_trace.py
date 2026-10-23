@@ -102,6 +102,9 @@ class BuildTraceTest(unittest.TestCase):
         self.assertEqual(trace["steps"]["host"], [30 - latency_ms - 10 - 5, 20 - latency_ms - 5 - 5,
                                                   30 - latency_ms - 15 - 5])
         self.assertEqual(trace["workers"]["decision"], [[2, None], [None, 1], [1, None]])
+        chunk = lambda index: [[self.request_list[index]["n_prefill"], self.request_list[index]["prefix"],
+                                self.request_list[index]["prefix"] + self.request_list[index]["n_prefill"]]]
+        self.assertEqual(trace["workers"]["chunks"], [[chunk(0), []], [[], chunk(1)], [chunk(2), []]])
         self.assertEqual(trace["requests"]["admit"], [0, 30, 50])
         self.assertEqual(trace["requests"]["worker"], [0, 1, 0])
         self.assertEqual(trace["requests"]["first_token"], [30, 50, 80])
