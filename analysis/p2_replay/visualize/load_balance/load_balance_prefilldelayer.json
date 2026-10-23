@@ -7,33 +7,33 @@
   "load_balance/png/load_balance_prefilldelayer.png",
   "load_balance/pdf/load_balance_prefilldelayer.pdf"
  ],
- "created": "2026-10-22T15:24:36+02:00",
+ "created": "2026-10-23T15:50:01+02:00",
  "visualize": {
   "command": [
    "/home/priou/.claude/jobs/1dcd8970/tmp/venv/bin/python",
-   "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/visualize.py",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_wave.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_pairs.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_real.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_wave.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_pairs.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_real.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/sarathi_wave.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/sarathi_pairs.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/sarathi_real.json.gz",
+   "/home/priou/thunderagent-replay/.claude/worktrees/real-sample-size/visualize.py",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/baseline_wave.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/baseline_pairs.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/baseline_real.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/prefilldelayer_wave.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/prefilldelayer_pairs.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/prefilldelayer_real.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/sarathi_wave.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/sarathi_pairs.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/sarathi_real.json.gz",
    "-o",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/visualize",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/visualize",
    "--stamp",
    ""
   ],
-  "cwd": "/home/priou/interference-validation/.claude/worktrees/p2-analysis",
-  "script": "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/visualize.py",
-  "sha256": "0675634545d7c62f3a7880d4844f42808ca8c700d77a5e606da203b27542c776",
+  "cwd": "/home/priou/interference-validation/.claude/worktrees/real-sample-size",
+  "script": "/home/priou/thunderagent-replay/.claude/worktrees/real-sample-size/visualize.py",
+  "sha256": "aac4a4385591dddd399f55924205d72e5f1a2eba8d0877f706a18f3e449805fd",
   "python": "3.12.13",
   "matplotlib": "3.11.2",
   "numpy": "2.5.4",
   "simulator_imported": {
-   "path": "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/simulator.py",
+   "path": "/home/priou/thunderagent-replay/.claude/worktrees/real-sample-size/simulator.py",
    "sha256": "8484471bdf8aee97d6bd57f7c0c30790b237a74b93cd8ee9fa512305ee841f98"
   },
   "params": {
@@ -98,7 +98,7 @@
  },
  "traces": [
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_wave.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/prefilldelayer_wave.json.gz",
    "sha256": "4499c2d7a351b1b7b512fcf255dfc95fa84601e31e56003714bfa0483e20bcc7",
    "group": "prefilldelayer",
    "label": "wave",
@@ -275,7 +275,7 @@
    }
   },
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_pairs.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/prefilldelayer_pairs.json.gz",
    "sha256": "a187fded8726deb55932379467392e06a8a0baa16dc5fb749e3a1d966c94b473",
    "group": "prefilldelayer",
    "label": "pairs",
@@ -452,7 +452,7 @@
    }
   },
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_real.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/prefilldelayer_real.json.gz",
    "sha256": "826205917ed48f5fe3b8d435b775b5cba67980ee90c6b077c816a963df236965",
    "group": "prefilldelayer",
    "label": "real",

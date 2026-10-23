@@ -37,5 +37,13 @@ Read with care:
   scheduler's lag (PLAN §6.3), part of every real TTFT.
 - The real `dp_util` (0.32-0.41) and MoE share (9-12 %) cover the sampled windows only, placed on first chunks; they are
   not comparable with the twins' run-wide values (0.54-0.57, 22-28 %), and neither is the real `worktime`.
+- Every figure says which sample its real replay stands on. "Sampled: k of N iterations, w windows" marks the real
+  replay's measured costs (attention, MoE, transfers): 174 of 14-19k measured iterations in 6 windows, 0.9-1.2 %
+  (`worktime`, `load`, `waste_by_iteration`, `unserved_tokens`, `attention_slack`, `timeline_focus`,
+  `replay_forwards.png`). "Whole run" marks every request, gap or step (the latency plots, `iteration_times.png`,
+  `stalls`, `memory`, `requests_in_system`, `load_balance`). The windows over-represent prefill iterations
+  (baseline 16 % of the sampled iterations against 2 % of all; Sarathi 39 % against 10 %), so a sampled share is not a
+  run-wide one: reweighted to the run's mix, the real "waiting, iterations with prefill" is 23-24 % (53-55 % as drawn,
+  45 % for Sarathi) and the unserved decode tokens 12-17 % (19-44 %).
 - No retraction or preemption in any run. The simulator's own `total_tokens` balancing changes little (PrefillDelayer's
   TTFT p99: 10.3 s against 13.1 s with SGLang's rule).

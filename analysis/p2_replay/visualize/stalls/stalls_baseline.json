@@ -7,33 +7,33 @@
   "stalls/png/stalls_baseline.png",
   "stalls/pdf/stalls_baseline.pdf"
  ],
- "created": "2026-10-22T15:24:18+02:00",
+ "created": "2026-10-23T15:49:50+02:00",
  "visualize": {
   "command": [
    "/home/priou/.claude/jobs/1dcd8970/tmp/venv/bin/python",
-   "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/visualize.py",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_wave.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_pairs.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_real.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_wave.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_pairs.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/prefilldelayer_real.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/sarathi_wave.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/sarathi_pairs.json.gz",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/sarathi_real.json.gz",
+   "/home/priou/thunderagent-replay/.claude/worktrees/real-sample-size/visualize.py",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/baseline_wave.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/baseline_pairs.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/baseline_real.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/prefilldelayer_wave.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/prefilldelayer_pairs.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/prefilldelayer_real.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/sarathi_wave.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/sarathi_pairs.json.gz",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/sarathi_real.json.gz",
    "-o",
-   "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/visualize",
+   "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/visualize",
    "--stamp",
    ""
   ],
-  "cwd": "/home/priou/interference-validation/.claude/worktrees/p2-analysis",
-  "script": "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/visualize.py",
-  "sha256": "0675634545d7c62f3a7880d4844f42808ca8c700d77a5e606da203b27542c776",
+  "cwd": "/home/priou/interference-validation/.claude/worktrees/real-sample-size",
+  "script": "/home/priou/thunderagent-replay/.claude/worktrees/real-sample-size/visualize.py",
+  "sha256": "aac4a4385591dddd399f55924205d72e5f1a2eba8d0877f706a18f3e449805fd",
   "python": "3.12.13",
   "matplotlib": "3.11.2",
   "numpy": "2.5.4",
   "simulator_imported": {
-   "path": "/home/priou/thunderagent-replay/.claude/worktrees/p2-analysis/simulator.py",
+   "path": "/home/priou/thunderagent-replay/.claude/worktrees/real-sample-size/simulator.py",
    "sha256": "8484471bdf8aee97d6bd57f7c0c30790b237a74b93cd8ee9fa512305ee841f98"
   },
   "params": {
@@ -42,7 +42,7 @@
  },
  "traces": [
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_wave.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/baseline_wave.json.gz",
    "sha256": "11afb5854ece108c6a0511ef1113f23ef07662785c20c1e1df2459cac6a16ccb",
    "group": "baseline",
    "label": "wave",
@@ -204,7 +204,7 @@
    }
   },
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_pairs.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/baseline_pairs.json.gz",
    "sha256": "5444ce2142686faa445fb78bb481abf158d64b795f686668ffff12bb3f15fdf3",
    "group": "baseline",
    "label": "pairs",
@@ -366,7 +366,7 @@
    }
   },
   {
-   "path": "/home/priou/.claude/jobs/1dcd8970/tmp/p2_work/traces/baseline_real.json.gz",
+   "path": "/home/priou/.claude/jobs/71d3f5c7/tmp/p2_work/traces/baseline_real.json.gz",
    "sha256": "2825fd06e3a380a523b19bf413d51a94beda828c88853d027a89d199c5010b99",
    "group": "baseline",
    "label": "real",
