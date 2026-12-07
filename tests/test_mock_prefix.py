@@ -1,7 +1,8 @@
 """ivsg.mock_prefix (PLAN §5) against fake SGLang objects: the budget gate, one instantiation while
 the tree holds the prefix, a turned-away request never admitted, no lock taken by the plugin (the
 fake tree has no lock method); and ivsg.admission_gate, which it asks first: a held request until its
-release. CPU only, no SGLang needed; from the repository root:
+release; and ivsg.forward_gate, asked next: a request held until its rank builds its forward. CPU only, no
+SGLang needed; from the repository root:
     PYTHONPATH=~/thunderagent-replay python3 -m unittest discover -s tests
 The hook's target and parameters are checked against the real SGLang where it imports (the pod).
 """
@@ -72,12 +73,12 @@ class FakeReq:
     """A waiting request with the client's kv_hints envelope (as Req.kv_hints holds it, attributes)."""
 
     def __init__(self, rid: str, n_tokens: int, prefix_tokens: int | None, action_version: str = "1",
-                 gate_id: str | None = None):
+                 gate_id: str | None = None, release_forward_ct: int | None = None):
         self.rid, self.extra_key, self.cache_salt, self.prefix_len, self.to_finish = rid, None, None, 0, None
         self.origin_input_ids = list(range(n_tokens))   # one request per test, on a fresh tree
         self.kv_hints = None
         if prefix_tokens is not None:
-            hints = requests.request_kv_hints(rid, prefix_tokens, gate_id)
+            hints = requests.request_kv_hints(rid, prefix_tokens, gate_id, release_forward_ct)
             hints["actions"][0]["action_version"] = action_version
             self.kv_hints = SimpleNamespace(actions=[SimpleNamespace(**a) for a in hints["actions"]])
 
@@ -100,13 +101,14 @@ FAKE_SGLANG |= {
     "sglang.srt.mem_cache.base_prefix_cache": fake_module("base_prefix_cache", InsertParams=FakeInsertParams),
     "sglang.srt.mem_cache.radix_cache": fake_module("radix_cache", RadixKey=FakeRadixKey),
     "sglang.srt.runtime_context": fake_module("runtime_context",
-                                              get_parallel=lambda: SimpleNamespace(attn_dp_rank=2)),
+                                              get_parallel=lambda: SimpleNamespace(attn_dp_rank=2, attn_tp_rank=0)),
 }
 with mock.patch.dict(sys.modules, FAKE_SGLANG):
-    for module_name in ("ivsg.rank_log", "ivsg.admission_gate", "ivsg.mock_prefix"):
+    for module_name in ("ivsg.rank_log", "ivsg.admission_gate", "ivsg.forward_gate", "ivsg.mock_prefix"):
         sys.modules.pop(module_name, None)
     mock_prefix = importlib.import_module("ivsg.mock_prefix")
     rank_log = sys.modules["ivsg.rank_log"]   # this file's instance, bound to the fakes above
+    forward_gate = sys.modules["ivsg.forward_gate"]
 
 
 def close_rank_logs() -> None:
@@ -114,6 +116,7 @@ def close_rank_logs() -> None:
     for log_file in rank_log._log_files.values():
         log_file.close()
     rank_log._log_files.clear()
+    rank_log._writes_rank_logs = None
 
 
 class AroundAddOneReqTest(unittest.TestCase):
@@ -131,6 +134,9 @@ class AroundAddOneReqTest(unittest.TestCase):
         self.adder = SimpleNamespace(page_size=1, tree_cache=self.tree, rem_total_tokens=10 ** 6)
         self.admissions = []                        # (request, its prefix_len) per add_one_req call
         self.admission_result = FakeAddReqResult.CONTINUE
+        forward_gate.note_launch(0)                 # a fresh scheduler process
+        forward_gate._held_since.clear()
+        forward_gate._passed_rids.clear()
 
     def add_one_req(self, adder, req, has_chunked_req, truncation_align_size):
         assert adder is self.adder and has_chunked_req is False and truncation_align_size is None
@@ -228,6 +234,53 @@ class AroundAddOneReqTest(unittest.TestCase):
         (self.gate_dir / "S-c0-r0-a0").touch()   # the client's release
         self.assertEqual(self.walk_pass(req), FakeAddReqResult.CONTINUE)
         self.assertEqual(self.admissions, [(req, 600)])
+
+
+    def forward_gate_records(self) -> list[dict]:
+        gate_log = Path(self.log_dir.name) / "forward_gate" / "rank2.jsonl"
+        hooks, *records = map(json.loads, gate_log.read_text().splitlines())
+        self.assertEqual(hooks["targets"], [forward_gate.HOOK_TARGET])
+        for record in records:
+            self.assertIsInstance(record.pop("time_ns"), int)
+        return records
+
+    def test_held_until_its_rank_builds_its_forward(self):
+        req = FakeReq("placed", 610, prefix_tokens=600, release_forward_ct=12)
+        forward_gate.note_launch(9)   # the pass builds forward 10
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.OTHER)
+        forward_gate.note_launch(10)
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.OTHER)
+        self.assertEqual((self.admissions, self.tree.allocated_slots), ([], 0))   # no prefix while held
+        forward_gate.note_launch(11)   # the pass builds forward 12
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.CONTINUE)
+        self.assertEqual(self.admissions, [(req, 600)])
+        self.admission_result = FakeAddReqResult.NO_TOKEN   # turned away by admission, asked again
+        self.walk_pass(req)
+        self.assertEqual(self.forward_gate_records(), [
+            {"record": "held", "rid": "placed", "release_forward_ct": 12, "building_forward_ct": 10},
+            {"record": "passed", "rid": "placed", "release_forward_ct": 12, "building_forward_ct": 12,
+             "held_since_forward_ct": 10}])
+
+    def test_a_late_request_passes_at_its_first_walk(self):
+        req = FakeReq("late", 610, prefix_tokens=600, release_forward_ct=12)
+        forward_gate.note_launch(13)   # its forward has been built already
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.CONTINUE)
+        self.assertEqual(self.forward_gate_records(), [
+            {"record": "passed", "rid": "late", "release_forward_ct": 12, "building_forward_ct": 14,
+             "held_since_forward_ct": None}])
+
+    def test_both_gates_must_open(self):
+        req = FakeReq("both", 610, prefix_tokens=600, gate_id="g", release_forward_ct=5)
+        forward_gate.note_launch(4)   # its forward is being built, its release file absent
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.OTHER)
+        (self.gate_dir / "g").touch()
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.CONTINUE)
+
+    def test_unknown_forward_gate_version_fails(self):
+        req = FakeReq("future-gate", 610, prefix_tokens=600, release_forward_ct=5)
+        req.kv_hints.actions[1].action_version = "2"
+        with self.assertRaises(AssertionError):
+            self.walk_pass(req)
 
 
 @unittest.skipUnless(importlib.util.find_spec("sglang"), "SGLang does not import here; runs on the pod")

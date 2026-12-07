@@ -37,6 +37,7 @@ import yaml
 
 TRACE_COSTS_FILE = "trace_costs.jsonl"     # in the engine load's run directory: reduce_traces' rows
 TRACE_RANK = re.compile(r"-DP-(\d+)-")      # the attention-DP rank in a trace's file name
+TRACE_TP_RANK = re.compile(r"-TP-(\d+)-")   # the global TP rank (the GPU) in a trace's file name
 GATHER, COMBINE = "moe_gather", "moe_combine"
 PREFILL_ATTENTION_KERNELS = {"paged": "BatchPrefillWithPagedKVCacheKernel",
                              "ragged": "BatchPrefillWithRaggedKVCacheKernel"}   # name prefixes after "void flashinfer::"
@@ -63,8 +64,12 @@ def read_gpu_kernels(trace_path: Path) -> list[dict]:
 
 
 def window_trace_paths(trace_dir: Path) -> dict[int, Path]:
-    """A window's trace per attention-DP rank."""
-    return {int(TRACE_RANK.search(path.name).group(1)): path for path in trace_dir.glob("*.trace.json.gz")}
+    """A window's trace per attention-DP rank: at attention TP > 1, which writes one per GPU, that of the
+    replica's first TP rank, whose attention-TP peers run the same batches and the same collectives."""
+    paths: dict[int, Path] = {}
+    for path in sorted(trace_dir.glob("*.trace.json.gz"), key=lambda path: int(TRACE_TP_RANK.search(path.name).group(1))):
+        paths.setdefault(int(TRACE_RANK.search(path.name).group(1)), path)
+    return paths
 
 
 def collective_runs(kernels: list[dict]) -> list[tuple[str, int, int]]:

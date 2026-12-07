@@ -4,7 +4,9 @@ The list is drawn by thunderagent-replay's own RequestGenerator, so the simulato
 identical list from the arguments of simulator_workload_args. Token ids are random and distinct per
 request (D10); the cached prefix travels as a mock prefix in the request's kv_hints (PLAN §5).
 
-thunderagent-replay's checkout must be on PYTHONPATH: this module imports its `simulator`.
+thunderagent-replay's checkout must be on PYTHONPATH for the functions that draw or describe the list
+(generate_request_list, draw_request_list, simulator_checkout_commit), which import its `simulator`; the
+request bodies need only this repository (agentic_prefill/e2 runs without the simulator).
 """
 import json
 import math
@@ -12,11 +14,15 @@ import random
 import subprocess
 from pathlib import Path
 
-import numpy
-import simulator
+from typing import TYPE_CHECKING
 
-from ivsg import (ADMISSION_GATE_ACTION_TYPE, ADMISSION_GATE_ACTION_VERSION, MOCK_PREFIX_ACTION_TYPE,
-                  MOCK_PREFIX_ACTION_VERSION)
+import numpy
+
+from ivsg import (ADMISSION_GATE_ACTION_TYPE, ADMISSION_GATE_ACTION_VERSION, FORWARD_GATE_ACTION_TYPE,
+                  FORWARD_GATE_ACTION_VERSION, MOCK_PREFIX_ACTION_TYPE, MOCK_PREFIX_ACTION_VERSION)
+
+if TYPE_CHECKING:
+    import simulator
 
 # The kv_hints envelope (SGLang v0.5.22 managers/kv_hints.py:16-40). The protocol version is the one
 # of SGLang's own test (test/registered/unit/managers/test_io_struct.py:1171); the action's type and
@@ -39,12 +45,14 @@ def generate_request_list(workload: dict, n_requests: int, rate_per_ms: float,
     Returns one dict per request, in arrival order, with the simulator's Request names:
     arrival_time (ms), prefix, n_prefill, n_decode (tokens).
     """
+    import simulator
+
     distributions = [simulator.dist(workload[key]) for key in DISTRIBUTION_KEYS]
     return draw_request_list(
         simulator.RequestGenerator(n_requests, rate_per_ms, *distributions, random.Random(seed)))
 
 
-def draw_request_list(generator: simulator.RequestGenerator) -> list[dict]:
+def draw_request_list(generator: "simulator.RequestGenerator") -> list[dict]:
     """Every request the generator has left, as generate_request_list returns them. Consumes the
     generator. Each arrival is pulled at its own time: pull(math.inf) never returns, since an
     exhausted generator's next arrival is math.inf (simulator.py RequestGenerator.pull)."""
@@ -69,6 +77,8 @@ def simulator_workload_args(workload: dict, n_requests: int, rate_per_ms: float,
 def simulator_checkout_commit() -> str:
     """The commit of the imported thunderagent-replay checkout, suffixed -dirty if it has
     uncommitted changes."""
+    import simulator
+
     checkout = Path(simulator.__file__).parent
     return subprocess.run(["git", "-C", str(checkout), "describe", "--always", "--abbrev=40", "--dirty"],
                           capture_output=True, text=True, check=True).stdout.strip()
@@ -114,20 +124,27 @@ def request_id(run_name: str, request_index: int) -> str:
     return f"{run_name}-{request_index:08d}"
 
 
-def request_kv_hints(rid: str, prefix_tokens: int, gate_id: str | None) -> dict:
+def request_kv_hints(rid: str, prefix_tokens: int, gate_id: str | None,
+                     release_forward_ct: int | None = None) -> dict:
     """The kv_hints envelope of a request: it asks ivsg.mock_prefix for a prefix of prefix_tokens tokens
     (the first prefix_tokens input ids get KV slots and a radix-tree entry at admission, without
-    compute), then, if gate_id is not None, ivsg.admission_gate to hold it until gate_id's release."""
+    compute), then, if gate_id is not None, ivsg.admission_gate to hold it until gate_id's release, and, if
+    release_forward_ct is not None, ivsg.forward_gate to hold it until its rank builds that forward."""
     actions = [{"action_id": MOCK_PREFIX_ACTION_TYPE, "action_type": MOCK_PREFIX_ACTION_TYPE,
                 "action_version": MOCK_PREFIX_ACTION_VERSION, "payload": {"prefix_tokens": prefix_tokens}}]
     if gate_id is not None:
         actions.append({"action_id": ADMISSION_GATE_ACTION_TYPE, "action_type": ADMISSION_GATE_ACTION_TYPE,
                         "action_version": ADMISSION_GATE_ACTION_VERSION, "payload": {"gate_id": gate_id}})
+    if release_forward_ct is not None:
+        actions.append({"action_id": FORWARD_GATE_ACTION_TYPE, "action_type": FORWARD_GATE_ACTION_TYPE,
+                        "action_version": FORWARD_GATE_ACTION_VERSION,
+                        "payload": {"release_forward_ct": release_forward_ct}})
     return {"protocol_version": KV_HINTS_PROTOCOL_VERSION, "message_id": rid, "actions": actions}
 
 
 def generate_request_body(rid: str, token_ids: list[int], prefix_tokens: int, max_new_tokens: int,
-                          stream: bool, routed_dp_rank: int | None, gate_id: str | None = None) -> bytes:
+                          stream: bool, routed_dp_rank: int | None, gate_id: str | None = None,
+                          release_forward_ct: int | None = None) -> bytes:
     """The JSON body of one /generate request (v0.5.22 managers/io_struct.py GenerateReqInput).
 
     rid: request_id's.
@@ -138,11 +155,12 @@ def generate_request_body(rid: str, token_ids: list[int], prefix_tokens: int, ma
     stream: send each output token as it comes, as a server-sent event.
     routed_dp_rank: the attention-DP rank the request is pinned to; None lets the load balancer pick.
     gate_id: the admission gate that holds the request until its release (ivsg.admission_gate); None for none.
+    release_forward_ct: the forward before which its rank holds it (ivsg.forward_gate); None for none.
     Sampling is greedy: temperature 0 means top-k 1 in SGLang.
     """
     return json.dumps({"rid": rid, "input_ids": token_ids, "stream": stream, "routed_dp_rank": routed_dp_rank,
                        "sampling_params": {"max_new_tokens": max_new_tokens, "ignore_eos": True, "temperature": 0},
-                       "kv_hints": request_kv_hints(rid, prefix_tokens, gate_id)}).encode()
+                       "kv_hints": request_kv_hints(rid, prefix_tokens, gate_id, release_forward_ct)}).encode()
 
 
 def measured_request_indices(n_requests: int, warmup_fraction: float, cooldown_fraction: float) -> range:

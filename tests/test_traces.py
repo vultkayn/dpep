@@ -121,6 +121,15 @@ class TracesTest(unittest.TestCase):
         self.assertEqual(rows[7]["profile_id"], "I-c0-r5")
         self.assertEqual([rank["worker_cost_ms"] for rank in rows[7]["ranks"]], [0.063, 0.060])
 
+    def test_one_trace_per_replica_at_attention_tp(self):
+        # (d, t, e) = (2, 4, 8): 8 traces, one per GPU; each replica's is its first TP rank's.
+        with tempfile.TemporaryDirectory() as directory:
+            for tp_rank in reversed(range(8)):
+                (Path(directory) / f"w-TP-{tp_rank}-DP-{tp_rank // 4}-EP-{tp_rank}.trace.json.gz").touch()
+            paths = traces.window_trace_paths(Path(directory))
+        self.assertEqual({rank: path.name for rank, path in paths.items()},
+                         {0: "w-TP-0-DP-0-EP-0.trace.json.gz", 1: "w-TP-4-DP-1-EP-4.trace.json.gz"})
+
 
 if __name__ == "__main__":
     unittest.main()

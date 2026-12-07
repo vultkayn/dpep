@@ -4,11 +4,13 @@ from a thread of its own, and a step log written as ivsg.steplog writes it.
 It keeps only what the client relies on. While any request is in the system, every rank runs one
 forward per iteration, in lockstep, and writes its step row (its launch and result host times the
 forward's). A new request runs its input past its
-mock prefix as one chunk, which emits its first token; a running request decodes one token per
+mock prefix as one chunk, or, given a chunk budget, as chunks of at most that many tokens per rank and
+forward, in arrival order; its last chunk emits its first token; a running request decodes one token per
 iteration; a request ends after max_new_tokens tokens, at an abort, or when its streaming client
 disconnects. Pinned requests run on their rank, the others round-robin. A request behind an admission
 gate waits, as ivsg.admission_gate holds it: its held marker written, it runs from the forward after
-its release file appears; waiting requests alone run no forward, as an idle engine. A profile window
+its release file appears; one behind a forward gate waits, as ivsg.forward_gate holds it, until its
+rank builds its release forward; waiting requests alone run no forward, as an idle engine. A profile window
 opens and closes as SGLang's do (profiler_manager.py:143-157, 447-457) and writes one trace file per
 rank. Tests can make an injection reach its rank late (the serial bodies, which the gate absorbs) or
 see its release late (a straddled or never scheduled chunk), and retract a decode, which then runs its
@@ -37,6 +39,8 @@ class FakeRequest:
     output_tokens: int = 0
     finish_reason: dict | None = None
     gate_id: str | None = None   # its admission gate, if any
+    release_forward_ct: int | None = None   # its forward gate's forward, if any
+    new_tokens_done: int = 0     # of its input past the mock prefix, prefilled by its chunks so far
     waiting: bool = True         # in its rank's waiting queue
     arrival_forward_ct: int = 0  # not in the waiting queue before this forward
     release_lag_forwards: int = 0   # runs this many forwards after its admission's
@@ -46,8 +50,10 @@ class FakeRequest:
 
 
 class FakeEngine:
-    def __init__(self, plugin_log_dir: Path, n_ranks: int, iteration_s: float, gate_dir: Path):
+    def __init__(self, plugin_log_dir: Path, n_ranks: int, iteration_s: float, gate_dir: Path,
+                 chunk_tokens: int | None = None):
         self.steplog_dir = plugin_log_dir / "steplog"
+        self.chunk_tokens = chunk_tokens     # prefill tokens per rank and forward; None: each input as one chunk
         self.n_ranks = n_ranks
         self.iteration_s = iteration_s
         self.forward_ct = 0
@@ -96,6 +102,7 @@ class FakeEngine:
         asyncio.run_coroutine_threadsafe(shut_down(), self.loop).result()
         self.loop.call_soon_threadsafe(self.loop.stop)
         self.thread.join()
+        self.loop.close()
 
     async def start_site(self) -> None:
         app = web.Application()
@@ -141,6 +148,8 @@ class FakeEngine:
                                      {"record": "pick", "rid": body["rid"], "winner": rank})
         gate_actions = [action for action in body["kv_hints"]["actions"] if action["action_type"] == "admission_gate"]
         request.gate_id = gate_actions[0]["payload"]["gate_id"] if gate_actions else None
+        forward_gates = [action for action in body["kv_hints"]["actions"] if action["action_type"] == "forward_gate"]
+        request.release_forward_ct = forward_gates[0]["payload"]["release_forward_ct"] if forward_gates else None
         if body["sampling_params"]["max_new_tokens"] == 1 and rank == self.n_ranks - 1:
             if self.late_arrivals:
                 self.late_arrivals -= 1
@@ -230,6 +239,8 @@ class FakeEngine:
         for request in self.requests:
             if not request.waiting or request.arrival_forward_ct > self.forward_ct:
                 continue
+            if request.release_forward_ct is not None and self.forward_ct + 1 < request.release_forward_ct:
+                continue   # the walk builds forward forward_ct + 1
             if request.gate_id is None or (self.gate_dir / request.gate_id).exists():
                 request.waiting = False
                 request.first_forward_ct = self.forward_ct + 1 + request.release_lag_forwards
@@ -251,6 +262,8 @@ class FakeEngine:
             retracted = next(request for request in self.requests
                              if request.prefilled and request.body["sampling_params"]["max_new_tokens"] > 1)
             retracted.prefilled, retracted.retractions = False, retracted.retractions + 1
+            retracted.new_tokens_done = 0
+        budgets = [self.chunk_tokens] * self.n_ranks
         for request in list(self.requests):
             if request.waiting or request.first_forward_ct > self.forward_ct:
                 continue
@@ -259,8 +272,17 @@ class FakeEngine:
                 row["decodes"] += 1
             else:
                 prefix_tokens = request.body["kv_hints"]["actions"][0]["payload"]["prefix_tokens"]
-                row["chunks"].append({"rid": request.body["rid"], "prefix_tokens": prefix_tokens,
-                                      "chunk_tokens": len(request.body["input_ids"]) - prefix_tokens})
+                left = len(request.body["input_ids"]) - prefix_tokens - request.new_tokens_done
+                chunk_tokens = left if self.chunk_tokens is None else min(left, budgets[request.rank])
+                if chunk_tokens == 0:
+                    continue   # its rank's budget is spent: it waits for the next forward
+                if self.chunk_tokens is not None:
+                    budgets[request.rank] -= chunk_tokens
+                row["chunks"].append({"rid": request.body["rid"], "prefix_tokens": prefix_tokens + request.new_tokens_done,
+                                      "chunk_tokens": chunk_tokens})
+                request.new_tokens_done += chunk_tokens
+                if chunk_tokens < left:
+                    continue   # not its last chunk: no token yet
                 request.prefilled = True
             request.output_tokens += 1
             request.output_events.put_nowait(request.output_tokens)

@@ -1,0 +1,22 @@
+# The 8xA100 node of agentic_prefill (agentic_prefill/README.md, "Node"): what the steps run inside the container read. The host's
+# paths are node/env.sh's; the container's paths are configs/pod.yaml's and configs/platform_a100.yaml's.
+name: a100x8
+gpu: A100-SXM4-80GB              # checked by 00_check_host.sh
+gpu_count: 8
+interconnect: nvlink
+moe_config_dir: /workspace/cache/sm_80/moe_configs   # SGLANG_MOE_CONFIG_DIR: tuned configs under configs/triton_<version>/
+results_dir: /workspace/results
+
+moe_tuning:                       # 04_tune_moe.sh (moe_tune.py), once per model and EP size (D7)
+  tp_size: 8                      # the layouts of E2-E3 all run EP 8: 16 of Qwen3-30B-A3B's 128 experts per GPU,
+  ep_size: 8                      # E=16,N=768, which SGLang v0.5.22 ships no A100 config for
+  batch_sizes: [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+                                  # tokens of one gathered MoE: 64 decodes node-wide, up to MAX_LEN-padded chunk
+                                  # iterations, 8 ranks x (2,000-token chunk + 8 decodes) = 16,064 (E2's largest)
+  search_space:                   # configs/platform_a100.yaml's pruned sm_80 grid: 264 configs that fit A100's shared
+                                  # memory, ~10 min on P2's 4 GPUs (estimate here: ~5-8 min on 8)
+    {num_stages: [2, 3, 4], BLOCK_SIZE_M: [16, 32, 64, 128], BLOCK_SIZE_K: [64, 128],
+     BLOCK_SIZE_N: [64, 128, 256], num_warps: [4, 8], GROUP_SIZE_M: [1, 16]}
+  tuning_script: /sgl-workspace/sglang/benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton.py
+  extra_packages: [ray==2.59.0]   # the tuning script's (configs/pod.yaml), not in the image
+  constraints_file: /sgl-workspace/constraints.txt

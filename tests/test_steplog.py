@@ -70,10 +70,10 @@ FAKE_SGLANG = {name: fake_module(name) for name in ("sglang", "sglang.srt", "sgl
 FAKE_SGLANG |= {
     "sglang.srt.layers.dp_attention": fake_module("dp_attention", DpPaddingMode=FakeDpPaddingMode),
     "sglang.srt.runtime_context": fake_module("runtime_context",
-                                              get_parallel=lambda: SimpleNamespace(attn_dp_rank=1)),
+                                              get_parallel=lambda: SimpleNamespace(attn_dp_rank=1, attn_tp_rank=0)),
 }
 with mock.patch.dict(sys.modules, FAKE_SGLANG):
-    for module_name in ("ivsg.rank_log", "ivsg.steplog"):
+    for module_name in ("ivsg.rank_log", "ivsg.forward_gate", "ivsg.steplog"):
         sys.modules.pop(module_name, None)
     steplog = importlib.import_module("ivsg.steplog")
     rank_log = sys.modules["ivsg.rank_log"]   # this file's instance, bound to the fakes above
@@ -85,9 +85,11 @@ def reset_steplog() -> None:
     steplog._launching_step = None
     steplog._forward_cts_awaiting_device_time.clear()
     steplog._device_timer_reporter_added = False
+    steplog.forward_gate.note_launch(0)
     for log_file in rank_log._log_files.values():
         log_file.close()
     rank_log._log_files.clear()
+    rank_log._writes_rank_logs = None
 
 
 def fake_requests(*rids: str) -> list[SimpleNamespace]:
@@ -183,6 +185,27 @@ class StepLogTest(unittest.TestCase):
                                  {"rid": "p1", "prefix_tokens": 0, "chunk_tokens": 200}],
                       "graph_mode": "prefill_graph", "padding_mode": "MAX_LEN", "padded_tokens": 640,
                       "waiting_requests": 2, "waiting_tokens": 7900, "kv_tokens_in_use": 5000}])
+
+    def test_each_launch_tells_the_forward_gate(self):
+        # ivsg.forward_gate: the pass after forward N's launch builds forward N + 1.
+        decode = SimpleNamespace(forward_mode=FakeForwardMode.DECODE, reqs=fake_requests("d0"),
+                                 seq_lens_cpu=numpy.array([101]), decoding_reqs=None, global_num_tokens=[1, 1, 1, 1])
+        self.assertEqual(steplog.forward_gate.building_forward_ct(), 1)
+        self.scheduler.forward_ct = 41   # forwards the plugin saw before, the server's warm-up
+        self.launch(decode, decode_graph(padded_batch_size=1))
+        self.assertEqual(steplog.forward_gate.building_forward_ct(), 43)
+
+    def test_only_the_first_attention_tp_rank_writes(self):
+        # At attention TP 2, rank 1 of the group runs the same hooks (its forward gate counts its launches) and
+        # writes nothing: its rows would repeat rank 0's in the same file.
+        decode = SimpleNamespace(forward_mode=FakeForwardMode.DECODE, reqs=fake_requests("d0"),
+                                 seq_lens_cpu=numpy.array([101]), decoding_reqs=None, global_num_tokens=[1, 1, 1, 1])
+        with mock.patch.object(rank_log, "get_parallel", lambda: SimpleNamespace(attn_dp_rank=1, attn_tp_rank=1)):
+            self.launch(decode, decode_graph(padded_batch_size=1))
+            self.device_timer.report(0.012, "decode")
+            self.process_result(decode)
+        self.assertEqual(steplog.forward_gate.building_forward_ct(), 2)
+        self.assertFalse((Path(self.log_dir.name) / "steplog").exists())
 
     def test_converted_decodes_prefill_only_and_idle_batches(self):
         reqs = fake_requests("d0", "d1", "d2")

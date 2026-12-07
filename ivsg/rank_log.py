@@ -15,6 +15,7 @@ from typing import TextIO
 from sglang.srt.runtime_context import get_parallel
 
 _log_files: dict[str, TextIO] = {}  # log name → this process's file, opened by its first record
+_writes_rank_logs: bool | None = None   # whether this scheduler is its attention-TP group's first, at the first record
 
 
 def open_log(log_name: str, relative_path: str, hooks_record: dict) -> TextIO:
@@ -36,7 +37,14 @@ def append_record(log_file: TextIO, record: dict) -> None:
 def write_rank_log_record(log_name: str, hook_targets: list[str], record: dict) -> None:
     """Append record to this scheduler's log log_name. The first call opens
     <IVSG_LOG_DIR>/<log_name>/rank<r>.jsonl (r: the attention-DP rank) with the hooks record
-    {rank, targets: hook_targets}."""
+    {rank, targets: hook_targets}. Only the first scheduler of each attention-TP group writes: at
+    attention TP t > 1 its t schedulers run the same batches in lockstep (v0.5.22 runtime_context.py:82-90),
+    so the others' records would repeat its own, t times in one file. Their hooks still run."""
+    global _writes_rank_logs
+    if _writes_rank_logs is None:
+        _writes_rank_logs = get_parallel().attn_tp_rank == 0
+    if not _writes_rank_logs:
+        return
     log_file = _log_files.get(log_name)
     if log_file is None:
         rank = get_parallel().attn_dp_rank

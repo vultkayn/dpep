@@ -1,0 +1,84 @@
+# E2 of agentic_prefill/PROTOCOL.md, step 1 of its schedule: controlled misalignment on the small model, S-D2, S-D4
+# and S-D8, without the S-IND control (user, 2026-12-07). Every attention-DP replica decodes the same population and
+# receives one append-prefill of P new tokens after K cached ones every M iterations: in the aligned arm every replica
+# in the same iteration (o_r = 0), in the staggered arm replica r at offset o_r = r*M/d. The total work is identical in
+# both arms; only the placement differs (H2, causally). Read by plan.py (the runs and their order), run.py (the
+# driver, in the container) and summarize.py. Units: tokens, iterations (forwards), seconds unless named.
+
+# The protocol's small model, first (user, 2026-12-07): full grouped-query attention in all 48 layers, 128 experts,
+# 4 KV heads. Its row also lists Qwen3.5-35B-A3B, for later: a hybrid model (30 of 40 layers linear attention) whose
+# recurrent state ivsg.mock_prefix does not build, so run.py refuses hybrid models until the plugin does.
+model_path: Qwen/Qwen3-30B-A3B-Instruct-2507
+
+layouts:                 # (d, t, e) = (attention-DP replicas, attention TP per replica, EP): PROTOCOL.md Deployments
+  S-D2: {attn_dp_size: 2, tp_size: 8, ep_size: 8}    # (2, 4, 8)
+  S-D4: {attn_dp_size: 4, tp_size: 8, ep_size: 8}    # (4, 2, 8)
+  S-D8: {attn_dp_size: 8, tp_size: 8, ep_size: 8}    # (8, 1, 8)
+
+injection:               # the append-prefill every replica receives (PROTOCOL.md E2)
+  new_tokens: 2000       # P
+  cached_tokens: 49152   # K = 48k: one mock prefix per replica, cached after its first use and reused by every
+                         # injection on that replica (each adds its own P tokens), as an agent's turns reuse their
+                         # context; the radix cache then holds it, so admission instantiates nothing (ivsg.mock_prefix)
+
+population:              # the decode batch every replica runs (not fixed by the protocol for E2: E1's values)
+  decodes_per_gpu: 8     # B_r = 8 x t decodes per replica: 64 decodes node-wide at every d, the protocol's "equal load
+                         # per GPU" (H2); B_r = 32, 16, 8 at d = 2, 4, 8
+  context_tokens: 16384  # K_d at the run's start (mock prefix of K_d - 1 + 1 new token); grows by one per iteration
+
+campaigns:               # python -m agentic_prefill.e2.run <campaign>; each overrides `pacing` and the grid keys
+  full:                  # the protocol's sweep: 3 layouts x 3 chunks x 3 intervals x 2 arms x 3 repeats, less the
+    layouts: [S-D2, S-D4, S-D8]                      # saturated cells (plan.py prints the list and the time estimate)
+    chunk_tokens: [64, 512, 4096]                    # c, the prefill tokens of one chunk
+    interval_iterations: [8, 32, 128]                # M
+    arms: [aligned, staggered]
+    batching: [mixed]    # mixed: --enable-mixed-chunk, running decodes ride with the chunk (Sarathi-like), the
+                         # per-replica budget c + B_r; separate: SGLang's default prefill-only batches, budget c (E3 crosses
+                         # both; add it here to run E2 under both)
+    repeats: 3
+  smoke:                 # ~15 min (estimate): one engine, every step of the driver, both arms, one repeat, traced
+    layouts: [S-D4]
+    chunk_tokens: [512]
+    interval_iterations: [32]
+    arms: [aligned, staggered]
+    batching: [mixed]
+    repeats: 1
+    pacing: {measured_iterations: 256, min_measured_rounds: 4}
+
+pacing:
+  settle_iterations: 16       # decode-only forwards after the population is running, discarded
+  warmup_rounds: 2            # injection rounds (M forwards each) before the measured window, discarded
+  measured_iterations: 1024   # the measured window holds max(this, min_measured_rounds x M) forwards, whole rounds
+  min_measured_rounds: 16     # so that M = 128 still measures 16 injections per replica (2,048 forwards)
+  skip_saturated: true        # skip (c, M) where a replica's prefill needs ceil(P/c) >= M chunk iterations: at = M every
+                              # iteration carries a chunk in both arms (no difference by construction), above it the
+                              # prefills queue without bound (c = 64: M = 8 and 32)
+  send_lead_s: 0.4            # each injection is sent this long before its forward (held by ivsg.forward_gate until
+                              # then): ~10 ms per 50K-id body through the tokenizer manager, d bodies at once in the
+                              # aligned arm (A100 bring-up, 2026-10-21)
+  min_send_lead_iterations: 6 # and at least this many forwards: the step log trails the launches by 1-2
+  max_late_fraction: 0.02     # a run fails if more of its injections than this missed their forward
+  tail_iterations: 16         # forwards after the last injection's chunks, before the population's abort
+  traced_repeats: [0]         # repeats whose run ends with a profile window (kernel traces for the barrier split)
+  max_traced_iterations: 132  # the window: one period and the next round's first chunks, M + 4 forwards, at most this
+                              # many; after the measured window, since writing the trace stalls the scheduler (~2 s
+                              # for 30 forwards in P2's replays) and each rank's trace weighs ~0.08 MB gz per forward
+                              # (P2): ~85 MB per traced run of M = 128 over 8 ranks (estimate)
+  server_warmup_rounds: 4     # at each engine start, both arms at the engine's smallest M, discarded: JIT compiles and
+                              # allocator growth of the first mixed forwards
+  step_log_poll_s: 0.002      # how often the client reads the step log while waiting (~1/15 of a decode step)
+  engine_wait_timeout_s: 600  # a wait on the engine fails after this long; covers first-use JIT compiles (estimate)
+  run_attempts: 2             # a failed run is retried once on a fresh engine, then skipped (a rerun of the campaign
+                              # retries it again)
+
+engine:                  # over configs/engine.yaml (its image, plugins, server_env and server_flags)
+  server_flags:          # every layout's; the layout and chunk flags are run.py engine_configs's
+    max_running_requests: 512   # global: 512 / d per replica, above every B_r + its injections
+  mem_fraction_static: null     # SGLang's own if null; run.py fails at the readback if a replica's KV pool cannot hold
+                                # its population, the shared context and one injection (plan.py capacity_tokens)
+  require_tuned_moe: false      # true: fail the readback without node/04_tune_moe.sh's config (else a warning)
+
+estimates:               # plan.py's time estimate only (estimates, not measurements)
+  iteration_s: 0.035     # a decode iteration of 64 decodes at 16K over 8 GPUs, chunks included on average
+  engine_start_s: 240    # weights from the page cache, graph capture; the first start adds ~10 min of JIT compiles
+  run_overhead_s: 20     # population admission and settle, sends, abort, records

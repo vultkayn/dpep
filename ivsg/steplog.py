@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.runtime_context import get_parallel
 
+from ivsg import forward_gate
 from ivsg.rank_log import write_rank_log_record
 
 if TYPE_CHECKING:
@@ -93,7 +94,8 @@ def around_run_batch(run_batch: Callable, scheduler: Scheduler, batch: ScheduleB
                      pp_proxy_tensors=None) -> Any:
     """AROUND Scheduler.run_batch (scheduler.py:4490): opens the row of the forward_ct that
     run_batch assigns (:4497-4498) with the launch time and batch_contents, and queues it for its
-    GPU time. The first call adds report_device_time to the device timer, which no forward has
+    GPU time, and tells ivsg.forward_gate the forward launched (the next scheduling pass builds the one after).
+    The first call adds report_device_time to the device timer, which no forward has
     used yet: it is installed (scheduler.py:649) after the CUDA graph capture (:563).
     Parameters and return value are run_batch's. Fails if the forward ran no model runner.
     """
@@ -105,6 +107,7 @@ def around_run_batch(run_batch: Callable, scheduler: Scheduler, batch: ScheduleB
         device_timer.add_reporter(report_device_time)
         _device_timer_reporter_added = True
     forward_ct = scheduler.forward_ct + 1
+    forward_gate.note_launch(forward_ct)
     _launching_step = _open_steps[forward_ct] = {
         "record": "step", "rank": get_parallel().attn_dp_rank, "forward_ct": forward_ct,
         "launch_ns": launch_ns, **batch_contents(batch)}
