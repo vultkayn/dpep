@@ -14,11 +14,12 @@ node: 8× A100-SXM4-80GB on NVLink, Docker 29, driver 575.57.08 (as reported bef
 this checkout bind-mounted at `/opt/interference-validation`, so that a `git pull` on the host reaches the
 container without a rebuild. The container runs as root: the results on the host are root's. The weights stay
 in the host's Hugging Face hub (`IV_HF_HUB`, by default where the host's `hf` puts them): the host downloads them
-(step 3, from the endpoint given), and the container reads that hub as its own, offline.
+(step 3, from the endpoint given), and the container reads that hub as its own, offline. A user outside the docker
+group runs the steps as themself: `env.sh` then calls docker through sudo (the password once per step).
 
 | Step | Command | Time (estimates) | What to check |
 |---|---|---|---|
-| 0 | `bash agentic_prefill/node/00_check_host.sh` | ~3 min, plus the image pull | ends with `PASSED`; send back `$IV_DATA/results/node/host-*/` |
+| 0 | `bash agentic_prefill/node/00_check_host.sh` | ~3 min, plus the image pull | ends with `PASSED`; copy back its terminal lines from `driver` on (the FAIL lines in full) |
 | 1 | `bash agentic_prefill/node/01_pull_image.sh` | ~20 GB, once | the digest is local (step 0 pulls it too if missing) |
 | 2 | `bash agentic_prefill/node/02_start_container.sh` | ~1 min | ends with the SGLang version, commit and plugin checks |
 | 3 | `bash agentic_prefill/node/03_download_model.sh <hf endpoint>` | ~61 GB, 10-20 min | every shard resolves offline in the container |

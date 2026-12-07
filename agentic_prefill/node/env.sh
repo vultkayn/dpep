@@ -35,6 +35,19 @@ C_CACHE=/opt/cache/sm_80                   # configs/platform_a100.yaml cache_di
 C_MOE_CONFIGS=/workspace/cache/sm_80/moe_configs   # configs/platform_a100.yaml moe_config_dir
 C_ENV_FILE=/root/iv_env.sh                 # written by container_setup.sh, sourced by every command run inside
 
+# Docker through sudo when the host's user may not use its socket (not in the docker group): only docker runs as
+# root, while the scripts, the host's download and the files they make stay the user's. IV_DOCKER_SUDO=0 or 1 forces
+# either. Skipped inside the container, which has no docker.
+if [ -z "${IV_DOCKER_SUDO:-}" ] && [ ! -f /.dockerenv ] && command -v docker > /dev/null; then
+    _docker_probe=$(docker info 2>&1 > /dev/null || true)
+    case "$_docker_probe" in *[Pp]"ermission denied"*) IV_DOCKER_SUDO=1 ;; *) IV_DOCKER_SUDO=0 ;; esac
+    unset _docker_probe
+fi
+if [ "${IV_DOCKER_SUDO:-0}" = 1 ]; then
+    docker() { sudo docker "$@"; }
+    sudo -v   # the password once, up front, not in the middle of a step's output
+fi
+
 # Run a command in the container with the setup's environment, from the checkout.
 in_container() {
     docker exec -i "$IV_CONTAINER" bash -c "source $C_ENV_FILE && cd $C_REPO && $*"
