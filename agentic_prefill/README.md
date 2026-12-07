@@ -10,16 +10,18 @@ node: 8× A100-SXM4-80GB on NVLink, Docker 29, driver 575.57.08 (as reported bef
 ## Node
 
 `node/env.sh` holds the layout; set any of its variables before a step to move it. Defaults: the data directory
-`IV_DATA=~/iv-data` (≥150 GB free: weights, JIT caches, tuned MoE configs, results), one container `iv-agentic` of
-the SGLang image with this checkout bind-mounted at `/opt/interference-validation`, so that a `git pull` on the
-host reaches the container without a rebuild. The container runs as root: the results on the host are root's.
+`IV_DATA=~/iv-data` (JIT caches, tuned MoE configs, results), one container `iv-agentic` of the SGLang image with
+this checkout bind-mounted at `/opt/interference-validation`, so that a `git pull` on the host reaches the
+container without a rebuild. The container runs as root: the results on the host are root's. The weights stay
+in the host's Hugging Face hub (`IV_HF_HUB`, by default where the host's `hf` puts them): the host downloads them
+(step 3, from the endpoint given), and the container reads that hub as its own, offline.
 
 | Step | Command | Time (estimates) | What to check |
 |---|---|---|---|
 | 0 | `bash agentic_prefill/node/00_check_host.sh` | ~3 min, plus the image pull | ends with `PASSED`; send back `$IV_DATA/results/node/host-*/` |
 | 1 | `bash agentic_prefill/node/01_pull_image.sh` | ~20 GB, once | the digest is local (step 0 pulls it too if missing) |
 | 2 | `bash agentic_prefill/node/02_start_container.sh` | ~1 min | ends with the SGLang version, commit and plugin checks |
-| 3 | `bash agentic_prefill/node/03_download_model.sh` | ~61 GB, 10-20 min | every shard resolves offline |
+| 3 | `bash agentic_prefill/node/03_download_model.sh <hf endpoint>` | ~61 GB, 10-20 min | every shard resolves offline in the container |
 | 4 | `bash agentic_prefill/node/04_tune_moe.sh` | ~5-10 min | a config `E=16,N=768,device_name=NVIDIA_A100-SXM4-80GB.json` in `$IV_DATA/moe_configs` |
 
 **Step 0 decides whether the node can run the image.** The image (`lmsysorg/sglang:v0.5.22`) is built for CUDA
@@ -81,7 +83,9 @@ defines each metric and its sample.
 
 ### Choices the protocol leaves open (change them in `e2/e2.yaml`)
 
-- **Model**: Qwen3-30B-A3B-Instruct-2507 first. The protocol's row also lists Qwen3.5-35B-A3B, a hybrid model
+- **Model**: Qwen3-Coder-30B-A3B-Instruct first, in place of the protocol's Qwen3-30B-A3B-Instruct-2507 and with
+  its architecture (48 full-attention layers, 128 experts, 4 key-value heads, so the same MoE tuning shape). The
+  protocol's row also lists Qwen3.5-35B-A3B, a hybrid model
   (30 of 40 layers linear attention) whose recurrent state the mock prefixes do not build. The driver refuses hybrid
   models until that is solved.
 - **Population**: 8 decodes per GPU at 16K tokens, the same load per GPU at every d (H2's condition). E2 does not

@@ -10,7 +10,12 @@ source "$NODE_DIR/env.sh"   # the container-side paths (C_*); IV_REPO resolves t
 # Every cache in its directory, on the host's disk through the bind mount (PLAN §6.1). FlashInfer's JIT cache is
 # <FLASHINFER_WORKSPACE_BASE>/.cache/flashinfer.
 mkdir -p "$C_CACHE"/{triton,sglang,inductor,cuda,.cache/flashinfer} "$C_MOE_CONFIGS/configs" "$C_HF/hub" "$C_RESULTS"
-cp -r --update=none /root/.cache/huggingface/hub/. "$C_HF/hub/" 2>/dev/null || true   # the image's own entries
+# The image's kernel references into the hub, which is the host's (02_start_container.sh mounts it): handed back to
+# the hub's owner, the host's user, so that none of its entries is root's.
+cp -r --update=none /root/.cache/huggingface/hub/. "$C_HF/hub/" 2>/dev/null || true
+for ENTRY in /root/.cache/huggingface/hub/*; do
+    [ -e "$ENTRY" ] && chown -R "$(stat -c %u:%g "$C_HF/hub")" "$C_HF/hub/$(basename "$ENTRY")" 2>/dev/null || true
+done
 cat > "$C_ENV_FILE" <<ENV
 export TRITON_CACHE_DIR=$C_CACHE/triton
 export FLASHINFER_WORKSPACE_BASE=$C_CACHE

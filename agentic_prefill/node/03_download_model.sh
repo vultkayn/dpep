@@ -1,19 +1,42 @@
 #!/usr/bin/env bash
-# Step 3 on the node: a model's weights into $IV_DATA/hf (the container's HF_HOME), once, resumable; then a check
-# that every shard of the index resolves offline. Default: the model of agentic_prefill/e2/e2.yaml (~61 GB for
-# Qwen3-30B-A3B-Instruct-2507, ~10-20 min at typical datacenter bandwidth; estimate). Set HF_TOKEN on the host
-# before 02_start_container.sh for a gated model.
-#     bash agentic_prefill/node/03_download_model.sh [<hugging face repo id>]
+# Step 3 on the node: a model's weights downloaded by the host, from the given Hugging Face endpoint, into the host's
+# hub (IV_HF_HUB, the container's hub through 02_start_container.sh's mount), once, resumable; then a check inside
+# the container that every shard of the index resolves offline. Default model: agentic_prefill/e2/e2.yaml's (~61 GB
+# for Qwen3-Coder-30B-A3B-Instruct, ~10-20 min at typical datacenter bandwidth; estimate). Needs huggingface_hub's CLI
+# on the host (hf, huggingface-cli or uvx); a gated model needs the host's login (hf auth login) or HF_TOKEN.
+#     bash agentic_prefill/node/03_download_model.sh <hf endpoint> [<hugging face repo id>]
+#     bash agentic_prefill/node/03_download_model.sh https://huggingface.co        # the default endpoint
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
-MODEL=${1:-$(sed -n 's/^model_path: *\([^ #]*\).*/\1/p' "$IV_REPO/agentic_prefill/e2/e2.yaml")}
-container_running || { echo "container $IV_CONTAINER not running: bash agentic_prefill/node/02_start_container.sh"; exit 1; }
-echo "== $MODEL -> $IV_DATA/hf"
+if [ $# -lt 1 ]; then
+    echo "usage: bash agentic_prefill/node/03_download_model.sh <hf endpoint, e.g. https://huggingface.co> [<repo id>]" >&2
+    exit 1
+fi
+ENDPOINT=${1%/}
+MODEL=${2:-$(sed -n 's/^model_path: *\([^ #]*\).*/\1/p' "$IV_REPO/agentic_prefill/e2/e2.yaml")}
+if command -v hf > /dev/null; then HF=(hf)
+elif command -v huggingface-cli > /dev/null; then HF=(huggingface-cli)
+elif command -v uvx > /dev/null; then HF=(uvx --from huggingface_hub hf)
+else
+    echo "no Hugging Face CLI on the host: pip install -U huggingface_hub (or uv tool install huggingface_hub)" >&2
+    exit 1
+fi
+mkdir -p "$IV_HF_HUB"
+echo "== $MODEL from $ENDPOINT -> $IV_HF_HUB ($(df -h --output=avail "$IV_HF_HUB" | tail -1 | tr -d ' ') free)"
+# The endpoint serves the host's download only: the container never downloads (HF_HUB_OFFLINE=1). Xet off: the files
+# come through the endpoint itself, not from Xet's storage, which a mirror may not proxy.
 for ATTEMPT in 1 2 3 4 5; do   # hf download resumes partial files
-    in_container "HF_HUB_OFFLINE=0 HF_HUB_ENABLE_HF_TRANSFER=0 hf download $MODEL" && break
+    HF_ENDPOINT=$ENDPOINT HF_HUB_OFFLINE=0 HF_HUB_DISABLE_XET=1 HF_HUB_ENABLE_HF_TRANSFER=0 \
+        "${HF[@]}" download "$MODEL" --cache-dir "$IV_HF_HUB" && break
+    [ "$ATTEMPT" -lt 5 ] || { echo "FAILED: ${HF[*]} download $MODEL from $ENDPOINT, 5 attempts" >&2; exit 1; }
     echo "attempt $ATTEMPT failed, retrying in 30 s" >&2
     sleep 30
 done
+if ! container_running; then
+    echo "downloaded; the offline check runs in the container: bash agentic_prefill/node/02_start_container.sh," \
+         "then this script again (the download is then a no-op)"
+    exit 1
+fi
 in_container "python - $MODEL" <<'PY'
 import json, os, sys
 from huggingface_hub import snapshot_download

@@ -5,10 +5,12 @@
 # both arms; only the placement differs (H2, causally). Read by plan.py (the runs and their order), run.py (the
 # driver, in the container) and summarize.py. Units: tokens, iterations (forwards), seconds unless named.
 
-# The protocol's small model, first (user, 2026-12-07): full grouped-query attention in all 48 layers, 128 experts,
-# 4 KV heads. Its row also lists Qwen3.5-35B-A3B, for later: a hybrid model (30 of 40 layers linear attention) whose
-# recurrent state ivsg.mock_prefix does not build, so run.py refuses hybrid models until the plugin does.
-model_path: Qwen/Qwen3-30B-A3B-Instruct-2507
+# The small model (user, 2026-12-07): Qwen3-Coder-30B-A3B-Instruct, in place of the protocol's
+# Qwen3-30B-A3B-Instruct-2507 and with its architecture: full grouped-query attention in all 48 layers, 128 experts,
+# 4 KV heads. The protocol's row also lists Qwen3.5-35B-A3B, for later: a hybrid model (30 of 40 layers linear
+# attention) whose recurrent state ivsg.mock_prefix does not build, so run.py refuses hybrid models until the plugin
+# does.
+model_path: Qwen/Qwen3-Coder-30B-A3B-Instruct
 
 layouts:                 # (d, t, e) = (attention-DP replicas, attention TP per replica, EP): PROTOCOL.md Deployments
   S-D2: {attn_dp_size: 2, tp_size: 8, ep_size: 8}    # (2, 4, 8)

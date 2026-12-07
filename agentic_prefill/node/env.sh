@@ -4,14 +4,18 @@
 #
 # Host side
 #   IV_REPO       this checkout on the node (default: the checkout holding this file)
-#   IV_DATA       the node's data directory, ~150 GB free: hf/ (weights), cache/sm_80/ (JIT caches),
-#                 moe_configs/ (the tuned fused-MoE configs), results/ (every run), images/ (saved image tars)
+#   IV_DATA       the node's data directory, IV_MIN_FREE_GB free: cache/sm_80/ (JIT caches), moe_configs/ (the
+#                 tuned fused-MoE configs), results/ (every run), images/ (saved image tars)
+#   IV_HF_HUB     the host's Hugging Face hub: the host downloads the weights into it (03_download_model.sh), the
+#                 container reads it as its own hub (default: where the host's hf puts them, HF_HUB_CACHE, else
+#                 $HF_HOME/hub, else ~/.cache/huggingface/hub)
 #   IV_CONTAINER  the container's name
 #   IV_GPUS       docker's --gpus value
 # Container side (fixed: the paths configs/pod.yaml and configs/engine.yaml name, so that the code reads the same
 # paths on the node as on the RunPod pods)
 IV_REPO=${IV_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 IV_DATA=${IV_DATA:-$HOME/iv-data}
+IV_HF_HUB=${IV_HF_HUB:-${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}}
 IV_CONTAINER=${IV_CONTAINER:-iv-agentic}
 IV_GPUS=${IV_GPUS:-all}
 IV_MIN_FREE_GB=${IV_MIN_FREE_GB:-150}
@@ -25,7 +29,7 @@ IV_IMAGE=${IV_IMAGE:-${IV_IMAGE_TAG%%:*}@${IV_IMAGE_DIGEST}}
 
 C_REPO=/opt/interference-validation        # configs/pod.yaml repository
 C_PYTHON=/opt/sglang/bin/python            # configs/pod.yaml python: the image's environment, SGLang's
-C_HF=/workspace/hf                         # configs/pod.yaml hf_home
+C_HF=/workspace/hf                         # configs/pod.yaml hf_home; its hub/ is the host's IV_HF_HUB
 C_RESULTS=/workspace/results               # configs/pod.yaml results_dir
 C_CACHE=/opt/cache/sm_80                   # configs/platform_a100.yaml cache_dir: every JIT cache
 C_MOE_CONFIGS=/workspace/cache/sm_80/moe_configs   # configs/platform_a100.yaml moe_config_dir
