@@ -14,11 +14,11 @@
 # Container side (fixed: the paths configs/pod.yaml and configs/engine.yaml name, so that the code reads the same
 # paths on the node as on the RunPod pods)
 IV_REPO=${IV_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
-IV_DATA=${IV_DATA:-$HOME/iv-data}
+IV_DATA=${IV_DATA:-$HOME/dpep-iv-data}
 IV_HF_HUB=${IV_HF_HUB:-${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}}
-IV_CONTAINER=${IV_CONTAINER:-iv-agentic}
+IV_CONTAINER=${IV_CONTAINER:-dpep-iv-agentic}
 IV_GPUS=${IV_GPUS:-all}
-IV_MIN_FREE_GB=${IV_MIN_FREE_GB:-150}
+IV_MIN_FREE_GB=${IV_MIN_FREE_GB:-250}
 
 # The SGLang image the plugins are written against (configs/engine.yaml): pulled by its amd64 digest, so that the
 # node runs the bytes the plugins were checked on, whatever the tag points to later.
