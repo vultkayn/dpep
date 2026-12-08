@@ -122,6 +122,31 @@ What changed beneath them (the run loop's bookkeeping, the radix cache, now a un
 tested only by the smoke campaign, whose checks fail a run if an injection missed its forward or did not find its
 context cached: run it first.
 
+### Phase 1 check of the ATOM delayer port
+
+Before phase 2 of the port (DP prefill cost balancing) builds on it, `native/p1_check.sh` checks phase 1 (the
+interval policy) on this build, after steps 0-4, with SGLang alone (no ivsg plugin): six engines of the small model,
+S-D4 under mixed and separate batching without a delayer, with SGLang's and with ATOM's (a decode interval of 4
+under separate batching, where it arms), and TP 8 with the interval. Each runs `sglang.benchmark.serving` at 2, 32
+and 128 requests in flight, a client killed mid-run, and gsm8k. `agentic_prefill/p1_check.py` then checks:
+- no hang;
+- the delayer's decisions identical on every TP rank;
+- the leader-only all-reduce, and no failed collective;
+- the interval armed;
+- accuracy against no delayer.
+
+~90 min (estimate). gsm8k's questions come from GitHub once (`IV_GSM8K`: a local copy). The test is
+`tests/test_p1_check.py`, against `tests/fake_p1_sglang.py`.
+
+| Command | What it does |
+|---|---|
+| `bash agentic_prefill/native/p1_check.sh run` | every arm, detached; the same command resumes (finished arms skipped) |
+| `bash agentic_prefill/native/p1_check.sh stop` | stops the driver, its client and its server |
+| `bash agentic_prefill/native/p1_check.sh summary` | the summary again (the run ends with it) |
+| `bash agentic_prefill/native/p1_check.sh commands` | each arm's server and client commands, running nothing |
+
+Type back `$IV_DATA/native/results/p1_check/summary.txt`, from `P1 CHECK` to `VERDICT`.
+
 ## E2: controlled misalignment
 
 Every attention-DP replica decodes the same population (8 decodes per GPU at 16K context: 32, 16, 8 per replica

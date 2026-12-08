@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+# The GPU check of phase 1 of the ATOM PrefillDelayer port (native.yaml's SGLang, --enable-atom-prefill-delayer, the
+# interval policy) before phase 2 (DP prefill cost balancing) builds on it: no hang, the DP ranks in lockstep, the
+# leader-only all-reduce, the decode interval armed, accuracy unchanged, throughput and latency against no delayer and
+# SGLang's own. Engines of the small model (e2.yaml's), one after the other, SGLang alone (the ivsg plugins skipped),
+# real expert routing (gsm8k needs it), chunks of 2048 tokens (512 per replica on S-D4):
+#   d4-mixed-none     S-D4 (4, 2, 8), --enable-mixed-chunk, no delayer     the reference
+#   d4-mixed-sglang   ... --enable-prefill-delayer                         SGLang's delayer
+#   d4-mixed-atom     ... --enable-atom-prefill-delayer                    ATOM's, its defaults
+#   d4-sep-none       S-D4, separate batching (SGLang's default), no delayer
+#   d4-sep-atom-i4    ... ATOM's, --atom-prefill-delayer-decode-interval 4
+#   tp8-sep-atom-i4   TP 8 without attention DP, separate, ATOM's with interval 4: the delayer as a TP broadcast
+# S-D4 has attention TP 2, so each DP rank's second TP rank is no leader and adds zeros to the delayer's all-reduce:
+# the port's deviation from ATOM, which attention TP 1 leaves untested. The decode interval arms only after a forward
+# that decoded nothing, which mixed batching seldom runs: its arms use separate batching. 4 passes is arbitrary: the
+# check is that it holds decode passes, not its tuning. Any <d4|tp8>-<mixed|sep>-<none|sglang|atom|atom-i<N>> is an arm.
+# Each engine runs, with sglang.benchmark.serving (random-ids, 1K-8K prompt tokens, 64-512 output tokens, the same
+# requests in every arm, the cache flushed before each):
+#   c2     2 requests in flight, fewer than the 4 replicas: ranks without work beside ranks prefilling (32 requests)
+#   abort  128 in flight, the client killed after 30 s; then one request must be answered within 120 s
+#   c32    32 in flight (192 requests); c128: 128 in flight (512 requests)
+#   gsm8k  sglang.test.few_shot_gsm8k, 200 questions, 5 shots (grade-school-math's test.jsonl, downloaded once from
+#          GitHub into $IV_DATA/native, or IV_GSM8K: a copy of it; without either, gsm8k is skipped with a warning)
+# A client still running after 20 min is stopped and counted as a hang. ~90 min for the 6 engines (estimate: ~4 min
+# per engine start, the first ~10 min more of JIT compiles; ~10 min of clients per engine).
+#     bash agentic_prefill/native/p1_check.sh run [--foreground] [<arm>...]   detached unless --foreground; every arm
+#                                                                             above by default
+#     bash agentic_prefill/native/p1_check.sh summary                         the summary again (also at the end of run)
+#     bash agentic_prefill/native/p1_check.sh stop                            the driver, its clients and its server
+#     bash agentic_prefill/native/p1_check.sh commands [<arm>...]             each arm's commands, running nothing
+# Results in $IV_DATA/native/results/p1_check/: driver-<time>.log, meta.env, summary.txt, and per arm <arm>/ (arm.env,
+# status.txt, server.log, server_command.txt, bench_<client>.jsonl and .log, abort_probe.json, gsm8k.log). The same
+# `run` resumes: an arm that finished (its DONE file) is skipped, an unfinished one is rerun whole (rm -r its
+# directory to rerun a finished one). Type back summary.txt, from "P1 CHECK" to "VERDICT" (agentic_prefill/p1_check.py
+# says what each line checks).
+set -euo pipefail
+source "$(dirname "$0")/env.sh"
+SCRIPT=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+OUT=$IV_RESULTS/p1_check
+MODEL=$(sed -n 's/^model_path: *\([^ #]*\).*/\1/p' "$IV_REPO/agentic_prefill/e2/e2.yaml")
+PORT=${P1_PORT:-30000}
+URL=http://127.0.0.1:$PORT
+DEFAULT_ARMS=(d4-mixed-none d4-mixed-sglang d4-mixed-atom d4-sep-none d4-sep-atom-i4 tp8-sep-atom-i4)
+LOG_EVERY=200                                      # SGLANG_ATOM_PREFILL_DELAYER_LOG_EVERY: stats every 200 decisions
+READY_TIMEOUT_S=${P1_READY_TIMEOUT_S:-1800}        # first start: weights, JIT compiles, graph capture (estimate)
+CLIENT_TIMEOUT_S=${P1_CLIENT_TIMEOUT_S:-1200}      # a client past this is a hang
+ABORT_AFTER_S=${P1_ABORT_AFTER_S:-30}
+SETTLE_S=${P1_SETTLE_S:-5}                         # after the killed client, before the probe
+GSM8K_URL=https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl
+GSM8K_DATA=${IV_GSM8K:-$IV_NATIVE/gsm8k_test.jsonl}
+# Every engine: configs/engine.yaml's server flags, less the client-side ones (skip_tokenizer_init: these clients send
+# text) and the context length (the model's own); the layout, batching and delayer are the arm's.
+COMMON=(--model-path "$MODEL" --host 127.0.0.1 --port "$PORT" --tp-size 8 --ep-size 8 --moe-a2a-backend none
+        --attention-backend flashinfer --max-running-requests 512 --chunked-prefill-size 2048)
+SERVER_PID=
+# This user's processes, by patterns anchored on the command line's start (pgrep -f reads the whole command line, so
+# an unanchored pattern also matches a shell, editor or grep that merely mentions it): SGLang's launcher and the
+# processes it renames (setproctitle: sglang::scheduler_..., sglang::detokenizer), its clients, this driver, E2's.
+SGLANG_PROCESSES='^[^ ]*python[0-9.]* -m sglang[.]launch_server( |$)|^sglang::'
+CLIENT_PROCESSES='^[^ ]*python[0-9.]* -m sglang[.](benchmark[.]serving|test[.]few_shot_gsm8k)( |$)'
+DRIVER_PROCESS='^bash .*p1_check[.]sh _run( |$)'
+E2_DRIVER_PROCESS='^[^ ]*python[0-9.]* -m agentic_prefill[.]e2[.]run( |$)'
+
+# arm_spec <arm>: sets FLAGS (its launch_server flags after COMMON) and arm.env's values; fails on an unknown arm.
+arm_spec() {
+    local layout batching delayer
+    IFS=- read -r layout batching delayer <<< "$1"
+    FLAGS=()
+    case $layout in
+        d4)  ATTN_DP=4; LAYOUT=S-D4; FLAGS+=(--attn-dp-size 4 --enable-dp-lm-head --load-balance-method total_tokens) ;;
+        tp8) ATTN_DP=1; LAYOUT=TP8 ;;
+        *) return 1 ;;
+    esac
+    case $batching in
+        mixed) FLAGS+=(--enable-mixed-chunk) ;;
+        sep) ;;
+        *) return 1 ;;
+    esac
+    INTERVAL=0
+    case $delayer in
+        none) ;;
+        sglang) FLAGS+=(--enable-prefill-delayer) ;;
+        atom) FLAGS+=(--enable-atom-prefill-delayer) ;;
+        atom-i[1-9]*)
+            INTERVAL=${delayer#atom-i}
+            [[ $INTERVAL =~ ^[0-9]+$ ]] || return 1
+            FLAGS+=(--enable-atom-prefill-delayer --atom-prefill-delayer-decode-interval "$INTERVAL") ;;
+        *) return 1 ;;
+    esac
+    BATCHING=$batching
+    DELAYER=${delayer%%-*}
+}
+
+# bench_argv <arm dir> <client> <concurrency> <prompts> <seed>: sets BENCH, the client's command.
+bench_argv() {
+    BENCH=(python -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port "$PORT" --model "$MODEL"
+           --dataset-name random-ids --random-input-len 8192 --random-output-len 512 --random-range-ratio 0.125
+           --num-prompts "$4" --max-concurrency "$3" --seed "$5" --flush-cache --disable-tqdm
+           --output-file "$1/bench_$2.jsonl")
+}
+
+gsm8k_argv() {
+    GSM8K=(python -m sglang.test.few_shot_gsm8k --host 127.0.0.1 --port "$PORT" --num-questions 200 --num-shots 5
+           --parallel 128 --data-path "$GSM8K_DATA")
+}
+
+server_env() {
+    SERVER_ENV=(SGLANG_PLUGINS=none                 # an allow-list naming no plugin: ivsg is installed but not loaded
+                "SGLANG_MOE_CONFIG_DIR=$IV_MOE_CONFIGS"
+                "SGLANG_ATOM_PREFILL_DELAYER_LOG_EVERY=$LOG_EVERY")
+}
+
+# Whether the server's launcher still runs (not a zombie awaiting this shell's wait).
+server_running() {
+    local stat
+    [ -n "$SERVER_PID" ] || return 1
+    stat=$(ps -o stat= -p "$SERVER_PID" 2> /dev/null) || return 1
+    [[ $stat != Z* ]]
+}
+
+# Whether any process of the server's process group (its launcher, schedulers, detokenizer) still runs.
+server_group_running() {
+    ps -eo pgid=,stat= | awk -v group="$SERVER_PID" '$1 == group && $2 !~ /^Z/ {found = 1} END {exit !found}'
+}
+
+# start_server <arm dir>: SGLang in a session of its own (so that its whole process group can be stopped), until
+# /ready answers; fails if it exits first or is not ready in time.
+start_server() {
+    local dir=$1 deadline=$((SECONDS + READY_TIMEOUT_S))
+    server_env
+    printf '%q ' env "${SERVER_ENV[@]}" python -m sglang.launch_server "${COMMON[@]}" "${FLAGS[@]}" \
+        > "$dir/server_command.txt"
+    env "${SERVER_ENV[@]}" setsid python -m sglang.launch_server "${COMMON[@]}" "${FLAGS[@]}" \
+        >> "$dir/server.log" 2>&1 < /dev/null &
+    SERVER_PID=$!
+    until curl -sf -o /dev/null --max-time 5 "$URL/ready"; do
+        server_running || { echo "   the server exited before it was ready"; return 1; }
+        [ $SECONDS -lt $deadline ] || { echo "   the server was not ready after $READY_TIMEOUT_S s"; return 1; }
+        sleep 5
+    done
+}
+
+# SIGTERM to the server's process group, SIGKILL after 120 s; then this user's SGLang processes left (the run refuses
+# to start beside others), so that the next engine finds its GPUs free.
+stop_server() {
+    [ -n "$SERVER_PID" ] || return 0
+    kill -TERM -- "-$SERVER_PID" 2> /dev/null || true
+    local waited=0
+    while server_group_running && [ $waited -lt 120 ]; do sleep 2; waited=$((waited + 2)); done
+    if server_group_running; then
+        echo "   the server still runs after 120 s: SIGKILL"
+        kill -KILL -- "-$SERVER_PID" 2> /dev/null || true
+        sleep 5
+    fi
+    wait "$SERVER_PID" 2> /dev/null || true
+    if pgrep -u "$USER" -f "$SGLANG_PROCESSES" > /dev/null; then
+        echo "   SGLang processes outside its group: SIGKILL"
+        pkill -KILL -u "$USER" -f "$SGLANG_PROCESSES" || true
+        sleep 5
+    fi
+    SERVER_PID=
+}
+
+step() {   # step <arm dir> <name> <exit status> <start (SECONDS)> <requests>: one line of status.txt, and the log's
+    echo "step $2 rc=$3 s=$((SECONDS - $4)) prompts=$5" >> "$1/status.txt"
+    echo "   $2: exit $3, $((SECONDS - $4)) s"
+}
+
+client() {   # client <arm dir> <client> <concurrency> <prompts> <seed>
+    local dir=$1 rc=0 start=$SECONDS
+    server_running || { step "$dir" "$2" down "$start" "$4"; return 0; }
+    bench_argv "$@"
+    timeout -s INT -k 30 "$CLIENT_TIMEOUT_S" "${BENCH[@]}" > "$dir/bench_$2.log" 2>&1 || rc=$?
+    step "$dir" "$2" "$rc" "$start" "$4"
+}
+
+abort_test() {   # abort_test <arm dir>: a client killed mid-run (its requests aborted), then one request answered
+    local dir=$1 rc=0 start=$SECONDS
+    server_running || { step "$dir" abort_probe down "$start" 1; return 0; }
+    bench_argv "$dir" abort 128 256 3
+    timeout -s KILL "$ABORT_AFTER_S" "${BENCH[@]}" > "$dir/bench_abort.log" 2>&1 || true
+    sleep "$SETTLE_S"
+    curl -sf --max-time 120 -H 'Content-Type: application/json' "$URL/generate" \
+        -d '{"text": "The capital of France is", "sampling_params": {"max_new_tokens": 8, "temperature": 0}}' \
+        > "$dir/abort_probe.json" 2>&1 || rc=$?
+    step "$dir" abort_probe "$rc" "$start" 1
+}
+
+gsm8k() {   # gsm8k <arm dir>: from the arm's directory, where few_shot_gsm8k dumps its outputs
+    local dir=$1 rc=0 start=$SECONDS
+    server_running || { step "$dir" gsm8k down "$start" 200; return 0; }
+    [ -s "$GSM8K_DATA" ] || { step "$dir" gsm8k nodata "$start" 200; return 0; }
+    gsm8k_argv
+    (cd "$dir" && timeout -s INT -k 30 900 "${GSM8K[@]}") > "$dir/gsm8k.log" 2>&1 || rc=$?
+    step "$dir" gsm8k "$rc" "$start" 200
+}
+
+run_arm() {
+    local arm=$1 dir=$OUT/$1 start=$SECONDS what
+    if [ -e "$dir/DONE" ]; then echo "== $arm: finished before, skipped"; return 0; fi
+    arm_spec "$arm"
+    rm -rf -- "${OUT:?}/${arm:?}"   # unfinished: rerun whole (the clients append to their outputs)
+    mkdir -p "$dir"
+    printf '%s\n' "ARM=$arm" "LAYOUT=$LAYOUT" "TP_SIZE=8" "ATTN_DP_SIZE=$ATTN_DP" "BATCHING=$BATCHING" \
+        "DELAYER=$DELAYER" "DECODE_INTERVAL=$INTERVAL" "LOG_EVERY=$LOG_EVERY" > "$dir/arm.env"
+    what="$LAYOUT, $BATCHING batching, delayer $DELAYER"
+    [ "$INTERVAL" = 0 ] || what+=", decode interval $INTERVAL"
+    echo "== $arm ($what): engine start $(date +%T), log $dir/server.log"
+    if ! start_server "$dir"; then
+        step "$dir" server_start 1 "$start" 0
+        echo "   server.log's last lines:"; tail -n 20 "$dir/server.log" | sed 's/^/   | /'
+        stop_server
+        return 0   # no DONE: the next run retries it
+    fi
+    step "$dir" server_start 0 "$start" 0
+    client "$dir" c2 2 32 1
+    abort_test "$dir"
+    client "$dir" c32 32 192 2
+    client "$dir" c128 128 512 4
+    gsm8k "$dir"
+    if server_running; then echo "server_alive yes" >> "$dir/status.txt"; else
+        echo "server_alive no" >> "$dir/status.txt"; echo "   the server is no longer running"; fi
+    stop_server
+    touch "$dir/DONE"
+    command -v nvidia-smi > /dev/null && echo "   GPU memory used (MiB): $(nvidia-smi --query-gpu=memory.used \
+        --format=csv,noheader,nounits | tr '\n' ' ')"
+    return 0
+}
+
+check_arms() {
+    local arm
+    for arm in "$@"; do
+        arm_spec "$arm" || { echo "unknown arm '$arm': <d4|tp8>-<mixed|sep>-<none|sglang|atom|atom-i<N>>" >&2; exit 2; }
+    done
+}
+
+summarize() {
+    (cd "$IV_REPO" && python -m agentic_prefill.p1_check "$OUT")
+}
+
+main_run() {   # the driver: every arm, then the summary
+    local arm
+    trap stop_server EXIT
+    trap 'echo "stopped by a signal"; exit 143' TERM INT
+    activate_runtime
+    mkdir -p "$OUT"
+    printf '%s\n' "SGLANG_VERSION=$(installed_sglang_version)" "SGLANG_COMMIT=$IV_SGLANG_COMMIT" "MODEL=$MODEL" \
+        "CHECKOUT=$(git -C "$IV_REPO" rev-parse --short HEAD 2> /dev/null || echo unknown)" > "$OUT/meta.env"
+    if [ ! -s "$GSM8K_DATA" ]; then
+        echo "== gsm8k's questions: $GSM8K_URL -> $GSM8K_DATA"
+        if curl -sfL --max-time 120 -o "$GSM8K_DATA.part" "$GSM8K_URL"; then mv "$GSM8K_DATA.part" "$GSM8K_DATA"
+        else rm -f "$GSM8K_DATA.part"
+             echo "   not downloaded: gsm8k skipped (IV_GSM8K=<a copy of that test.jsonl> to run it)"; fi
+    fi
+    ls "$IV_MOE_CONFIGS"/configs/*/*.json "$IV_MOE_CONFIGS"/configs/*.json > /dev/null 2>&1 \
+        || echo "== warning: no tuned MoE config in $IV_MOE_CONFIGS (04_tune_moe.sh); the MoE runs on SGLang's default"
+    for arm in "$@"; do run_arm "$arm"; done
+    echo "== all arms ran $(date +%T)"
+    summarize
+}
+
+ACTION=${1:-}
+[ $# -gt 0 ] && shift
+case $ACTION in
+    run)
+        FOREGROUND=0
+        if [ "${1:-}" = --foreground ]; then FOREGROUND=1; shift; fi
+        [ $# -gt 0 ] || set -- "${DEFAULT_ARMS[@]}"
+        check_arms "$@"
+        require_pinned_sglang
+        # Only this user's processes: the host may run others'.
+        if pgrep -u "$USER" -f "$DRIVER_PROCESS|$E2_DRIVER_PROCESS" > /dev/null; then
+            echo "a P1 check or E2 driver of yours is already running: stop it first"; exit 1
+        fi
+        if pgrep -u "$USER" -f "$SGLANG_PROCESSES" > /dev/null; then
+            echo "an SGLang server of yours is already running (MoE tuning? an old run?): stop it first"; exit 1
+        fi
+        command -v curl > /dev/null || { echo "curl is needed"; exit 1; }
+        mkdir -p "$OUT"
+        LOG=$OUT/driver-$(date +%Y%m%d_%H%M%S).log
+        echo "P1 check: arms $*"
+        if [ $FOREGROUND = 1 ]; then
+            bash "$SCRIPT" _run "$@" 2>&1 | tee -a "$LOG"
+            exit "${PIPESTATUS[0]}"
+        fi
+        setsid nohup bash "$SCRIPT" _run "$@" >> "$LOG" 2>&1 < /dev/null &
+        echo "started (driver pid $!). Follow it (Ctrl-C leaves it running):"
+        echo "    tail -f $LOG"
+        echo "Stop it: bash agentic_prefill/native/p1_check.sh stop"
+        echo "It ends with the summary, also in $OUT/summary.txt"
+        echo "(again: bash agentic_prefill/native/p1_check.sh summary)"
+        ;;
+    _run)
+        main_run "$@"
+        ;;
+    summary)
+        activate_runtime
+        summarize
+        ;;
+    stop)
+        if pkill -TERM -u "$USER" -f "$DRIVER_PROCESS"; then echo "SIGTERM sent to the P1 driver"
+        else echo "no P1 driver running"; fi
+        # Its clients, so that it reaches its trap now (it stops its server there).
+        pkill -INT -u "$USER" -f "$CLIENT_PROCESSES" || true
+        PATTERN="$DRIVER_PROCESS|$SGLANG_PROCESSES"
+        for _ in $(seq 36); do
+            pgrep -u "$USER" -f "$PATTERN" > /dev/null || break
+            sleep 5
+        done
+        if pgrep -u "$USER" -f "$PATTERN" > /dev/null; then
+            echo "still running after 180 s: SIGKILL"
+            pkill -KILL -u "$USER" -f "$PATTERN" || true
+            sleep 5
+        fi
+        command -v nvidia-smi > /dev/null && nvidia-smi --query-gpu=index,memory.used --format=csv
+        exit 0
+        ;;
+    commands)
+        [ $# -gt 0 ] || set -- "${DEFAULT_ARMS[@]}"
+        check_arms "$@"
+        server_env
+        for arm in "$@"; do
+            arm_spec "$arm"
+            echo "# $arm"
+            printf '%q ' env "${SERVER_ENV[@]}" python -m sglang.launch_server "${COMMON[@]}" "${FLAGS[@]}"; echo
+        done
+        echo "# the clients of every arm (<dir>: its results directory)"
+        for spec in "c2 2 32 1" "abort 128 256 3" "c32 32 192 2" "c128 128 512 4"; do
+            read -r name concurrency prompts seed <<< "$spec"
+            bench_argv "<dir>" "$name" "$concurrency" "$prompts" "$seed"
+            printf '%q ' "${BENCH[@]}"; echo
+        done
+        gsm8k_argv
+        printf '%q ' "${GSM8K[@]}"; echo
+        ;;
+    *)
+        sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+        exit 2
+        ;;
+esac
