@@ -1,15 +1,18 @@
-"""Step 0's GPU check, inside the SGLang image (node/00_check_host.sh): can the image's CUDA 13.0 run on this
-node's driver, and do the GPUs and their links perform as A100-SXM4-80GB on NVLink should?
+"""The node's GPU check, in SGLang's Python: inside the SGLang image (node/00_check_host.sh), or in the native
+environment without Docker (native/02_check_gpus.sh). Can SGLang's CUDA 13.0 build run on this node's driver, and
+do the GPUs and their links perform as A100-SXM4-80GB on NVLink should?
 
-The image is built on CUDA 13.0 (SGLang v0.5.22 publishes no other build, and its Dockerfile refuses any
-other CUDA). A host driver older than R580 runs it only through CUDA forward compatibility (the image's
-compat libcuda), which NVIDIA supports on R535 and R570 but not on New Feature Branches such as R575
-(docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html). `nvidia-smi` inside the container
-prints the compat library's "CUDA Version: 13.0" without creating a context, so it proves nothing: this
-script creates one on every GPU, runs a matmul, JIT-compiles a Triton kernel (the fused MoE's path) and
-times an NCCL all-reduce over all GPUs (the expert gathers' library).
+SGLang ships only CUDA 13.0 builds (v0.5.22, and main since). A host driver older than R580 runs them only
+through a CUDA 13 libcuda in user space, NVIDIA's forward-compatibility libraries (the image's, or cuda-compat-13-0
+on the library path), which NVIDIA supports on R535 and R570 but not on New Feature Branches such as R575
+(docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html). The 8xA100 node keeps its driver 575.57.08
+(the user's order) and runs CUDA 13.0 programs on it through /usr/local/cuda-13.0/compat/libcuda.so.580.159.04
+(torch 2.11.0+cu130, user, 2026-12-08); native/env.sh puts that directory first on the library path. `nvidia-smi` inside
+the container prints the compat library's "CUDA Version: 13.0" without creating a context, so it proves nothing:
+this script creates one on every GPU, runs a matmul, JIT-compiles a Triton kernel (the fused MoE's path) and times
+an NCCL all-reduce over all GPUs (the expert gathers' library). Its first line names the libcuda it loaded.
 
-    /opt/sglang/bin/python gpu_smoke.py <output_json>
+    <SGLang's python> gpu_smoke.py <output_json>
 
 Exits 0 if every check passed, 1 otherwise; prints one line per check and writes the measurements to
 output_json.
@@ -30,10 +33,13 @@ ALL_REDUCE_BYTES = 256 * 2 ** 20
 ALL_REDUCE_REPEATS = 20
 MIN_BUS_BANDWIDTH_GBPS = 100     # NVSwitch A100s reach ~230 GB/s bus bandwidth at 256 MiB; PCIe-only ~20 (estimate)
 DRIVER_ADVICE = """
-The image's CUDA 13.0 could not run on this driver. SGLang v0.5.22 exists only as a CUDA 13.0 build, and NVIDIA
-does not support CUDA 13.0 forward compatibility on driver branch R575 (575.57.08 natively supports CUDA 12.9).
-The fix is a host driver of branch R580 or newer (580 supports CUDA 13.0 natively), with the matching
-nvidia-fabricmanager on an NVSwitch node; then rerun this check.
+SGLang's CUDA 13.0 build could not run with the libcuda this process loaded (the "driver:" line above). The
+node's driver stays as it is: on a driver older than R580 (575.57.08 natively supports CUDA 12.9), CUDA 13.0 needs
+a CUDA 13 libcuda first on the library path. Take the directory of the one a working CUDA 13 program on this node
+loads (grep libcuda /proc/<its pid>/maps; the node's: /usr/local/cuda-13.0/compat), or unpack NVIDIA's
+cuda-compat-13-0 package in user space (dpkg -x); in the native environment set IV_CUDA_COMPAT_DIR=<that directory>
+(agentic_prefill/native/env.sh, whose default is the node's). An NVSwitch node
+also needs nvidia-fabricmanager running. Then rerun this check.
 """
 
 
@@ -185,7 +191,7 @@ def main(output_path: Path) -> int:
         if any(name.startswith(("device_count", "gpu", "triton")) for name in report["crashed"]):
             print(DRIVER_ADVICE)
         return 1
-    print(f"\nPASSED: the image's CUDA {torch.version.cuda} runs on this node; report in {output_path}")
+    print(f"\nPASSED: SGLang's CUDA {torch.version.cuda} runs on this node; report in {output_path}")
     return 0
 
 

@@ -108,6 +108,14 @@ class E2PlanTest(unittest.TestCase):
         self.assertEqual([run.name for run in smoke.runs["S-D4-mixed-c512"]],
                          ["warmup-aligned", "warmup-staggered", "M32-aligned-r0", "M32-staggered-r0"])
 
+    def test_the_native_build_replaces_the_images_sglang_version(self):
+        spec = e2_plan.plan(e2_plan.read_config(), "smoke").engines[0]
+        image_version = yaml.safe_load((e2_run.REPOSITORY / "configs" / "engine.yaml").read_text())["sglang_version"]
+        engine_config, _ = e2_run.engine_configs(CONFIG, spec, NODE)
+        self.assertEqual(engine_config["sglang_version"], image_version)
+        engine_config, _ = e2_run.engine_configs(CONFIG, spec, {**NODE, "sglang_version": "0.5.23.dev3675+gf434170b9"})
+        self.assertEqual(engine_config["sglang_version"], "0.5.23.dev3675+gf434170b9")
+
 
 class E2RunTest(unittest.TestCase):
     def setUp(self):

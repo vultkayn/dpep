@@ -1,8 +1,9 @@
 # agentic_prefill
 
-The experiments of [PROTOCOL.md](PROTOCOL.md) (agentic append-prefills on 8×A100), on SGLang v0.5.22 with this
-repository's plugins (`ivsg`). This folder holds its first step, **E2 on the small model, without the S-IND
-control** (PROTOCOL.md, "Schedule"): `node/` sets up the node, `e2/` runs E2 on it.
+The experiments of [PROTOCOL.md](PROTOCOL.md) (agentic append-prefills on 8×A100), with this repository's plugins
+(`ivsg`). This folder holds its first step, **E2 on the small model, without the S-IND control** (PROTOCOL.md,
+"Schedule"): `node/` sets up the node in Docker, on the SGLang v0.5.22 image; `native/` sets it up without Docker,
+on the user's SGLang with the port of ATOM's PrefillDelayer ("Node without Docker"); `e2/` runs E2 on either.
 
 The node is operated by hand: every step below is one command, run from this checkout on the node's host. The
 node: 8× A100-SXM4-80GB on NVLink, Docker 29, driver 575.57.08 (as reported before the first run).
@@ -27,15 +28,99 @@ group runs the steps as themself: `env.sh` then calls docker through sudo (the p
 
 **Step 0 decides whether the node can run the image.** The image (`lmsysorg/sglang:v0.5.22`) is built for CUDA
 13.0 only, and driver 575 natively supports CUDA 12.9. CUDA 13 runs on an older driver only through forward
-compatibility, which NVIDIA does not support on branch R575 (a feature branch). If step 0's GPU check fails at
-CUDA initialisation, it prints that diagnosis: the fix is a driver of branch R580 or later on the host. No CUDA
-12.9 build of SGLang v0.5.22 exists, and the plugins are written against this one.
+compatibility, which NVIDIA does not support on branch R575 (a feature branch). The driver stays as it is (user,
+2026-12-08), and the node does run CUDA 13.0 programs (torch 2.11.0+cu130); if step 0's GPU check fails at CUDA
+initialisation, it prints how to put a CUDA 13 libcuda on the library path. No CUDA 12.9 build of SGLang v0.5.22
+exists, and the plugins are written against this one.
 
 Step 4 is optional: without it SGLang warns at every engine start ("Using default MoE kernel config") and E2 runs
 with a slower MoE (`e2.yaml` `engine.require_tuned_moe: true` makes that a failure).
 
 `bash agentic_prefill/node/collect_results.sh <dir under $IV_DATA/results>` packs results to send back (traces
 left out unless `--with-traces`).
+
+## Node without Docker
+
+Docker is not needed: the driver starts SGLang as `<its own python> -m sglang.launch_server`, so any Python holding
+SGLang and the `ivsg` plugins runs E2. `native/` runs the steps above on the host, as its user, with the user's
+SGLang in place of the image: branch `atom-prefill-delayer` (upstream main 352956dc34 of 2026-11-30, and one commit,
+`--enable-atom-prefill-delayer`, a port of ATOM's PrefillDelayer, Python only), pinned by its commit in
+`native/native.yaml`. SGLang is installed from a wheel of that commit into a uv virtual environment of Python 3.12
+(the image's); every dependency is a prebuilt wheel from PyPI. No published wheel holds the port (the newest
+release is v0.5.22, and SGLang publishes no wheel per commit), so step 1 builds the wheel once from a checkout of
+the branch (`IV_SGLANG_SRC`, default `~/sglang-atom-prefill-delayer`), or takes one built elsewhere. The wheel
+carries SGLang's Rust extensions (radix tree, server), compiled for CPython 3.12 and linked against the build host's
+glibc: build it on the node, or on a host with a glibc no newer than the node's (not this dev box: glibc 2.43).
+
+`native/env.sh` holds the layout: everything under `$IV_DATA/native/` (`venv/`, `wheels/`, JIT caches, tuned MoE
+configs, `results/`), apart from `node/`'s files (root's, and results of another SGLang); the weights stay in the
+shared hub `IV_HF_HUB`, so that weights `node/`'s step 3 downloaded are not fetched again.
+
+What the host needs, which the image provided:
+- **CUDA 13.0 on the node's driver 575.57.08**, which stays as it is: SGLang ships only CUDA 13.0 builds (v0.5.22,
+  and main since: torch 2.14.1, flashinfer `[cu13]`; CUDA 12 ended with PyTorch 2.14), and the node runs CUDA 13.0
+  programs on that driver through NVIDIA's forward-compatibility libcuda,
+  `/usr/local/cuda-13.0/compat/libcuda.so.580.159.04` (torch 2.11.0+cu130, user, 2026-12-08). `native/env.sh` puts
+  that directory (`IV_CUDA_COMPAT_DIR`) first on `LD_LIBRARY_PATH` whenever its libcuda is newer than the driver,
+  whatever the calling shell's path; step 0 says which libcuda SGLang gets, step 2 checks CUDA 13.0 runs with it;
+- **a CUDA 13.0 toolkit**, for the nvcc of SGLang's JIT kernels: `IV_CUDA_HOME`, default `/usr/local/cuda-13.0`,
+  which the node has (nvcc release 13.0, user, 2026-12-08); its `bin/` goes ahead of `PATH`, so the nvcc 12.0 on the
+  node's PATH, older than the wheels' CUDA and refusing gcc 13.3, is never used. A host without one: NVIDIA's runfile
+  installs the toolkit alone, without root or driver, `sh cuda_13.0.*_linux.run --silent --toolkit
+  --toolkitpath=$HOME/cuda-13.0`, then `IV_CUDA_HOME=$HOME/cuda-13.0`;
+- uv, git, and access to PyPI (or a mirror: `UV_INDEX_URL`) and to flashinfer.ai's index (flashinfer-cubin, as in
+  the image);
+- to build the wheel on the node, rustup (`curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal`): step 1
+  builds with the checkout's Rust (`rust/rust-toolchain.toml`, 1.92), whatever the default toolchain.
+
+The branch reaches the node on a clone of upstream (352956dc34 is on upstream main), either from a GitHub fork or
+as a bundle; either way only its one commit travels. A fork of the public repository is public: for a private port,
+use the bundle.
+
+```
+# from a fork (dev box): the push sends only what the fork lacks, once the fork's tip is known locally
+gh repo fork sgl-project/sglang --clone=false --default-branch-only
+git -C ~/sglang-atom-prefill-delayer remote add fork git@github.com:<you>/sglang.git
+git -C ~/sglang-atom-prefill-delayer fetch fork main
+git -C ~/sglang-atom-prefill-delayer rev-list --count fork/main..atom-prefill-delayer   # 1: only the port is sent
+git -C ~/sglang-atom-prefill-delayer push -u fork atom-prefill-delayer
+# from a fork (node)
+git clone https://github.com/sgl-project/sglang ~/sglang-atom-prefill-delayer
+git -C ~/sglang-atom-prefill-delayer fetch https://github.com/<you>/sglang.git atom-prefill-delayer:atom-prefill-delayer
+git -C ~/sglang-atom-prefill-delayer checkout atom-prefill-delayer
+
+# as a bundle (47 KB)
+git -C ~/sglang-atom-prefill-delayer bundle create atom.bundle 352956dc34..atom-prefill-delayer   # dev box
+scp atom.bundle <node>:
+git clone https://github.com/sgl-project/sglang ~/sglang-atom-prefill-delayer                      # node
+git -C ~/sglang-atom-prefill-delayer fetch ~/atom.bundle atom-prefill-delayer:atom-prefill-delayer
+git -C ~/sglang-atom-prefill-delayer checkout atom-prefill-delayer
+```
+
+The clone needs SGLang's full history and its v* tags (a plain clone has both): the wheel's version, such as
+0.5.23.dev3675+gf434170b9, counts from the highest tag, and its `+g<hash>` names the commit. Step 1 and every E2
+start check it against `native.yaml`; a new commit of the branch is a new pin there, then step 1 again.
+
+| Step | Command | Time (estimates) | What to check |
+|---|---|---|---|
+| 0 | `bash agentic_prefill/native/00_check_host.sh` | seconds | its warnings: each names what to fix |
+| 1 | `bash agentic_prefill/native/01_install_sglang.sh [<wheel>]` | ~10-20 min of build, ~15 GB of wheels | ends with the plugins' hook targets resolving and `Rust TreeCore: bundled` |
+| 2 | `bash agentic_prefill/native/02_check_gpus.sh` | ~3 min | ends with `PASSED` |
+| 3 | `bash agentic_prefill/native/03_download_model.sh <hf endpoint>` | ~61 GB, 10-20 min, beside step 1 | every shard resolves offline |
+| 4 | `bash agentic_prefill/native/04_tune_moe.sh` | ~5-10 min | a config `E=16,N=768,device_name=NVIDIA_A100-SXM4-80GB.json` in `$IV_DATA/native/moe_configs` |
+
+E2 then runs as in "E2" below, through `native/`: `e2_run.sh smoke|full [--foreground]`, `e2_stop.sh`,
+`e2_summarize.sh <campaign> [--traces]`, `collect_results.sh e2/<campaign>`, with the results in
+`$IV_DATA/native/results/e2/<campaign>/`, beside `sglang_pip_freeze.txt`. The driver is the same `e2/run.py`, given
+the native paths (`--moe-config-dir`) and the installed build's version (`--sglang-version`), which the readback
+then requires in place of the image's 0.5.22. Every process match (stop, already running) is restricted to the
+user's own processes.
+
+**The plugins on main.** `ivsg` was written against v0.5.22. Every attribute it hooks exists on the branch with the
+same signature, and the readback's fields and log lines are there too; step 1 checks that the hook targets resolve.
+What changed beneath them (the run loop's bookkeeping, the radix cache, now a unified cache on a Rust TreeCore) is
+tested only by the smoke campaign, whose checks fail a run if an injection missed its forward or did not find its
+context cached: run it first.
 
 ## E2: controlled misalignment
 

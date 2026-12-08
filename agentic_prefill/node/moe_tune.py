@@ -1,9 +1,11 @@
 """The fused MoE's tuned Triton config for a model on the node (PF3 of PLAN §9, D7), once per model and EP size:
-pod/hardware_checks.sh's PF3 with node.yaml's grid and batch sizes. Inside the container (04_tune_moe.sh):
-    python -m agentic_prefill.node.moe_tune <model_path> <output_dir>
-Skips the tuning if the config exists under node.yaml moe_config_dir; otherwise tunes on every GPU (the script
-spreads the batch sizes over them with ray) and installs the file under the name and directory SGLang looks it up
-by (fused_moe_triton_config.py). Writes the search space, the tuning log and a copy of the config to output_dir.
+pod/hardware_checks.sh's PF3 with node.yaml's grid and batch sizes. In SGLang's Python: in the container
+(node/04_tune_moe.sh), or in the native environment without Docker (native/04_tune_moe.sh, which passes the options
+for its own paths):
+    python -m agentic_prefill.node.moe_tune <model_path> <output_dir> [--moe-config-dir <dir>] [--tuning-script <path>]
+Skips the tuning if the config exists in the MoE config directory (node.yaml moe_config_dir, or --moe-config-dir);
+otherwise tunes on every GPU (the script spreads the batch sizes over them with ray) and installs the file under the
+name and directory SGLang looks it up by (fused_moe_triton_config.py). Writes the search space, the tuning log and a copy of the config to output_dir.
 """
 import argparse
 import itertools
@@ -33,10 +35,11 @@ def config_location(model_path: str, ep_size: int, moe_config_dir: Path) -> tupl
     return name, moe_config_dir / "configs" / ("triton_" + triton.__version__.replace(".", "_"))
 
 
-def main(model_path: str, output_dir: Path) -> None:
-    node = yaml.safe_load(NODE_CONFIG.read_text())
-    tuning = node["moe_tuning"]
-    name, config_dir = config_location(model_path, tuning["ep_size"], Path(node["moe_config_dir"]))
+def main(model_path: str, output_dir: Path, moe_config_dir: Path, tuning_script: Path) -> None:
+    """Tune (or find) the config. moe_config_dir: where SGLang reads tuned configs (SGLANG_MOE_CONFIG_DIR);
+    tuning_script: SGLang's benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton.py, of the SGLang that runs."""
+    tuning = yaml.safe_load(NODE_CONFIG.read_text())["moe_tuning"]
+    name, config_dir = config_location(model_path, tuning["ep_size"], moe_config_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     if (config_dir / name).exists():
         print(f"tuned config present, nothing to do: {config_dir / name}")
@@ -53,7 +56,7 @@ def main(model_path: str, output_dir: Path) -> None:
     with tempfile.TemporaryDirectory() as tuning_dir:
         shutil.copy(output_dir / "search_space.json", tuning_dir)
         with (output_dir / "tuning.log").open("w") as log:
-            subprocess.run([sys.executable, tuning["tuning_script"], "--model", model_path,
+            subprocess.run([sys.executable, str(tuning_script), "--model", model_path,
                             "--tp-size", str(tuning["tp_size"]), "--ep-size", str(tuning["ep_size"]), "--tune",
                             "--batch-sizes", *map(str, tuning["batch_sizes"]),
                             "--search-space-file", "search_space.json"],
@@ -68,5 +71,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("model_path")
     parser.add_argument("output_dir", type=Path)
+    parser.add_argument("--moe-config-dir", type=Path, help="in place of node.yaml moe_config_dir (a container path)")
+    parser.add_argument("--tuning-script", type=Path, help="in place of node.yaml moe_tuning.tuning_script (the image's)")
     arguments = parser.parse_args()
-    main(arguments.model_path, arguments.output_dir)
+    node = yaml.safe_load(NODE_CONFIG.read_text())
+    main(arguments.model_path, arguments.output_dir, arguments.moe_config_dir or Path(node["moe_config_dir"]),
+         arguments.tuning_script or Path(node["moe_tuning"]["tuning_script"]))

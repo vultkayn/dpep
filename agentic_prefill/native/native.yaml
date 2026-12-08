@@ -1,0 +1,17 @@
+# The node without Docker (agentic_prefill/README.md, "Node without Docker"): the SGLang build every engine runs, read
+# by native/env.sh. A new build of the custom SGLang is a change of this file, so that this checkout's commit, which
+# every campaign records, names the SGLang it ran; each engine's readback.json records the version, whose +g<hash>
+# is this commit.
+sglang_commit: f434170b93191c63934e4c94ac7b5b74d04e0dc6
+                          # the user's SGLang, branch atom-prefill-delayer: upstream main 352956dc34 (2026-11-30) and one
+                          # commit, --enable-atom-prefill-delayer (a port of ATOM's PrefillDelayer, Python only); its
+                          # version 0.5.23.dev3675+gf434170b9. 01_install_sglang.sh builds, or takes, a wheel of exactly
+                          # this commit, from a clean tree
+python_version: "3.12"    # the SGLang image's (docker/Dockerfile PYTHON_VERSION); uv provides it, whatever the host has
+cuda_version: "13.0"      # the toolkit SGLang's JIT kernels compile with (nvcc; kernels/jit/utils/compile/toolchain.py):
+                          # the image's 13.0.3. The wheels SGLang pins (torch 2.14.1, flashinfer and cutlass-dsl [cu13])
+                          # are CUDA 13.0 builds; the node's driver 575.57.08 (kept as it is) runs them through a CUDA
+                          # 13 libcuda (02_check_gpus.sh checks it; env.sh IV_CUDA_COMPAT_DIR if one must be named)
+flashinfer_cubin_index: https://flashinfer.ai/whl
+                          # flashinfer-cubin, FlashInfer's precompiled kernels, which the image installs beside
+                          # flashinfer (docker/Dockerfile, stage flashinfer_cache) at the installed flashinfer's version

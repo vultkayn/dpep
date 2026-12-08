@@ -1,6 +1,8 @@
 """E2's driver (e2.yaml, plan.py): a campaign's engines in order, each started, read back, warmed up, its runs
-run, then stopped. Inside the container, from the checkout (run_on_node.sh starts it):
+run, then stopped. In SGLang's Python, from the checkout: in the container (e2/run_on_node.sh starts it) or in the
+native environment without Docker (native/e2_run.sh, which passes the last two options):
     python -m agentic_prefill.e2.run <campaign> [--config agentic_prefill/e2/e2.yaml] [--results-dir /workspace/results/e2]
+        [--moe-config-dir <node.yaml moe_config_dir>] [--sglang-version <configs/engine.yaml sglang_version>]
 
 A run: a fresh population of B_r decodes per replica at K_d, pinned (mock prefixes, ivsg.mock_prefix), settled; then
 each round places one injection per replica, P new tokens after the replica's shared context of K tokens, pinned
@@ -93,9 +95,12 @@ class EngineRunState:
 def engine_configs(config: dict, spec: e2_plan.EngineSpec, node: dict) -> tuple[dict, dict]:
     """configs/engine.yaml with the model, e2.yaml's server flags, the layout's and the load's (one load per engine,
     named as the engine, without a pinned KV pool), and a platform config for client/engine.py and
-    client/preflight.py: the node's tuned-MoE directory, no flag overrides."""
+    client/preflight.py: the node's tuned-MoE directory, no flag overrides. node: node.yaml's keys, and optionally
+    sglang_version, the SGLang version the readback requires in place of engine.yaml's (the image's): the native
+    environment's build of another SGLang."""
     engine_config = yaml.safe_load((REPOSITORY / "configs" / "engine.yaml").read_text())
     engine_config["model_path"] = config["model_path"]
+    engine_config["sglang_version"] = node.get("sglang_version") or engine_config["sglang_version"]
     engine_config["server_flags"] = {**engine_config["server_flags"], **config["engine"]["server_flags"],
                                      "tp_size": spec.tp_size, "attn_dp_size": spec.attn_dp_size,
                                      "ep_size": spec.ep_size}
@@ -443,7 +448,14 @@ if __name__ == "__main__":
     parser.add_argument("campaign")
     parser.add_argument("--config", type=Path, default=e2_plan.DEFAULT_CONFIG)
     parser.add_argument("--results-dir", type=Path, default=DEFAULT_RESULTS_DIR)
+    parser.add_argument("--moe-config-dir", help="the tuned fused-MoE configs' directory (SGLANG_MOE_CONFIG_DIR), "
+                                                 "in place of node.yaml's container path")
+    parser.add_argument("--sglang-version", help="the SGLang version the readback requires, in place of "
+                                                 "configs/engine.yaml's (the image's)")
     arguments = parser.parse_args()
     signal.signal(signal.SIGTERM, raise_on_sigterm)
-    outcome = run_campaign(arguments.campaign, arguments.config.resolve(), arguments.results_dir)
+    node_config = yaml.safe_load(NODE_CONFIG.read_text())
+    node_config["moe_config_dir"] = arguments.moe_config_dir or node_config["moe_config_dir"]
+    node_config["sglang_version"] = arguments.sglang_version
+    outcome = run_campaign(arguments.campaign, arguments.config.resolve(), arguments.results_dir, node=node_config)
     raise SystemExit(0 if not outcome["not_finished"] else 1)
