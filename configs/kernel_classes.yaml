@@ -1,4 +1,7 @@
 # The kernel groups of PLAN §7.2: kernel-name regexes per group, the first matching group wins.
+# The gathers and combines: their kernels by name; which of the two a kernel is, by its position (traces.py
+# label_collectives), as SGLang after v0.5.22 runs both as the same kernels (custom all-reduce, or reduce-scatter and
+# all-gather at attention TP > 1); the attention, moe_compute and other groups anchor those positions.
 # Starting patterns, fixed by the PF6 census of the A100 bring-up (SGLang v0.5.22, 2026-10-21): the census
 # on the pod lists every kernel name before any measurement. GEMMs cannot be told apart by name: analysis/traces.py classes an unmatched kernel by its
 # position, as moe_compute between a gather and its combine (the router), as attention_projections
@@ -12,6 +15,7 @@ moe_combine:          [ncclDevKernel_Reduce, ncclDevKernel_ReduceScatter]  # red
 attention:            [BatchPrefill, BatchDecode, MergeState, create_flashinfer_kv_indices, set_kv_buffer, rotary,
                        fused_rope, qk_norm, qknorm]                        # not flashinfer alone: its RMSNorm is other
 moe_compute:          [fused_moe_kernel, topk, moe_align, act_and_mul, moe_sum_reduce, router_triton,
-                       balanced_routing, expert_tokens]                    # the router; SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS
+                       balanced_routing, expert_tokens,                    # the router; SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS
+                       route_warp]                                         # SGLang main's router (smoke census, 2026-12-09)
 other:                [rmsnorm, embedding, sampling, argmax, ArgMax,       # greedy sampling: torch's ArgMaxOps reduce
                        position_kernel, write_req_to_token]                # the batch's positions and req_to_token rows

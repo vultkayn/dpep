@@ -131,6 +131,63 @@ class TracesTest(unittest.TestCase):
                          {0: "w-TP-0-DP-0-EP-0.trace.json.gz", 1: "w-TP-4-DP-1-EP-4.trace.json.gz"})
 
 
+# SGLang main at attention TP 2 (analysis/traces.py label_collectives): a layer's gather and combine run the same
+# kernels; a forward adds the embedding's all-reduce and the LM head's all-gather.
+AR = "sglang::all_reduce_1shot_push_kernel<__nv_bfloat16, 8>"
+EMBEDDING_AR, LM_HEAD_AG = "sglang::all_reduce_1shot_push_kernel<__nv_bfloat16, 2>", "ncclDevKernel_AllGather_RING_LL"
+RS, AG = "ncclDevKernel_ReduceScatter_sum_bf16_RING_LL", "ncclDevKernel_AllGather_RING_LL"
+ATTENTION_PART = ["rmsnorm", "gemm_qkv", "BatchDecodeWithPagedKVCacheKernel", "gemm_o"]
+MOE_PART = ["rmsnorm", "gemm_router", "sglang::moe::route_warp::route_warp_kernel", "fused_moe_kernel"]
+
+
+def main_forward(n_layers: int, gather: list[str], combine: list[str], idle: bool = False) -> list[str]:
+    """One forward's kernel names: embedding, layers, final norm, LM head, sampling (an idle rank: layers alone,
+    no attention and no norm)."""
+    if idle:
+        return [*gather, "gemm_router", "fused_moe_kernel", *combine] * n_layers
+    layer = [*ATTENTION_PART, *gather, "memcpy_triton_kernel", *MOE_PART, *combine, "memcpy_triton_kernel"]
+    return ["embedding", EMBEDDING_AR, *layer * n_layers, "rmsnorm", "gemm_lm_head", LM_HEAD_AG, "argmax"]
+
+
+class MainCollectivesTest(unittest.TestCase):
+    def split(self, names: list[str], n_forwards: int) -> dict[int, list[dict]]:
+        kernels = [kernel(name, 10 * index, 5) for index, name in enumerate(names)]
+        return traces.split_iterations(kernels, list(range(n_forwards)), traces.load_kernel_classes(KERNEL_CLASSES_PATH),
+                                       MOE_LAYERS)
+
+    def assert_layers(self, forwards: dict[int, list[dict]], gather: list[str], combine: list[str]) -> None:
+        for forward_kernels in forwards.values():
+            collectives = [(kernel["group"], kernel["name"]) for kernel in forward_kernels
+                           if kernel["group"] in (traces.GATHER, traces.COMBINE)]
+            self.assertEqual(collectives, ([(traces.GATHER, name) for name in gather]
+                                           + [(traces.COMBINE, name) for name in combine]) * MOE_LAYERS)
+            layers, _ = traces.rank_layers(forward_kernels)
+            self.assertEqual(len(layers), MOE_LAYERS)
+
+    def test_sum_len_layers_and_the_forwards_own_collectives(self):
+        forwards = self.split(main_forward(MOE_LAYERS, [AR], [AR]) * 3, 3)
+        self.assert_layers(forwards, [AR], [AR])
+        # The embedding's all-reduce and the LM head's all-gather count as other, in the forward after theirs.
+        others = [kernel["name"] for kernel in forwards[1] if kernel["name"] in (EMBEDDING_AR, LM_HEAD_AG)]
+        self.assertEqual(others, [LM_HEAD_AG, EMBEDDING_AR])
+        self.assertTrue(all(kernel["group"] == traces.OTHER for kernel in forwards[1]
+                            if kernel["name"] in (EMBEDDING_AR, LM_HEAD_AG)))
+
+    def test_max_len_legs_of_two_kernels(self):
+        self.assert_layers(self.split(main_forward(MOE_LAYERS, [RS, AG], [RS, AG]) * 2, 2), [RS, AG], [RS, AG])
+
+    def test_idle_rank(self):
+        self.assert_layers(self.split(main_forward(MOE_LAYERS, [AR], [AR], idle=True) * 2, 2), [AR], [AR])
+
+    def test_v0_5_22_names_keep_their_groups(self):
+        names = [*ATTENTION_PART, "ncclDevKernel_AllGather_RING_LL", *MOE_PART, "ncclDevKernel_Reduce_Sum_bf16",
+                 "ncclDevKernel_Reduce_Sum_bf16"] * MOE_LAYERS
+        kernel_classes = traces.load_kernel_classes(KERNEL_CLASSES_PATH)
+        by_name = [{**kernel(name, 0, 1), "group": traces.kernel_group(name, kernel_classes)} for name in names]
+        self.assertEqual([kernel["group"] for kernel in traces.label_collectives(by_name)],
+                         [kernel["group"] for kernel in by_name])
+
+
 class KernelCensusTest(unittest.TestCase):
     def test_collectives_and_frequent_unmatched_kernels(self):
         from analysis import kernel_census

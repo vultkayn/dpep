@@ -38,7 +38,8 @@ import yaml
 TRACE_COSTS_FILE = "trace_costs.jsonl"     # in the engine load's run directory: reduce_traces' rows
 TRACE_RANK = re.compile(r"-DP-(\d+)-")      # the attention-DP rank in a trace's file name
 TRACE_TP_RANK = re.compile(r"-TP-(\d+)-")   # the global TP rank (the GPU) in a trace's file name
-GATHER, COMBINE = "moe_gather", "moe_combine"
+GATHER, COMBINE = "moe_gather", "moe_combine"   # the collectives of kernel_classes.yaml, by name, then by position
+ATTENTION, MOE_COMPUTE, OTHER = "attention", "moe_compute", "other"   # kernel_classes.yaml's groups
 PREFILL_ATTENTION_KERNELS = {"paged": "BatchPrefillWithPagedKVCacheKernel",
                              "ragged": "BatchPrefillWithRaggedKVCacheKernel"}   # name prefixes after "void flashinfer::"
 US_PER_MS = 1000
@@ -72,6 +73,50 @@ def window_trace_paths(trace_dir: Path) -> dict[int, Path]:
     return paths
 
 
+def label_collectives(kernels: list[dict]) -> list[dict]:
+    """kernels (each with its `group` by name) with each collective's group set by its position, as SGLang after
+    v0.5.22 runs a layer's gather and combine as the same kernels: one TP custom all-reduce each in SUM_LEN mode,
+    a reduce-scatter and an all-gather each in MAX_LEN mode at attention TP > 1 (dp_attention.py
+    _decode_sum_len_fits_custom_all_reduce, _dp_gather_via_all_gather, dp_reduce_scatter_tensor).
+
+    A MoE phase (moe_compute kernels with no collective between them) holds no collective. Between two MoE phases,
+    the combine is the collectives before the first attention or other kernel (the next layer's norm), the gather
+    those after the last attention kernel; any between them are the forward's own (at attention TP > 1 the
+    embedding's all-reduce and the LM head's all-gather) and count as other. Without an attention kernel between
+    them (an idle rank), the first half is the combine and the second the gather; before the trace's first MoE
+    phase they are all gathers, and after its last the combine is those before the final norm; a leftover is other.
+    At v0.5.22 these positions give the names' groups."""
+    labelled = [dict(kernel) for kernel in kernels]
+    segments, collectives, stops, attention, after_moe = [], [], [], [], False
+    for index, kernel in enumerate(labelled):
+        if kernel["group"] in (GATHER, COMBINE):
+            collectives.append(index)
+        elif kernel["group"] == MOE_COMPUTE:
+            if collectives:
+                segments.append((collectives, stops, attention, after_moe, True))
+            collectives, stops, attention, after_moe = [], [], [], True
+        elif kernel["group"] in (ATTENTION, OTHER):
+            stops.append(index)
+            if kernel["group"] == ATTENTION:
+                attention.append(index)
+    if collectives:
+        segments.append((collectives, stops, attention, after_moe, False))
+    for collectives, stops, attention, after_moe, before_moe in segments:
+        if attention:
+            labels = [COMBINE if after_moe and index < stops[0] else GATHER if before_moe and index > attention[-1]
+                      else OTHER for index in collectives]
+        elif after_moe and before_moe:
+            half = len(collectives) // 2
+            labels = [OTHER] * len(collectives) if len(collectives) % 2 else [COMBINE] * half + [GATHER] * half
+        elif before_moe:
+            labels = [GATHER] * len(collectives)
+        else:   # the last combine, before the final norm
+            labels = [COMBINE if not stops or index < stops[0] else OTHER for index in collectives]
+        for index, label in zip(collectives, labels):
+            labelled[index]["group"] = label
+    return labelled
+
+
 def collective_runs(kernels: list[dict]) -> list[tuple[str, int, int]]:
     """The MoE gathers and combines, in order: (group, index of its first kernel, of its last), a run
     of kernels of one collective group merged. kernels: with their `group`."""
@@ -92,7 +137,8 @@ def split_iterations(kernels: list[dict], forward_cts: list[int], kernel_classes
     forward_cts: the window's forwards, in order. moe_layers: engine.yaml's, gathers per forward.
     Fails if the gathers and combines do not alternate, or are fewer than the forwards need.
     """
-    kernels = [{**kernel, "group": kernel_group(kernel["name"], kernel_classes)} for kernel in kernels]
+    kernels = label_collectives([{**kernel, "group": kernel_group(kernel["name"], kernel_classes)}
+                                 for kernel in kernels])
     runs = collective_runs(kernels)
     collectives_per_forward = 2 * moe_layers
     excess = len(runs) - len(forward_cts) * collectives_per_forward   # the end of the forward before the window
