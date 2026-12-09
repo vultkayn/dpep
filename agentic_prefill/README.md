@@ -24,7 +24,7 @@ group runs the steps as themself: `env.sh` then calls docker through sudo (the p
 | 1 | `bash agentic_prefill/node/01_pull_image.sh` | ~20 GB, once | the digest is local (step 0 pulls it too if missing) |
 | 2 | `bash agentic_prefill/node/02_start_container.sh` | ~1 min | ends with the SGLang version, commit and plugin checks |
 | 3 | `bash agentic_prefill/node/03_download_model.sh <hf endpoint>` | ~61 GB, 10-20 min | every shard resolves offline in the container |
-| 4 | `bash agentic_prefill/node/04_tune_moe.sh` | ~5-10 min | a config `E=16,N=768,device_name=NVIDIA_A100-SXM4-80GB.json` in `$IV_DATA/moe_configs` |
+| 4 | `bash agentic_prefill/node/04_tune_moe.sh` | ~25 min (24.8 measured) | a config `E=16,N=768,device_name=NVIDIA_A100-SXM4-80GB.json` in `$IV_DATA/moe_configs` |
 
 **Step 0 decides whether the node can run the image.** The image (`lmsysorg/sglang:v0.5.22`) is built for CUDA
 13.0 only, and driver 575 natively supports CUDA 12.9. CUDA 13 runs on an older driver only through forward
@@ -110,7 +110,7 @@ start check it against `native.yaml`; a new commit of the branch is a new pin th
 | 1 | `bash agentic_prefill/native/01_install_sglang.sh [<wheel>]` | ~10-20 min of build, ~15 GB of wheels | ends with the plugins' hook targets resolving and `Rust TreeCore: bundled` |
 | 2 | `bash agentic_prefill/native/02_check_gpus.sh` | ~3 min | ends with `PASSED` |
 | 3 | `bash agentic_prefill/native/03_download_model.sh <hf endpoint>` | ~61 GB, 10-20 min, beside step 1 | every shard resolves offline |
-| 4 | `bash agentic_prefill/native/04_tune_moe.sh` | ~5-10 min | a config `E=16,N=768,device_name=NVIDIA_A100-SXM4-80GB.json` in `$IV_DATA/native/moe_configs` |
+| 4 | `bash agentic_prefill/native/04_tune_moe.sh` | ~25 min (24.8 measured) | a config `E=16,N=768,device_name=NVIDIA_A100-SXM4-80GB.json` in `$IV_DATA/native/moe_configs` |
 
 E2 then runs as in "E2" below, through `native/`: `e2_run.sh smoke|full [--foreground]`, `e2_stop.sh`,
 `e2_summarize.sh <campaign> [--traces]`, `collect_results.sh e2/<campaign>`, with the results in

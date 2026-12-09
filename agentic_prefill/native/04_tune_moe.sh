@@ -3,7 +3,8 @@
 # tuned Triton config at EP 8 (node/moe_tune.py with node.yaml's grid and batch sizes), kept in
 # $IV_DATA/native/moe_configs for every later engine. Without it SGLang falls back to its default config for
 # E=16,N=768 (none ships for A100) and warns at each engine start; E2 runs either way, slower in the MoE.
-# ~5-10 min on 8 GPUs (estimate). The tuning script is the SGLang checkout's (IV_SGLANG_SRC, at the pinned commit).
+# ~25 min on the 8xA100 node (24.8 min measured, 2026-12-09: 264 configs x 11 batch sizes). The tuning script is
+# the SGLang checkout's (IV_SGLANG_SRC, at the pinned commit).
 #     bash agentic_prefill/native/04_tune_moe.sh [<hugging face repo id>]
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
