@@ -455,7 +455,8 @@ def run_platform(configs_dir: Path, platform_name: str, results_dir: Path) -> No
         process = engine.start_server(command, environment, run_dir / "server.log")
         try:
             engine.wait_until_ready(engine_config["server_url"], process, engine_config["ready_timeout_s"],
-                                    engine_config["server_poll_s"])
+                                    engine_config["server_poll_s"], run_dir / "server.log",
+                                    engine_config["ready_idle_timeout_s"])
             for step in pending:
                 run_step(run, stage_index, stage, step, run_dir)
         finally:

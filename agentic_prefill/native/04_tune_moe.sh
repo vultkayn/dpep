@@ -22,7 +22,7 @@ activate_runtime
 # "-e file://..." line uv refuses as a constraint ("Unnamed requirements are not allowed as constraints").
 if ! python -c "import ray" 2> /dev/null; then
     uv pip freeze --python "$IV_PYTHON" --exclude-editable > "$IV_NATIVE/constraints.txt"
-    uv pip install --python "$IV_PYTHON" -c "$IV_NATIVE/constraints.txt" \
+    with_proxy uv pip install --python "$IV_PYTHON" -c "$IV_NATIVE/constraints.txt" \
         "$(sed -n 's/^ *extra_packages: *\[\([^],]*\).*/\1/p' "$IV_REPO/agentic_prefill/node/node.yaml")"
 fi
 cd "$IV_REPO"

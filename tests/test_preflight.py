@@ -142,6 +142,14 @@ class ReadbackTest(unittest.TestCase):
     def test_matching_engine(self):
         self.assertEqual(self.check(), [])
 
+    def test_redacted_admin_key(self):
+        # SGLang after v0.5.22 reads every credential back redacted; another value is still a mismatch.
+        self.assertEqual(self.server_info["admin_api_key"], engine.ADMIN_API_KEY)
+        self.server_info["admin_api_key"] = "<redacted>"
+        self.assertEqual(self.check(), [])
+        self.server_info["admin_api_key"] = "another"
+        self.assertEqual([failure.split(":")[0] for failure in self.check()], ["admin_api_key"])
+
     def test_mismatches(self):
         self.server_info["chunked_prefill_size"] = 4096
         self.server_info["internal_states"][2] = dict(self.server_info["internal_states"][2],

@@ -28,6 +28,8 @@ from pathlib import Path
 
 from aiohttp import web
 
+from client.engine import ADMIN_API_KEY
+
 SHUTDOWN_GRACE_S = 1.0
 
 
@@ -105,7 +107,16 @@ class FakeEngine:
         self.loop.close()
 
     async def start_site(self) -> None:
-        app = web.Application()
+        @web.middleware
+        async def admin_only(http_request: web.Request, handler):
+            # SGLang after v0.5.22 refuses its control endpoints without the server's admin key (client/engine.py
+            # ADMIN_API_KEY); /generate stays open.
+            if http_request.path != "/generate" \
+                    and http_request.headers.get("Authorization") != f"Bearer {ADMIN_API_KEY}":
+                return web.Response(status=403, text="Forbidden")
+            return await handler(http_request)
+
+        app = web.Application(middlewares=[admin_only])
         app.add_routes([web.post("/generate", self.generate), web.post("/abort_request", self.abort_request),
                         web.post("/flush_cache", self.flush_cache), web.post("/start_profile", self.start_profile),
                         web.post("/stop_profile", self.stop_profile)])

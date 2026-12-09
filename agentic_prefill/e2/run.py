@@ -121,7 +121,8 @@ def start_sglang(engine_config: dict, platform_config: dict, load_name: str, run
     stop = lambda: engine.stop_server(process, engine_config["stop_timeout_s"], engine_config["server_poll_s"])
     try:
         engine.wait_until_ready(engine_config["server_url"], process, engine_config["ready_timeout_s"],
-                                engine_config["server_poll_s"])
+                                engine_config["server_poll_s"], run_dir / "server.log",
+                                engine_config["ready_idle_timeout_s"])
     except BaseException:
         stop()
         raise

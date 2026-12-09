@@ -61,6 +61,36 @@ class ServerProcessTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "exited before it was ready"):
             engine.wait_until_ready("http://127.0.0.1:9", process, timeout_s=5, poll_s=0.05)
 
+    def test_wait_fails_once_the_log_falls_silent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "server.log"
+            # Alive, not listening, logging for ~0.4 s then silent: the wait outlasts the logging, then fails on the
+            # silence, naming /ready's last answer, long before its overall timeout.
+            process = subprocess.Popen(["bash", "-c", f"for i in 1 2 3 4; do echo $i >> {log_path}; sleep 0.1; done;"
+                                                      " sleep 60"])
+            try:
+                started = time.monotonic()
+                with self.assertRaisesRegex(AssertionError, r"log silent for 1 s \(last /ready answer: URLError"):
+                    engine.wait_until_ready("http://127.0.0.1:9", process, timeout_s=30, poll_s=0.05,
+                                            log_path=log_path, idle_timeout_s=1)
+                self.assertGreater(time.monotonic() - started, 1.3)
+                self.assertLess(time.monotonic() - started, 5)
+            finally:
+                process.kill()
+                process.wait()
+
+    def test_wait_fails_after_the_overall_timeout_while_the_log_grows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "server.log"
+            process = subprocess.Popen(["bash", "-c", f"while true; do echo . >> {log_path}; sleep 0.05; done"])
+            try:
+                with self.assertRaisesRegex(AssertionError, r"not ready after 1 s \(last /ready answer: URLError"):
+                    engine.wait_until_ready("http://127.0.0.1:9", process, timeout_s=1, poll_s=0.05,
+                                            log_path=log_path, idle_timeout_s=0.5)
+            finally:
+                process.kill()
+                process.wait()
+
     def test_stop_ends_the_whole_group(self):
         with tempfile.TemporaryDirectory() as directory:
             # The launcher and a child that ignores SIGTERM: the stop has to escalate to SIGKILL.

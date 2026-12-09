@@ -11,7 +11,10 @@ moe_layers: 48                       # MoE layers of the model (config.json: num
                                      # mlp_only_layers []): one MoE gather and one combine each, per forward (PLAN §7.2)
 random_token_id_range: [0, 151643]   # half-open; Qwen3's regular tokens, the specials start at 151643 (D10)
 server_url: http://127.0.0.1:30000   # SGLang's default port
-ready_timeout_s: 1800                # first boot: weight load + JIT compiles + graph capture (estimate)
+ready_idle_timeout_s: 300            # a start fails once the server log has not grown for this long (user,
+                                     # 2026-12-09): a server stuck before ready
+ready_timeout_s: 1800                # and in any case after this long, even while its log grows: first boot's weight
+                                     # load + JIT compiles + graph capture (estimate)
 server_poll_s: 5                     # how often the client checks the server's readiness, and at a stop whether its
                                      # processes are gone
 stop_timeout_s: 120                  # a stop sends SIGKILL to the processes still running after this long (estimate)

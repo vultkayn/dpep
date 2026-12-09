@@ -49,6 +49,15 @@ IV_RESULTS=$IV_NATIVE/results
 # SGLang's JIT kernels, IV_CUDA_COMPAT_DIR's libcuda if the driver needs it (compat_libcuda), this checkout importable
 # (client/, analysis/, agentic_prefill/; the ivsg plugins are installed).
 activate_runtime() {
+    # No proxy: these processes talk to 127.0.0.1 alone (the weights are offline), and with the node's http(s)_proxy
+    # set the E2 smoke engine never became ready (user, 2026-12-09). A download kept in a runtime script goes through
+    # with_proxy, with the proxy the script started with.
+    local name
+    IV_PROXY_ENV=()
+    for name in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY; do
+        [ -z "${!name:-}" ] || IV_PROXY_ENV+=("$name=${!name}")
+        unset "$name"
+    done
     mkdir -p "$IV_CACHE"/{triton,sglang,inductor,cuda} "$IV_MOE_CONFIGS/configs" "$IV_RESULTS"
     export TRITON_CACHE_DIR=$IV_CACHE/triton
     export FLASHINFER_WORKSPACE_BASE=$IV_CACHE
@@ -62,6 +71,11 @@ activate_runtime() {
     export VIRTUAL_ENV=$IV_VENV
     [ -z "$(compat_libcuda)" ] || export LD_LIBRARY_PATH=$IV_CUDA_COMPAT_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
     export PATH=$IV_VENV/bin:$IV_CUDA_HOME/bin:$PATH
+}
+
+# A command with the proxy the script started with, which activate_runtime unset: a download after it.
+with_proxy() {
+    env ${IV_PROXY_ENV[@]+"${IV_PROXY_ENV[@]}"} "$@"
 }
 
 # IV_CUDA_COMPAT_DIR's libcuda (libcuda.so.<driver version>) if processes must load it: its driver branch is newer

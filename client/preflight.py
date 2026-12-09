@@ -82,8 +82,11 @@ def check_readback(server_info: dict, command: list[str], server_log: str, engin
         expected["chunked_prefill_size"] = passed["chunked_prefill_size"] // flags["attn_dp_size"]
     failures = [f"SGLang {server_info['version']}, not {engine_config['sglang_version']}"] \
         if server_info["version"] != engine_config["sglang_version"] else []
+    # A credential reads back redacted (SGLang after v0.5.22: server_args.py SERVER_ARGS_SECRET_FIELD_NAMES).
+    redacted = {dest for dest in ("api_key", "admin_api_key") if server_info.get(dest) == "<redacted>"}
     failures += [f"{dest}: passed {passed[dest]!r}, resolved {server_info.get(dest, '<absent>')!r}, "
-                 f"not {expected[dest]!r}" for dest in passed_dests if server_info.get(dest, "<absent>") != expected[dest]]
+                 f"not {expected[dest]!r}" for dest in passed_dests
+                 if dest not in redacted and server_info.get(dest, "<absent>") != expected[dest]]
     ranks = server_info["internal_states"]
     if len(ranks) != flags["attn_dp_size"]:
         failures.append(f"{len(ranks)} attention-DP ranks, not {flags['attn_dp_size']}")

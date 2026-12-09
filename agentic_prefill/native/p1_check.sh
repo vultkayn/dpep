@@ -42,7 +42,10 @@ PORT=${P1_PORT:-30000}
 URL=http://127.0.0.1:$PORT
 DEFAULT_ARMS=(d4-mixed-none d4-mixed-sglang d4-mixed-atom d4-sep-none d4-sep-atom-i4 tp8-sep-atom-i4)
 LOG_EVERY=200                                      # SGLANG_ATOM_PREFILL_DELAYER_LOG_EVERY: stats every 200 decisions
-READY_TIMEOUT_S=${P1_READY_TIMEOUT_S:-1800}        # first start: weights, JIT compiles, graph capture (estimate)
+READY_IDLE_TIMEOUT_S=${P1_READY_IDLE_TIMEOUT_S:-300}  # a start fails once server.log has not grown for this long
+                                                    # (user, 2026-12-09): a server stuck before ready
+READY_TIMEOUT_S=${P1_READY_TIMEOUT_S:-1800}        # and in any case after this long, even while its log grows: first
+                                                    # start's weights, JIT compiles, graph capture (estimate)
 CLIENT_TIMEOUT_S=${P1_CLIENT_TIMEOUT_S:-1200}      # a client past this is a hang
 ABORT_AFTER_S=${P1_ABORT_AFTER_S:-30}
 SETTLE_S=${P1_SETTLE_S:-5}                         # after the killed client, before the probe
@@ -124,9 +127,9 @@ server_group_running() {
 }
 
 # start_server <arm dir>: SGLang in a session of its own (so that its whole process group can be stopped), until
-# /ready answers; fails if it exits first or is not ready in time.
+# /ready answers; fails if it exits first, or is not ready in time or before its log falls silent.
 start_server() {
-    local dir=$1 deadline=$((SECONDS + READY_TIMEOUT_S))
+    local dir=$1 deadline=$((SECONDS + READY_TIMEOUT_S)) log_size=-1 log_grew=$SECONDS size
     server_env
     printf '%q ' env "${SERVER_ENV[@]}" python -m sglang.launch_server "${COMMON[@]}" "${FLAGS[@]}" \
         > "$dir/server_command.txt"
@@ -135,6 +138,10 @@ start_server() {
     SERVER_PID=$!
     until curl -sf -o /dev/null --max-time 5 "$URL/ready"; do
         server_running || { echo "   the server exited before it was ready"; return 1; }
+        size=$(stat -c %s "$dir/server.log" 2> /dev/null || echo 0)
+        [ "$size" = "$log_size" ] || { log_size=$size; log_grew=$SECONDS; }
+        [ $((SECONDS - log_grew)) -lt "$READY_IDLE_TIMEOUT_S" ] \
+            || { echo "   the server was not ready, its log silent for $READY_IDLE_TIMEOUT_S s"; return 1; }
         [ $SECONDS -lt $deadline ] || { echo "   the server was not ready after $READY_TIMEOUT_S s"; return 1; }
         sleep 5
     done
@@ -248,7 +255,8 @@ main_run() {   # the driver: every arm, then the summary
         "CHECKOUT=$(git -C "$IV_REPO" rev-parse --short HEAD 2> /dev/null || echo unknown)" > "$OUT/meta.env"
     if [ ! -s "$GSM8K_DATA" ]; then
         echo "== gsm8k's questions: $GSM8K_URL -> $GSM8K_DATA"
-        if curl -sfL --max-time 120 -o "$GSM8K_DATA.part" "$GSM8K_URL"; then mv "$GSM8K_DATA.part" "$GSM8K_DATA"
+        if with_proxy curl -sfL --max-time 120 -o "$GSM8K_DATA.part" "$GSM8K_URL"; then
+            mv "$GSM8K_DATA.part" "$GSM8K_DATA"
         else rm -f "$GSM8K_DATA.part"
              echo "   not downloaded: gsm8k skipped (IV_GSM8K=<a copy of that test.jsonl> to run it)"; fi
     fi

@@ -18,13 +18,19 @@ from pathlib import Path
 # Subdirectories of an engine load's run directory.
 TRACES_SUBDIR = "traces"                     # kernel traces, one subdirectory per profile window
 PLUGIN_LOGS_SUBDIR = "plugin_logs"           # IVSG_LOG_DIR: ivsg's steplog/ and mock_prefix/ (ivsg.rank_log)
+# The server's --admin-api-key, which every control call sends. SGLang after v0.5.22 refuses /start_profile and
+# /stop_profile (403) to a server without one (utils/auth_levels.json, admin_force); with one, /flush_cache and
+# /abort_request (admin_optional) require it too, and /generate stays open. Not a secret: the server listens on
+# 127.0.0.1 alone (engine.yaml server_url).
+ADMIN_API_KEY = "ivsg-local-admin"
 
 
 def post_control(server_url: str, path: str, body: dict | None = None, query: dict | None = None) -> None:
-    """POST to one of the engine's control endpoints, body as JSON and query as URL parameters.
-    Waits for the response; fails (urllib.error.HTTPError) on an error status."""
+    """POST to one of the engine's control endpoints, body as JSON and query as URL parameters, with the admin
+    key. Waits for the response; fails (urllib.error.HTTPError) on an error status."""
     url = server_url + path + ("?" + urllib.parse.urlencode(query) if query else "")
-    request = urllib.request.Request(url, method="POST", headers={"Content-Type": "application/json"},
+    request = urllib.request.Request(url, method="POST", headers={"Content-Type": "application/json",
+                                                                  "Authorization": f"Bearer {ADMIN_API_KEY}"},
                                      data=None if body is None else json.dumps(body).encode())
     with urllib.request.urlopen(request) as response:
         response.read()
@@ -73,7 +79,8 @@ def build_server_command(engine_config: dict, platform_config: dict, load_name: 
                          run_dir: Path) -> tuple[list[str], dict[str, str]]:
     """The launch_server argv and environment of one engine load.
 
-    Flags, later ones winning: engine.yaml's server_flags, the platform's server_flags (the bring-up's
+    Flags, later ones winning: the model, host and port of engine.yaml, the admin key (ADMIN_API_KEY),
+    engine.yaml's server_flags, the platform's server_flags (the bring-up's
     single rank), the load's overrides; then the platform's KV pool per rank (--max-total-tokens, which
     caps each rank's own capacity, mem_cache/kv_cache_configurator.py:2777) and its
     mem_fraction_static if set, unless the load sets pin_kv_pool: false. A flag set to true is passed
@@ -85,6 +92,7 @@ def build_server_command(engine_config: dict, platform_config: dict, load_name: 
     load_flags = {name: value for name, value in engine_config["loads"][load_name].items() if name != "pin_kv_pool"}
     server_url = urllib.parse.urlsplit(engine_config["server_url"])
     flags = {"model_path": engine_config["model_path"], "host": server_url.hostname, "port": server_url.port,
+             "admin_api_key": ADMIN_API_KEY,
              **engine_config["server_flags"], **platform_config["server_flags"], **load_flags}
     if pins_kv_pool(engine_config, load_name):
         flags["max_total_tokens"] = platform_config["kv_pool_tokens"]
@@ -116,20 +124,35 @@ def start_server(command: list[str], environment: dict[str, str], log_path: Path
                                 start_new_session=True)
 
 
-def wait_until_ready(server_url: str, process: subprocess.Popen, timeout_s: float, poll_s: float) -> None:
+def wait_until_ready(server_url: str, process: subprocess.Popen, timeout_s: float, poll_s: float,
+                     log_path: Path | None = None, idle_timeout_s: float | None = None) -> None:
     """Poll /ready every poll_s seconds until it answers 200: weights loaded, graphs captured and the
     warm-up request done. Never /health, which injects a request into the scheduler. Fails if the
-    server process exits first, or after timeout_s seconds."""
-    deadline = time.monotonic() + timeout_s
+    server process exits first, after timeout_s seconds, or once its log (log_path) has not grown for
+    idle_timeout_s seconds: a server stuck before ready, whereas a first boot's weight load, JIT compiles and
+    graph captures keep logging. A failure names /ready's last answer."""
+    started = time.monotonic()
+    log_size, log_grew = -1, started
+    answer = "none yet"
     while True:
         assert process.poll() is None, ("server exited before it was ready", process.returncode)
         try:
             with urllib.request.urlopen(server_url + "/ready", timeout=poll_s) as response:
                 if response.status == 200:
                     return
-        except (urllib.error.URLError, ConnectionError, TimeoutError):
-            pass   # not listening yet, or 503 while starting
-        assert time.monotonic() < deadline, f"server not ready after {timeout_s} s"
+                answer = f"HTTP {response.status}"
+        except urllib.error.HTTPError as error:   # 503 while starting
+            answer = f"HTTP {error.code}"
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as error:   # not listening yet
+            answer = f"{type(error).__name__}: {getattr(error, 'reason', error)}"
+        now = time.monotonic()
+        if log_path is not None:
+            size = log_path.stat().st_size if log_path.exists() else 0
+            if size != log_size:
+                log_size, log_grew = size, now
+        assert idle_timeout_s is None or now - log_grew < idle_timeout_s, \
+            f"server not ready, its log silent for {idle_timeout_s:.0f} s (last /ready answer: {answer})"
+        assert now - started < timeout_s, f"server not ready after {timeout_s} s (last /ready answer: {answer})"
         time.sleep(poll_s)
 
 
