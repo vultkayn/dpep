@@ -4,8 +4,10 @@
 # is this commit.
 sglang_commit: f434170b93191c63934e4c94ac7b5b74d04e0dc6
                           # the user's SGLang, branch atom-prefill-delayer: upstream main 352956dc34 (2026-11-30) and one
-                          # commit, --enable-atom-prefill-delayer (a port of ATOM's PrefillDelayer, Python only); its
-                          # version 0.5.23.dev3675+gf434170b9. 01_install_sglang.sh builds, or takes, a wheel of exactly
+                          # commit, --enable-atom-prefill-delayer (a port of ATOM's PrefillDelayer, Python only). Its
+                          # version is <next release>.dev<N>+gf434170b9, counted from the highest v* tag the checkout
+                          # has on any branch (the node's: 1.0.1.dev...): only +g<hash> names the commit, and it
+                          # is all the scripts check. 01_install_sglang.sh builds, or takes, a wheel of exactly
                           # this commit, from a clean tree
 python_version: "3.12"    # the SGLang image's (docker/Dockerfile PYTHON_VERSION); uv provides it, whatever the host has
 cuda_version: "13.0"      # the toolkit SGLang's JIT kernels compile with (nvcc; kernels/jit/utils/compile/toolchain.py):

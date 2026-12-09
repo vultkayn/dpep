@@ -97,6 +97,10 @@ def triton_check() -> dict:
         mask = offsets < n
         tl.store(out_ptr + offsets, tl.load(x_ptr + offsets, mask=mask) + tl.load(y_ptr + offsets, mask=mask), mask=mask)
 
+    # Triton launches on the current device, which device_check left at the last GPU: GPU 0's memory is not
+    # accessible from that context, and Triton rejects the pointers ("Pointer argument cannot be accessed from
+    # Triton (cpu tensor?)").
+    torch.cuda.set_device(0)
     x = torch.arange(4096, device="cuda:0", dtype=torch.float32)
     out = torch.empty_like(x)
     add_kernel[(4,)](x, x, out, x.numel(), BLOCK=1024)
