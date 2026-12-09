@@ -131,5 +131,23 @@ class TracesTest(unittest.TestCase):
                          {0: "w-TP-0-DP-0-EP-0.trace.json.gz", 1: "w-TP-4-DP-1-EP-4.trace.json.gz"})
 
 
+class KernelCensusTest(unittest.TestCase):
+    def test_collectives_and_frequent_unmatched_kernels(self):
+        from analysis import kernel_census
+        with tempfile.TemporaryDirectory() as directory:
+            window = Path(directory) / "engine-1" / "traces" / "window"
+            window.mkdir(parents=True)
+            per_layer = [kernel("ncclDevKernel_AllReduce_Sum_bf16_RING_LL", 0, 1), kernel("nvjet_gemm_qkv", 1, 1),
+                         kernel("fused_allreduce_push_rms_norm<bf16, 2>", 2, 1), kernel("fused_moe_kernel", 3, 1)]
+            write_trace(window / "w-TP-1-DP-0-EP-1.trace.json.gz", per_layer)
+            write_trace(window / "w-TP-0-DP-0-EP-0.trace.json.gz", per_layer * 300 + [kernel("argmax", 4, 1)])
+            trace_path = kernel_census.first_trace(Path(directory))
+            self.assertEqual(trace_path.name, "w-TP-0-DP-0-EP-0.trace.json.gz")
+            rows = kernel_census.census(trace_path, KERNEL_CLASSES_PATH, min_count=200)
+            self.assertEqual(rows, [(300, "-", "fused_allreduce_push_rms_norm<bf16, 2>"),   # a tie: by name
+                                    (300, "moe_gather", "ncclDevKernel_AllReduce_Sum_bf16_RING_LL"),
+                                    (300, "-", "nvjet_gemm_qkv")])
+
+
 if __name__ == "__main__":
     unittest.main()
