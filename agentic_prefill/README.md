@@ -70,7 +70,9 @@ What the host needs, which the image provided:
   --toolkitpath=$HOME/cuda-13.0`, then `IV_CUDA_HOME=$HOME/cuda-13.0`;
 - uv, git, and access to PyPI (or a mirror: `UV_DEFAULT_INDEX` or `UV_INDEX_URL`) and to flashinfer.ai's index
   (flashinfer-cubin, as in the image; not on PyPI past 0.6.9, so step 1 takes it from flashinfer.ai whatever the
-  mirror), whose links download from github.com;
+  mirror), whose links download from github.com. Behind a proxy that blocks them, as the node's: download
+  `flashinfer_cubin-<flashinfer's version>-py3-none-any.whl` (~1.8 GB for 0.7.5.post1) on another host, copy it
+  into `~/dpep-iv-data/native/wheels`, and step 1 installs it from there;
 - to build the wheel on the node, rustup (`curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal`): step 1
   builds with the checkout's Rust (`rust/rust-toolchain.toml`, 1.92), whatever the default toolchain.
 

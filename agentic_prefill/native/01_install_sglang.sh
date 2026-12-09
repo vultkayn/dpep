@@ -10,7 +10,8 @@
 # against the build host's glibc: build it on this node, or on a host with the same Python and a glibc no newer than
 # this node's. Building it needs cargo (00_check_host.sh says how to get it) and takes ~10-20 min (estimate); the
 # install downloads ~15 GB of wheels (estimate). Through a PyPI mirror: set UV_DEFAULT_INDEX (or UV_INDEX_URL);
-# flashinfer-cubin still comes from flashinfer.ai's index, whose links download from github.com.
+# flashinfer-cubin still comes from flashinfer.ai's index (its links download from github.com), unless its wheel was
+# copied into $IV_DATA/native/wheels from a host that reaches it.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 command -v uv > /dev/null || { echo "no uv: curl -LsSf https://astral.sh/uv/install.sh | sh" >&2; exit 1; }
@@ -22,6 +23,9 @@ pinned_wheel() {   # the wheel of the pinned commit for native.yaml's Python in 
         [ -e "$candidate" ] && names_pinned_commit "$candidate" && { echo "$candidate"; return 0; }
     done
     return 0   # none: an empty answer, not a failure (set -e)
+}
+venv_version() {   # venv_version <distribution>: its version in the venv, or nothing if not installed
+    "$IV_PYTHON" -c 'import importlib.metadata as m, sys; print(m.version(sys.argv[1]))' "$1" 2>/dev/null || true
 }
 
 if [ $# -ge 1 ]; then
@@ -60,12 +64,27 @@ names_pinned_commit "$WHEEL" \
 echo "== $(basename "$WHEEL") into $IV_VENV"
 [ -x "$IV_PYTHON" ] || uv venv --seed --python "$IV_PYTHON_VERSION" "$IV_VENV"
 uv pip install --python "$IV_PYTHON" "$WHEEL"
-FLASHINFER_VERSION=$("$IV_PYTHON" -c 'import importlib.metadata as m; print(m.version("flashinfer-python"))')
-# From flashinfer.ai's index alone: PyPI's flashinfer-cubin stops at 0.6.9. --default-index overrides a mirror given
-# as UV_DEFAULT_INDEX or UV_INDEX_URL (--index-url would yield to UV_DEFAULT_INDEX); an extra index (UV_INDEX,
-# UV_EXTRA_INDEX_URL) would be searched first and, holding an older flashinfer-cubin, would hide flashinfer.ai's.
-env -u UV_INDEX -u UV_EXTRA_INDEX_URL uv pip install --python "$IV_PYTHON" --no-deps \
-    --default-index "$IV_FLASHINFER_CUBIN_INDEX" "flashinfer-cubin==$FLASHINFER_VERSION"
+FLASHINFER_VERSION=$(venv_version flashinfer-python)
+# flashinfer-cubin at flashinfer's version: already in the venv; else its wheel in IV_WHEELS, copied there from a host
+# that reaches flashinfer.ai (the node's proxy blocks it); else from flashinfer.ai's index, as PyPI's stops at 0.6.9.
+# --default-index overrides a mirror given as UV_DEFAULT_INDEX or UV_INDEX_URL (--index-url would yield to
+# UV_DEFAULT_INDEX); an extra index (UV_INDEX, UV_EXTRA_INDEX_URL) would be searched first and, holding an older
+# flashinfer-cubin, would hide flashinfer.ai's.
+CUBIN_WHEEL=
+for candidate in "$IV_WHEELS"/flashinfer_cubin-"$FLASHINFER_VERSION"-*.whl; do
+    [ -e "$candidate" ] && CUBIN_WHEEL=$candidate
+done
+if [ "$(venv_version flashinfer-cubin)" = "$FLASHINFER_VERSION" ]; then
+    echo "flashinfer-cubin $FLASHINFER_VERSION: already installed"
+elif [ -n "$CUBIN_WHEEL" ]; then
+    uv pip install --python "$IV_PYTHON" --no-deps "$CUBIN_WHEEL"
+elif ! env -u UV_INDEX -u UV_EXTRA_INDEX_URL uv pip install --python "$IV_PYTHON" --no-deps \
+        --default-index "$IV_FLASHINFER_CUBIN_INDEX" "flashinfer-cubin==$FLASHINFER_VERSION"; then
+    echo "no flashinfer-cubin $FLASHINFER_VERSION from $IV_FLASHINFER_CUBIN_INDEX: on a host that reaches it," \
+         "download flashinfer_cubin-$FLASHINFER_VERSION-py3-none-any.whl (~1.8 GB for 0.7.5.post1; its link is on" \
+         "$IV_FLASHINFER_CUBIN_INDEX/flashinfer-cubin/), copy it into $IV_WHEELS, and rerun this script" >&2
+    exit 1
+fi
 uv pip install --python "$IV_PYTHON" --no-deps -e "$IV_REPO"
 uv pip freeze --python "$IV_PYTHON" > "$IV_NATIVE/pip_freeze.txt"
 

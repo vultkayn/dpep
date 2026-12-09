@@ -6,8 +6,9 @@
 #   IV_REPO        this checkout (default: the checkout holding this file)
 #   IV_DATA        the node's data directory, IV_MIN_FREE_GB free. This path keeps all of its files under
 #                  $IV_DATA/native, apart from node/'s Docker layout (root's files, results of another SGLang):
-#                  venv/ (SGLang's environment), wheels/ (the SGLang wheels built or given), cache/ (every JIT cache),
-#                  moe_configs/ (the tuned fused-MoE configs), results/ (every run), pip_freeze.txt (the install)
+#                  venv/ (SGLang's environment), wheels/ (the SGLang wheels built or given, flashinfer-cubin's if
+#                  copied there), cache/ (every JIT cache), moe_configs/ (the tuned fused-MoE configs), results/
+#                  (every run), pip_freeze.txt (the install)
 #   IV_HF_HUB      the Hugging Face hub the weights are downloaded into and read from, offline (shared with node/'s;
 #                  default: where the host's hf puts them, HF_HUB_CACHE, else $HF_HOME/hub, else
 #                  ~/.cache/huggingface/hub)
