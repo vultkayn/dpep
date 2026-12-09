@@ -68,8 +68,9 @@ What the host needs, which the image provided:
   node's PATH, older than the wheels' CUDA and refusing gcc 13.3, is never used. A host without one: NVIDIA's runfile
   installs the toolkit alone, without root or driver, `sh cuda_13.0.*_linux.run --silent --toolkit
   --toolkitpath=$HOME/cuda-13.0`, then `IV_CUDA_HOME=$HOME/cuda-13.0`;
-- uv, git, and access to PyPI (or a mirror: `UV_INDEX_URL`) and to flashinfer.ai's index (flashinfer-cubin, as in
-  the image);
+- uv, git, and access to PyPI (or a mirror: `UV_DEFAULT_INDEX` or `UV_INDEX_URL`) and to flashinfer.ai's index
+  (flashinfer-cubin, as in the image; not on PyPI past 0.6.9, so step 1 takes it from flashinfer.ai whatever the
+  mirror), whose links download from github.com;
 - to build the wheel on the node, rustup (`curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal`): step 1
   builds with the checkout's Rust (`rust/rust-toolchain.toml`, 1.92), whatever the default toolchain.
 

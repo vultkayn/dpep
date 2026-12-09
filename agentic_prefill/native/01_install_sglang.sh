@@ -9,7 +9,8 @@
 # The wheel holds SGLang's Rust extensions (radix tree, server), compiled for one CPython (native.yaml's) and linked
 # against the build host's glibc: build it on this node, or on a host with the same Python and a glibc no newer than
 # this node's. Building it needs cargo (00_check_host.sh says how to get it) and takes ~10-20 min (estimate); the
-# install downloads ~15 GB of wheels (estimate). Through a PyPI mirror: set UV_INDEX_URL.
+# install downloads ~15 GB of wheels (estimate). Through a PyPI mirror: set UV_DEFAULT_INDEX (or UV_INDEX_URL);
+# flashinfer-cubin still comes from flashinfer.ai's index, whose links download from github.com.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 command -v uv > /dev/null || { echo "no uv: curl -LsSf https://astral.sh/uv/install.sh | sh" >&2; exit 1; }
@@ -60,8 +61,11 @@ echo "== $(basename "$WHEEL") into $IV_VENV"
 [ -x "$IV_PYTHON" ] || uv venv --seed --python "$IV_PYTHON_VERSION" "$IV_VENV"
 uv pip install --python "$IV_PYTHON" "$WHEEL"
 FLASHINFER_VERSION=$("$IV_PYTHON" -c 'import importlib.metadata as m; print(m.version("flashinfer-python"))')
-uv pip install --python "$IV_PYTHON" --no-deps --index-url "$IV_FLASHINFER_CUBIN_INDEX" \
-    "flashinfer-cubin==$FLASHINFER_VERSION"
+# From flashinfer.ai's index alone: PyPI's flashinfer-cubin stops at 0.6.9. --default-index overrides a mirror given
+# as UV_DEFAULT_INDEX or UV_INDEX_URL (--index-url would yield to UV_DEFAULT_INDEX); an extra index (UV_INDEX,
+# UV_EXTRA_INDEX_URL) would be searched first and, holding an older flashinfer-cubin, would hide flashinfer.ai's.
+env -u UV_INDEX -u UV_EXTRA_INDEX_URL uv pip install --python "$IV_PYTHON" --no-deps \
+    --default-index "$IV_FLASHINFER_CUBIN_INDEX" "flashinfer-cubin==$FLASHINFER_VERSION"
 uv pip install --python "$IV_PYTHON" --no-deps -e "$IV_REPO"
 uv pip freeze --python "$IV_PYTHON" > "$IV_NATIVE/pip_freeze.txt"
 
@@ -71,6 +75,10 @@ python - <<'PY'
 import importlib
 import importlib.metadata as metadata
 import importlib.util
+import os
+import platform
+import sys
+import sysconfig
 from importlib.metadata import entry_points
 
 import sglang
@@ -79,6 +87,17 @@ import torch
 versions = ", ".join(f"{name} {metadata.version(name)}"
                      for name in ("sglang-kernel", "flashinfer-python", "flashinfer-cubin", "triton", "transformers"))
 print(f"SGLang {sglang.__version__}; torch {torch.__version__} (CUDA {torch.version.cuda}); {versions}")
+# Triton compiles its CUDA launchers at an engine's first kernel against the venv's Python's headers, found as
+# triton/runtime/build.py finds them. A uv-managed Python has them; a system one may not (Ubuntu's, without
+# python3.X-dev), and SGLang would then fail only once the engine starts.
+scheme = sysconfig.get_default_scheme()
+python_h = os.path.join(sysconfig.get_paths(scheme="posix_prefix" if scheme == "posix_local" else scheme)["include"],
+                        "Python.h")
+assert os.path.exists(python_h), (
+    f"no {python_h}, which Triton compiles against: sudo apt install python{sys.version_info.major}."
+    f"{sys.version_info.minor}-dev, or a uv-managed Python: rm -rf {sys.prefix}, then rerun this script with"
+    " UV_PYTHON_PREFERENCE=only-managed")
+print(f"Python {platform.python_version()} ({sys.base_prefix}): headers for Triton at {python_h}")
 assert "ivsg" in [entry.name for entry in entry_points(group="sglang.srt.plugins")], "ivsg plugin not registered"
 
 # Every SGLang attribute the plugins hook, by its dotted path: they were written against SGLang v0.5.22's internals.
