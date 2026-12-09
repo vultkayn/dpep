@@ -17,9 +17,10 @@ if pgrep -u "$USER" -f 'sglang[.]launch_server|sglang::' > /dev/null; then
 fi
 activate_runtime
 # The tuning script's ray (node.yaml extra_packages), constrained to the installed versions, so that it changes
-# none of SGLang's (as the image's constraints file does; needs network once).
+# none of SGLang's (as the image's constraints file does; needs network once). Without the editable ivsg, whose
+# "-e file://..." line uv refuses as a constraint ("Unnamed requirements are not allowed as constraints").
 if ! python -c "import ray" 2> /dev/null; then
-    uv pip freeze --python "$IV_PYTHON" > "$IV_NATIVE/constraints.txt"
+    uv pip freeze --python "$IV_PYTHON" --exclude-editable > "$IV_NATIVE/constraints.txt"
     uv pip install --python "$IV_PYTHON" -c "$IV_NATIVE/constraints.txt" \
         "$(sed -n 's/^ *extra_packages: *\[\([^],]*\).*/\1/p' "$IV_REPO/agentic_prefill/node/node.yaml")"
 fi
