@@ -182,6 +182,11 @@ if [ "${{1:-}}" = -c ] && [[ ${{2:-}} == *importlib.metadata* ]]; then echo 0.5.
 exec "{sys.executable}" "$@"
 """)
         shim.chmod(0o755)
+        # The node's GNU timeout: with -s KILL it kills itself too, which bash reports (uutils' timeout does not).
+        self.gnu_timeout = gnu_timeout = shutil.which("gnutimeout")
+        if gnu_timeout:
+            (venv_bin / "timeout").write_text(f'#!/usr/bin/env bash\nexec "{gnu_timeout}" "$@"\n')
+            (venv_bin / "timeout").chmod(0o755)
         (self.root / "gsm8k.jsonl").write_text('{"question": "1+1?", "answer": "#### 2"}\n')
         self.environment = {**os.environ, "IV_DATA": str(self.root / "data"), "IV_REPO": str(REPOSITORY),
                             "IV_CUDA_HOME": str(self.root / "no-cuda"),
@@ -200,6 +205,11 @@ exec "{sys.executable}" "$@"
         done = self.run_script("run", "--foreground", *arms)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("VERDICT: PASSED (3 arms)", done.stdout)
+        # No "Killed" from the abort's client (GNU timeout here: gnutimeout). Nor from the server's self-kill at its
+        # stop, which the node's bash reports; this box's bash 5.3 does not, at the fake's timing.
+        self.assertNotIn("Killed", done.stdout + done.stderr)
+        if self.gnu_timeout:   # where the abort's goes instead
+            self.assertIn("Killed", (self.results / "d4-mixed-atom" / "bench_abort.log").read_text())
         summary = (self.results / "summary.txt").read_text()
         self.assertIn("init 8/8 ok (dp_size 4, leaders TP0,2,4,6)", summary)
         self.assertIn("init 8/8 ok (dp_size 1, leaders TP0)", summary)

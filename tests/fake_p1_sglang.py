@@ -3,10 +3,13 @@
                                                           log lines of every TP rank (init, two stats lines)
     fake_p1_sglang.py bench <benchmark.serving flags>    one /generate, then a result line; the abort client sleeps
     fake_p1_sglang.py gsm8k <few_shot_gsm8k flags>       an accuracy line
-FAKE_P1_DESYNC_TP (server): a TP rank whose stats lines differ from the others' (a lockstep break)."""
+FAKE_P1_DESYNC_TP (server): a TP rank whose stats lines differ from the others' (a lockstep break).
+On SIGTERM the server SIGKILLs itself, as SGLang's launcher does when p1_check.sh stops it: the group's SIGTERM
+ends its schedulers first, its subprocess watchdog takes that for a crash, and its SIGQUIT handler kills the tree."""
 import argparse
 import json
 import os
+import signal
 import sys
 import time
 import urllib.request
@@ -79,6 +82,7 @@ def server(argv: list[str]) -> None:
         for line in delayer_lines(args.tp_size, args.attn_dp_size, args.atom_prefill_delayer_decode_interval,
                                   int(desync) if desync else None):
             print(line, flush=True)
+    signal.signal(signal.SIGTERM, lambda *_: os.kill(os.getpid(), signal.SIGKILL))
     ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
 
 

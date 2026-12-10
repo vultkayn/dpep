@@ -154,6 +154,10 @@ start_server() {
 # to start beside others), so that the next engine finds its GPUs free.
 stop_server() {
     [ -n "$SERVER_PID" ] || return 0
+    # Out of bash's job table first: SGLang's launcher SIGKILLs itself at this stop (its subprocess watchdog takes the
+    # schedulers' exit on the SIGTERM for a crash, and its SIGQUIT handler kills the whole tree), which bash would
+    # report in the log as "line <n>: <pid> Killed". A server that dies before its stop is still reported.
+    disown "$SERVER_PID" 2> /dev/null || true
     kill -TERM -- "-$SERVER_PID" 2> /dev/null || true
     local waited=0
     while server_group_running && [ $waited -lt 120 ]; do sleep 2; waited=$((waited + 2)); done
@@ -188,7 +192,9 @@ abort_test() {   # abort_test <arm dir>: a client killed mid-run (its requests a
     local dir=$1 rc=0 start=$SECONDS
     server_running || { step "$dir" abort_probe down "$start" 1; return 0; }
     bench_argv "$dir" abort 128 256 3
-    timeout -s KILL "$ABORT_AFTER_S" "${BENCH[@]}" > "$dir/bench_abort.log" 2>&1 || true
+    # In a group whose stderr is the client's log: GNU timeout -s KILL kills itself too, which bash reports as
+    # "line <n>: <pid> Killed" on its stderr at that moment, the log's end then instead of the driver's.
+    { timeout -s KILL "$ABORT_AFTER_S" "${BENCH[@]}" || true; } > "$dir/bench_abort.log" 2>&1
     sleep "$SETTLE_S"
     curl -sf --max-time 120 -H 'Content-Type: application/json' "$URL/generate" \
         -d '{"text": "The capital of France is", "sampling_params": {"max_new_tokens": 8, "temperature": 0}}' \
