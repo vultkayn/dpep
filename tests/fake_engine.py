@@ -281,11 +281,20 @@ class FakeEngine:
                 continue
             if request.release_forward_ct is not None and self.forward_ct + 1 < request.release_forward_ct:
                 continue   # the walk builds forward forward_ct + 1
-            if request.gate_id is None or (self.gate_dir / request.gate_id).exists():
+            if request.gate_id is None or self.gate_releases(request.gate_id):
                 request.waiting = False
                 request.first_forward_ct = self.forward_ct + 1 + request.release_lag_forwards
             else:
                 (self.gate_dir / f"{request.gate_id}.{request.body['rid']}.held").touch()
+
+    def gate_releases(self, gate_id: str) -> bool:
+        """As ivsg.admission_gate: the gate's release file exists, and is empty or names a forward up to the
+        one the walk builds."""
+        path = self.gate_dir / gate_id
+        if not path.exists():
+            return False
+        text = path.read_text()
+        return not text.strip() or self.forward_ct + 1 >= int(text)
 
     def run_forward(self) -> None:
         self.forward_ct += 1

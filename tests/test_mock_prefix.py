@@ -235,6 +235,20 @@ class AroundAddOneReqTest(unittest.TestCase):
         self.assertEqual(self.walk_pass(req), FakeAddReqResult.CONTINUE)
         self.assertEqual(self.admissions, [(req, 600)])
 
+    def test_a_release_file_admits_from_the_forward_it_names(self):
+        # Every process of an attention-TP group admits in the same pass, whenever in it the file appeared.
+        req = FakeReq("numbered", 610, prefix_tokens=600, gate_id="g")
+        forward_gate.note_launch(20)   # the pass builds forward 21
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.OTHER)
+        (self.gate_dir / "g").write_text("23")   # client/inject.py release_gate
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.OTHER)
+        forward_gate.note_launch(21)
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.OTHER)
+        self.assertEqual((self.admissions, self.tree.allocated_slots), ([], 0))
+        forward_gate.note_launch(22)   # the pass builds forward 23
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.CONTINUE)
+        self.assertEqual(self.admissions, [(req, 600)])
+
 
     def forward_gate_records(self) -> list[dict]:
         gate_log = Path(self.log_dir.name) / "forward_gate" / "rank2.jsonl"

@@ -25,7 +25,7 @@ ITERATION_S = 0.005   # long enough for a control call to return within one forw
 
 # cells.yaml's keys with small values: the same sequence in ~1 s.
 CELLS = {
-    "decode_steps_between_injections": 3, "population_settle_steps": 2, "profiled_window_iterations": 6,
+    "decode_steps_between_injections": 3, "population_settle_steps": 2, "profiled_window_iterations": 10,
     "population_max_new_tokens": 1000, "token_id_seed": 0, "profile_lead_iterations": 4,
     "step_log_poll_s": 0.001, "engine_wait_timeout_s": 10, "injection_attempts": 5,
     "cells": [
@@ -84,7 +84,7 @@ class RunCellsTest(unittest.TestCase):
             traced = window["last_forward_ct"] - window["first_forward_ct"] + 1
             self.assertEqual(traced, 1 if window["cell"] == "I-alone" else window["num_steps"])
             self.assertEqual(len(list(Path(window["trace_dir"]).glob("*.trace.json.gz"))), N_RANKS)
-        self.assertEqual({window["num_steps"] for window in windows if window["cell"] != "D"}, {6, None})
+        self.assertEqual({window["num_steps"] for window in windows if window["cell"] != "D"}, {10, None})
 
         # A profiled injection is in its window; injections are separated by pure decode steps.
         windows_by_id = {window["profile_id"]: window for window in windows}

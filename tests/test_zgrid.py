@@ -59,7 +59,7 @@ def config_for_test() -> dict:
                            "small": {"layouts": ["T-D4"], "context_tokens": [64], "chunk_tokens": [8], "repeats": 1}}
     config["population"] = {"decodes_per_gpu": 1, "context_tokens": 50}
     config["cells"] = {"decode_steps_between_injections": 2, "population_settle_steps": 2,
-                       "profiled_window_iterations": 6, "population_max_new_tokens": 1000, "token_id_seed": 0,
+                       "profiled_window_iterations": 10, "population_max_new_tokens": 1000, "token_id_seed": 0,
                        "profile_lead_iterations": 4, "step_log_poll_s": 0.001, "engine_wait_timeout_s": 10,
                        "injection_attempts": 2}
     return config
@@ -255,6 +255,10 @@ class ZgridTest(unittest.TestCase):
             d = self.config["layouts"][layout]["attn_dp_size"]
             t = self.config["layouts"][layout]["tp_size"] // d
             self.assertEqual(populations, {((0, 0),) + ((t, 50),) * (d - 1)})
+            # Each chunk ran in the forward its gate's release file named (ivsg.admission_gate).
+            injections = [record for record in cells if record["record"] == "injection"]
+            self.assertEqual(len(injections), 12 * 2)
+            self.assertTrue(all(record["forward_ct"] == record["release_forward_ct"] for record in injections))
 
         again = FakeLauncher(self.gate_dir)
         self.assertEqual(self.run_campaign(again), {"measured": 24, "total": 24, "left": {}})

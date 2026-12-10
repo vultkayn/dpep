@@ -43,8 +43,9 @@ cells:                   # client/inject.py run_cells' pacing (configs/cells.yam
                          # its population admitted and settled, then `repeats` profiled injections
   decode_steps_between_injections: 3
   population_settle_steps: 6
-  profiled_window_iterations: 12   # P2's: a 131K-token body reaches its rank a forward or two after its send
-  population_max_new_tokens: 512   # outlasts a configuration (~6 + repeats x 20 forwards); aborted at its end
+  profiled_window_iterations: 16   # a 131K-token body reaches its rank a forward or two after its send (P2), and its
+                                   # gate opens 4 forwards past the step log's latest (client/inject.py release_gate)
+  population_max_new_tokens: 512   # outlasts a configuration (~6 + repeats x 24 forwards); aborted at its end
   token_id_seed: 0
   profile_lead_iterations: 4
   step_log_poll_s: 0.002
@@ -55,14 +56,6 @@ engine:                  # over configs/engine.yaml (its plugins, server_env and
   server_flags:
     max_running_requests: 512   # global
   mem_fraction_static: null     # SGLang's own if null; the readback fails if a replica's KV pool cannot hold its need
-  mem_fraction_static_by_engine:  # over mem_fraction_static, per layout (e2/plan.py mem_fraction_static). SGLang's own
-                                # reserves ~1.5 MB per token of the global --chunked-prefill-size for activations (e2.yaml):
-                                # d x 4,096 tokens, so ~12 GB per GPU at S-D2, the least of the three layouts, where the
-                                # smoke's largest cell (π 128K, c 4,096) crashed the server twice (node, 2026-12-10; cause
-                                # pending its server.log). 0.5 leaves ~40 GB to activations and ~1.3M KV tokens per
-                                # replica at t = 4 (24.6 KB per token per GPU; estimates) for a need of 541K. z does not
-                                # depend on the pool's size
-    S-D2: 0.5
   require_tuned_moe: false      # true: fail the readback without the tuned MoE config (else a warning)
 
 keep_traces: false       # true: keep every window's trace files after the reduction (~10 MB per window at d = 8);

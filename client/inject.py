@@ -30,6 +30,7 @@ import asyncio
 import collections
 import itertools
 import json
+import os
 import statistics
 import time
 from pathlib import Path
@@ -42,6 +43,7 @@ from client import requests as client_requests
 from client.replay import NS_PER_MS, client_session
 
 RECENT_STEPS = 64   # rank 0's latest step rows whose result times StepLogFollower keeps, for median_step_ms
+RELEASE_LEAD_FORWARDS = 4   # release_gate: the gate opens this many forwards past the step log's latest
 
 
 class StepLogFollower:
@@ -197,9 +199,11 @@ async def run_injections(session: aiohttp.ClientSession, follower: StepLogFollow
     rank, with a mock prefix of history_tokens, chunk_tokens new tokens and max_new_tokens 1, all behind
     the admission gate gate_id (ivsg.admission_gate). They reach their ranks one after the other, ~10 ms
     per 33K-id body (a batch request cannot pin its items to different ranks, io_struct.py:298, 1031),
-    so the gate is released only once each is held in its rank's waiting queue: the ranks then admit
-    them in one walk, the same forward (cell S). Returns, once every chunk is logged and every response
-    has come, one record each: rid, rank, history_tokens, chunk_tokens, send_ns, meta_info, response_ns.
+    so the gate is released only once each is held in its rank's waiting queue, from a forward no rank
+    has begun to build (release_gate): every rank, and every process of its attention-TP group, then
+    admits them in that forward (cell S). Returns, once every chunk is logged and every response has
+    come, one record each: rid, rank, history_tokens, chunk_tokens, release_forward_ct, send_ns,
+    meta_info, response_ns.
     Fails, after the follower's timeout, if a request is never held, a chunk is not logged or a response
     does not follow; at once if a request fails.
     gate_dir: engine.yaml admission_gate_dir, where the gate's files are made and removed again.
@@ -222,7 +226,9 @@ async def run_injections(session: aiohttp.ClientSession, follower: StepLogFollow
     follower.injection_tasks = [asyncio.create_task(post_timed(session, body, record))
                                 for body, record in zip(bodies, records)]
     await follower.wait_until(lambda: all(path.exists() for path in held_paths), f"hold of {gate_id}")
-    release_path.touch()
+    release = release_gate(follower, release_path)
+    for record in records:
+        record["release_forward_ct"] = release
     # Its last chunk logged, an injection is over: the engine runs nothing more for it. The step log
     # first, which the follower checks against a timeout: a request never scheduled sends no response.
     await follower.wait_until(lambda: all(follower.prefilled_tokens(record["rid"])
@@ -234,6 +240,25 @@ async def run_injections(session: aiohttp.ClientSession, follower: StepLogFollow
     for path in [release_path, *held_paths]:
         path.unlink()
     return records
+
+
+def release_gate(follower: StepLogFollower, release_path: Path) -> int | None:
+    """Release an admission gate (ivsg.admission_gate) from a forward that no rank has begun to build:
+    RELEASE_LEAD_FORWARDS past the latest forward any rank has logged. A rank has launched at most one
+    forward past its latest logged one (the overlap scheduler) and its pass in progress builds the next,
+    so every process of every rank reads the file before its pass builds that forward, and all admit in
+    it. On an idle engine (no population running), whose forwards do not advance, at once (an empty
+    file): there the processes of an attention-TP group may admit in different passes. The file is
+    written whole (a rename), as the ranks read it meanwhile. Returns the forward, None for at once."""
+    if follower.population:
+        follower.read_new_rows()
+        release_forward_ct = max(follower.logged_forward_cts()) + RELEASE_LEAD_FORWARDS
+    else:
+        release_forward_ct = None
+    temporary = release_path.with_name(f".{release_path.name}.tmp")
+    temporary.write_text("" if release_forward_ct is None else str(release_forward_ct))
+    os.replace(temporary, release_path)
+    return release_forward_ct
 
 
 async def open_profile_window(follower: StepLogFollower, engine_config: dict, trace_dir: Path, profile_id: str,

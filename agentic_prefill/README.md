@@ -305,13 +305,14 @@ the same.
 What a cell measures (`zgrid/run.py`'s docstring):
 - **Engine.** One engine per layout: E2's flags, separate batching (SGLang's default), and a per-replica chunk budget
   of 4096, so every injection is one chunk. Every c of the grid is a prefill CUDA-graph capture size, so the chunk's
-  rank runs no pad rows. S-D2 runs at `--mem-fraction-static 0.5` (`zgrid.yaml`
-  `engine.mem_fraction_static_by_engine`). SGLang's own value reserves activations by the global chunk flag, d x 4096,
-  which leaves the least at S-D2, where the smoke's largest cell crashed the server.
+  rank runs no pad rows.
 - **Cells.** P2's cells driver (`client/inject.py` `run_cells`) runs one cell per (π, c): E2's decode population on
   every replica but replica 0, then profiled injections on replica 0 (a mock prefix of π tokens, c new ones). Replica
   0 holds nothing else, so the chunk is alone in its batch (P2's I-split); the other replicas keep the forwards
-  running.
+  running. The injection's admission gate opens at a forward its release file names, 4 past the step log's latest
+  (`ivsg/admission_gate.py`), so every process of replica 0's attention-TP group admits it in the same pass. Opened
+  by the file's mere appearance, it once landed between their walks of the waiting queue at S-D2, and SGLang failed
+  ("negative dimension -4064" in `ForwardBatch._pad_inputs_to_size`; smoke, 2026-12-10).
 - **z.** The chunk forward's worker cost A_w on replica 0's first GPU (`analysis/traces.py`): per layer, from its first
   kernel to its gather's start, summed.
 - **Kernels.** The new-token causal part is FlashInfer's ragged prefill kernel, the cached-prefix part the paged one.

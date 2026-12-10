@@ -2,9 +2,8 @@
 its rank's waiting queue until the scheduler builds a chosen forward, so that the client places a prefill on
 a chosen iteration of a chosen rank. DP attention runs the ranks' forwards in lockstep and numbers them alike
 (every rank runs every forward, IDLE if it has nothing), so requests gated on the same forward are admitted
-in the same forward on every rank, which ivsg.admission_gate's release files cannot promise: a release that
-falls between two ranks' walks of their waiting queues straddles two forwards (configs/cells.yaml
-injection_attempts).
+in the same forward on every rank. ivsg.admission_gate's release files name such a forward as well, the
+client's guess of one no rank has begun to build.
 
 A request whose kv_hints carry the action "forward_gate" (payload release_forward_ct, F) is held while the
 batch its rank is building will run before forward F. A scheduling pass (get_next_batch_to_run, which walks
