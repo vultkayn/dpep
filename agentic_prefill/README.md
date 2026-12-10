@@ -138,8 +138,10 @@ and 128 requests in flight, a client killed mid-run, and gsm8k. `agentic_prefill
 - the interval armed;
 - accuracy against no delayer.
 
-~90 min (estimate). gsm8k's questions come from GitHub once (`IV_GSM8K`: a local copy). The test is
-`tests/test_p1_check.py`, against `tests/fake_p1_sglang.py`.
+~90 min (estimate). gsm8k's questions come from GitHub once (`IV_GSM8K`: a local copy). Each arm asks the first 200
+of its 1,319 (`P1_GSM8K_QUESTIONS=<n>` for n of them, the first n lines of the file enough); the accuracy check's
+tolerance, 0.04 at 200 questions (~2 standard errors), scales as 1/√n. The test is `tests/test_p1_check.py`, against
+`tests/fake_p1_sglang.py`.
 
 | Command | What it does |
 |---|---|

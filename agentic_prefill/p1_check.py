@@ -6,7 +6,8 @@ Writes summary.txt into that directory and prints it: the lines to type back, fr
 Every arm is one engine, its directory holding arm.env, status.txt (one line per step), server.log,
 bench_<client>.jsonl (sglang.benchmark.serving's result) and gsm8k.log. Samples: each client's statistics are
 sglang.benchmark.serving's over every request of its run (n = its requests, given as done/sent); gsm8k's accuracy is
-over its 200 questions; the delayer checks read the engine's whole server.log.
+over the file's first n questions (n given: P1_GSM8K_QUESTIONS, 200 by default, fewer if the file holds fewer); the
+delayer checks read the engine's whole server.log.
 
 FAIL, per arm (then the verdict):
 - the engine did not start, did not finish its steps, or no longer ran after its clients;
@@ -25,16 +26,20 @@ FAIL, per arm (then the verdict):
     execution notice did not arm the interval);
 - with the delayer not built, any "initialized" line.
 WARN: tracebacks in server.log; no stats line at all; ranks whose last totals differ (the last line of one rank may
-be lost at the stop); gsm8k not run, or its accuracy more than GSM8K_TOLERANCE below the reference arm's (the first
-arm without a delayer that ran gsm8k).
+be lost at the stop); gsm8k not run, or its accuracy more than the tolerance below the reference arm's (the first
+arm without a delayer that ran gsm8k): GSM8K_TOLERANCE at GSM8K_QUESTIONS questions, times sqrt(GSM8K_QUESTIONS / n)
+at n, the fewer of the two arms' (a standard error scales as 1/sqrt(n)); gsm8k run on another number of questions
+than the reference arm's (a resumed run with another P1_GSM8K_QUESTIONS: not the same questions).
 """
 import json
+import math
 import re
 import sys
 from pathlib import Path
 
 CLIENTS = ("c2", "c32", "c128")
-GSM8K_TOLERANCE = 0.04   # ~2 standard errors of an accuracy near 0.9 over 200 questions
+GSM8K_TOLERANCE = 0.04   # ~2 standard errors of an accuracy near 0.9 over GSM8K_QUESTIONS questions
+GSM8K_QUESTIONS = 200    # p1_check.sh's default (P1_GSM8K_QUESTIONS)
 INIT = re.compile(r"ATOMPrefillDelayer initialized: dp_size=(\d+) dp_rank=(\d+) is_leader=(True|False)")
 STATS = re.compile(r"\[ATOMPrefillDelayer stats\] (total=(\d+)\b.*?)\s*$")
 TP_RANK = re.compile(r"\bTP(\d+)\b")
@@ -162,6 +167,11 @@ def delayer_checks(log: str, env: dict) -> tuple[list[str], list[str], list[str]
     return [f"delayer: {init_text}; all_reduce failed {all_reduce_failed}; {stats_text}"] + lines, failures, warnings
 
 
+def gsm8k_tolerance(questions: int) -> float:
+    """The accuracy drop that warns, at this many questions: GSM8K_TOLERANCE scaled as a standard error."""
+    return round(GSM8K_TOLERANCE * math.sqrt(GSM8K_QUESTIONS / max(questions, 1)), 3)
+
+
 def number(value, digits: int = 1) -> str:
     return "-" if value is None else f"{value:.{digits}f}"
 
@@ -171,7 +181,7 @@ def summarize_arm(directory: Path) -> dict:
     env = read_env(directory / "arm.env")
     steps, alive = read_status(directory / "status.txt")
     arm = {"name": directory.name, "env": env, "rows": [], "lines": [], "failures": [], "warnings": [],
-           "accuracy": None, "abort": "-"}
+           "accuracy": None, "questions": None, "abort": "-"}
     failures, warnings = arm["failures"], arm["warnings"]
     start = steps.get("server_start")
     if start is None or start.get("rc") != "0":
@@ -212,6 +222,8 @@ def summarize_arm(directory: Path) -> dict:
     log = directory / "gsm8k.log"
     match = ACCURACY.search(log.read_text(errors="replace")) if log.exists() else None
     arm["accuracy"] = float(match.group(1)) if match else None
+    if step and step.get("prompts", "").isdigit():
+        arm["questions"] = int(step["prompts"])
     if step is None or step.get("rc") == "nodata":
         warnings.append("gsm8k: not run (no questions: IV_GSM8K)")
     elif step.get("rc") != "0" or match is None:
@@ -245,14 +257,21 @@ def summarize(results: Path) -> str:
         for client, done, rate, tokens, ttft, itl in arm["rows"]:
             out.append(f"{arm['name']:<{width}}  {client:<6} {done:<9} {rate:>5}  {tokens:>9}  {ttft:>15}  {itl:>14}")
     reference = next((arm for arm in arms if arm["env"].get("DELAYER") == "none" and arm["accuracy"] is not None), None)
-    out.append(f"{'arm':<{width}}  abort  gsm8k  checks")
+    out.append(f"{'arm':<{width}}  abort  gsm8k/n    checks")
     for arm in arms:
         accuracy = arm["accuracy"]
-        if reference and accuracy is not None and accuracy < reference["accuracy"] - GSM8K_TOLERANCE:
-            arm["warnings"].append(f"gsm8k {accuracy:.3f} < {reference['name']}'s {reference['accuracy']:.3f}"
-                                   f" - {GSM8K_TOLERANCE}")
+        if reference and accuracy is not None:
+            questions = min(arm["questions"] or GSM8K_QUESTIONS, reference["questions"] or GSM8K_QUESTIONS)
+            tolerance = gsm8k_tolerance(questions)
+            if accuracy < reference["accuracy"] - tolerance:
+                arm["warnings"].append(f"gsm8k {accuracy:.3f} < {reference['name']}'s {reference['accuracy']:.3f}"
+                                       f" - {tolerance:g} (tolerance at {questions} questions)")
+            if arm["questions"] != reference["questions"]:
+                arm["warnings"].append(f"gsm8k over {arm['questions']} questions, {reference['name']}'s over "
+                                       f"{reference['questions']}: not the same questions")
+        gsm8k = "-" if accuracy is None else f"{accuracy:.3f}/{arm['questions'] or '?'}"
         checks = arm["lines"][0] if arm["lines"] else "-"
-        out.append(f"{arm['name']:<{width}}  {arm['abort']:<5}  {number(accuracy, 3):<5}  {checks}")
+        out.append(f"{arm['name']:<{width}}  {arm['abort']:<5}  {gsm8k:<9}  {checks}")
         out += [f"{arm['name']:<{width}}  {line.strip()}" for line in arm["lines"][1:]]
     for arm in arms:
         out += [f"FAIL {arm['name']}: {failure}" for failure in arm["failures"]]

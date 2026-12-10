@@ -29,7 +29,7 @@ RESULT = {"request_throughput": 1.5, "output_throughput": 321.0, "median_ttft_ms
 
 def write_arm(root: Path, name: str, attn_dp: int = 4, batching: str = "mixed", delayer: str = "atom",
               interval: int = 0, log: list[str] | None = None, rc: dict | None = None, completed: dict | None = None,
-              accuracy: float = 0.925, alive: bool = True) -> Path:
+              accuracy: float = 0.925, alive: bool = True, questions: int = 200) -> Path:
     """An arm's directory as p1_check.sh leaves it; log: server.log's lines (default: the delayer's, if atom)."""
     directory = root / name
     directory.mkdir(parents=True)
@@ -42,8 +42,8 @@ def write_arm(root: Path, name: str, attn_dp: int = 4, batching: str = "mixed", 
         status.append(f"step {client} rc={rc.get(client, 0)} s=60 prompts={prompts}")
         result = {**RESULT, "completed": completed.get(client, prompts)}
         (directory / f"bench_{client}.jsonl").write_text(json.dumps(result) + "\n")
-    status += [f"step abort_probe rc={rc.get('abort_probe', 0)} s=35 prompts=1", "step gsm8k rc=0 s=60 prompts=200",
-               f"server_alive {'yes' if alive else 'no'}"]
+    status += [f"step abort_probe rc={rc.get('abort_probe', 0)} s=35 prompts=1",
+               f"step gsm8k rc=0 s=60 prompts={questions}", f"server_alive {'yes' if alive else 'no'}"]
     (directory / "status.txt").write_text("\n".join(status) + "\n")
     (directory / "gsm8k.log").write_text(f"Accuracy: {accuracy:.3f}\nInvalid: 0.000\n")
     if log is None:
@@ -134,6 +134,24 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("WARN d4-mixed-atom: 1 tracebacks in server.log", text)
         self.assertIn("VERDICT: PASSED (2 arms, 2 warnings)", text)
 
+    def test_gsm8k_tolerance_scales_with_questions(self):
+        # A drop of 0.05: past 0.04 at 200 questions, within 0.04 * sqrt(2) = 0.057 at 100.
+        write_arm(self.root, "d4-mixed-none", delayer="none", accuracy=0.93, questions=100)
+        write_arm(self.root, "d4-mixed-atom", accuracy=0.88, questions=100)
+        text = self.summary()
+        self.assertRegex(text, r"d4-mixed-none\s+ok\s+0\.930/100 ")
+        self.assertNotIn("WARN", text)
+        self.assertIn("VERDICT: PASSED (2 arms)", text)
+
+    def test_gsm8k_other_number_of_questions_warns(self):
+        write_arm(self.root, "d4-mixed-none", delayer="none", accuracy=0.93)
+        write_arm(self.root, "d4-mixed-atom", accuracy=0.86, questions=100)
+        text = self.summary()
+        self.assertIn("WARN d4-mixed-atom: gsm8k 0.860 < d4-mixed-none's 0.930 - 0.057 (tolerance at 100 questions)",
+                      text)
+        self.assertIn("WARN d4-mixed-atom: gsm8k over 100 questions, d4-mixed-none's over 200: not the same "
+                      "questions", text)
+
 
 def free_port() -> int:
     with socket.socket() as sock:
@@ -191,6 +209,8 @@ exec "{sys.executable}" "$@"
             for step in ("server_start", "c2", "abort_probe", "c32", "c128", "gsm8k"):
                 self.assertRegex(status, rf"step {step} rc=0 ")
             self.assertIn("server_alive yes", status)
+            self.assertRegex(status, r"step gsm8k rc=0 s=\d+ prompts=1\n")   # 200 asked, the file holds 1
+            self.assertIn("GSM8K_QUESTIONS=200", (self.results / arm / "arm.env").read_text())
         command = (self.results / "d4-mixed-atom" / "server_command.txt").read_text()
         self.assertIn("SGLANG_PLUGINS=none", command)
         self.assertIn("--attn-dp-size 4 --enable-dp-lm-head --load-balance-method total_tokens "
@@ -218,6 +238,13 @@ exec "{sys.executable}" "$@"
         self.assertEqual(listed.returncode, 0, listed.stderr)
         self.assertEqual(listed.stdout.count("sglang.launch_server"), 6)
         self.assertIn("--dataset-name random-ids", listed.stdout)
+        self.assertIn("--num-questions 200 ", listed.stdout)
+        self.environment["P1_GSM8K_QUESTIONS"] = "50"
+        self.assertIn("--num-questions 50 ", self.run_script("commands").stdout)
+        self.environment["P1_GSM8K_QUESTIONS"] = "0"
+        refused = self.run_script("run", "--foreground", "d4-mixed-none")
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("P1_GSM8K_QUESTIONS='0'", refused.stderr)
 
 
 if __name__ == "__main__":

@@ -19,8 +19,10 @@
 #   c2     2 requests in flight, fewer than the 4 replicas: ranks without work beside ranks prefilling (32 requests)
 #   abort  128 in flight, the client killed after 30 s; then one request must be answered within 120 s
 #   c32    32 in flight (192 requests); c128: 128 in flight (512 requests)
-#   gsm8k  sglang.test.few_shot_gsm8k, 200 questions, 5 shots (grade-school-math's test.jsonl, downloaded once from
-#          GitHub into $IV_DATA/native, or IV_GSM8K: a copy of it; without either, gsm8k is skipped with a warning)
+#   gsm8k  sglang.test.few_shot_gsm8k, the file's first 200 questions (P1_GSM8K_QUESTIONS=<n>: n of its 1,319;
+#          the summary's accuracy tolerance scales with n), 5 shots (grade-school-math's test.jsonl, downloaded once
+#          from GitHub into $IV_DATA/native, or IV_GSM8K: a copy of it, its first n lines enough; without either,
+#          gsm8k is skipped with a warning)
 # A client still running after 20 min is stopped and counted as a hang. ~90 min for the 6 engines (estimate: ~4 min
 # per engine start, the first ~10 min more of JIT compiles; ~10 min of clients per engine).
 #     bash agentic_prefill/native/p1_check.sh run [--foreground] [<arm>...]   detached unless --foreground; every arm
@@ -51,6 +53,7 @@ ABORT_AFTER_S=${P1_ABORT_AFTER_S:-30}
 SETTLE_S=${P1_SETTLE_S:-5}                         # after the killed client, before the probe
 GSM8K_URL=https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl
 GSM8K_DATA=${IV_GSM8K:-$IV_NATIVE/gsm8k_test.jsonl}
+GSM8K_QUESTIONS=${P1_GSM8K_QUESTIONS:-200}         # per arm; fewer if the file holds fewer (status.txt: the number run)
 # Every engine: configs/engine.yaml's server flags, less the client-side ones (skip_tokenizer_init: these clients send
 # text) and the context length (the model's own); the layout, batching and delayer are the arm's.
 COMMON=(--model-path "$MODEL" --host 127.0.0.1 --port "$PORT" --tp-size 8 --ep-size 8 --moe-a2a-backend none
@@ -103,8 +106,8 @@ bench_argv() {
 }
 
 gsm8k_argv() {
-    GSM8K=(python -m sglang.test.few_shot_gsm8k --host 127.0.0.1 --port "$PORT" --num-questions 200 --num-shots 5
-           --parallel 128 --data-path "$GSM8K_DATA")
+    GSM8K=(python -m sglang.test.few_shot_gsm8k --host 127.0.0.1 --port "$PORT" --num-questions "$GSM8K_QUESTIONS"
+           --num-shots 5 --parallel 128 --data-path "$GSM8K_DATA")
 }
 
 server_env() {
@@ -194,12 +197,15 @@ abort_test() {   # abort_test <arm dir>: a client killed mid-run (its requests a
 }
 
 gsm8k() {   # gsm8k <arm dir>: from the arm's directory, where few_shot_gsm8k dumps its outputs
-    local dir=$1 rc=0 start=$SECONDS
-    server_running || { step "$dir" gsm8k down "$start" 200; return 0; }
-    [ -s "$GSM8K_DATA" ] || { step "$dir" gsm8k nodata "$start" 200; return 0; }
+    local dir=$1 rc=0 start=$SECONDS questions
+    server_running || { step "$dir" gsm8k down "$start" "$GSM8K_QUESTIONS"; return 0; }
+    [ -s "$GSM8K_DATA" ] || { step "$dir" gsm8k nodata "$start" "$GSM8K_QUESTIONS"; return 0; }
+    # few_shot_gsm8k asks the file's first n questions, all of them if it holds fewer: the number run, for the summary
+    questions=$(grep -c '[^[:space:]]' "$GSM8K_DATA" || true)
+    [ "$questions" -lt "$GSM8K_QUESTIONS" ] || questions=$GSM8K_QUESTIONS
     gsm8k_argv
     (cd "$dir" && timeout -s INT -k 30 900 "${GSM8K[@]}") > "$dir/gsm8k.log" 2>&1 || rc=$?
-    step "$dir" gsm8k "$rc" "$start" 200
+    step "$dir" gsm8k "$rc" "$start" "$questions"
 }
 
 run_arm() {
@@ -209,7 +215,8 @@ run_arm() {
     rm -rf -- "${OUT:?}/${arm:?}"   # unfinished: rerun whole (the clients append to their outputs)
     mkdir -p "$dir"
     printf '%s\n' "ARM=$arm" "LAYOUT=$LAYOUT" "TP_SIZE=8" "ATTN_DP_SIZE=$ATTN_DP" "BATCHING=$BATCHING" \
-        "DELAYER=$DELAYER" "DECODE_INTERVAL=$INTERVAL" "LOG_EVERY=$LOG_EVERY" > "$dir/arm.env"
+        "DELAYER=$DELAYER" "DECODE_INTERVAL=$INTERVAL" "LOG_EVERY=$LOG_EVERY" "GSM8K_QUESTIONS=$GSM8K_QUESTIONS" \
+        > "$dir/arm.env"
     what="$LAYOUT, $BATCHING batching, delayer $DELAYER"
     [ "$INTERVAL" = 0 ] || what+=", decode interval $INTERVAL"
     echo "== $arm ($what): engine start $(date +%T), log $dir/server.log"
@@ -239,6 +246,8 @@ check_arms() {
     for arm in "$@"; do
         arm_spec "$arm" || { echo "unknown arm '$arm': <d4|tp8>-<mixed|sep>-<none|sglang|atom|atom-i<N>>" >&2; exit 2; }
     done
+    [[ $GSM8K_QUESTIONS =~ ^[1-9][0-9]*$ ]] \
+        || { echo "P1_GSM8K_QUESTIONS='$GSM8K_QUESTIONS': a number of questions, 1 or more" >&2; exit 2; }
 }
 
 summarize() {
@@ -261,7 +270,8 @@ main_run() {   # the driver: every arm, then the summary
              echo "   not downloaded: gsm8k skipped (IV_GSM8K=<a copy of that test.jsonl> to run it)"; fi
     fi
     # Each pattern alone: one ls of both fails whenever either matches nothing (the config is in configs/triton_<v>/).
-    compgen -G "$IV_MOE_CONFIGS/configs/*/*.json" > /dev/null || compgen -G "$IV_MOE_CONFIGS/configs/*.json" > /dev/null \
+    compgen -G "$IV_MOE_CONFIGS/configs/*/*.json" > /dev/null \
+        || compgen -G "$IV_MOE_CONFIGS/configs/*.json" > /dev/null \
         || echo "== warning: no tuned MoE config in $IV_MOE_CONFIGS (04_tune_moe.sh); the MoE runs on SGLang's default"
     for arm in "$@"; do run_arm "$arm"; done
     echo "== all arms ran $(date +%T)"
