@@ -14,13 +14,16 @@ chunk's forward holds it alone (P2's cell I-split); the other replicas' decodes 
 
 Once the engine has stopped, reduce_chunk_windows reads each window's trace of the chunk's replica (its first GPU's)
 and writes the chunk forward's costs (analysis/traces.py): worker_cost_ms, A_w, is z. A rerun of the campaign
-measures the cells not yet measured (a layout's engine is restarted after a failure, up to run_attempts times).
+measures the cells not yet measured. A failed run restarts its layout's engine for the cells left, up to RUN_ATTEMPTS
+failed runs per layout. The cell in progress at a failure runs last in the next run; after CELL_ATTEMPTS failed runs
+it is left (a rerun of the campaign tries it again), so that a cell that crashes the server costs no other cell.
 
 Under <results_dir>/<campaign>/:
 - zgrid.yaml, engine.yaml, checkout.txt, plan.json: the configs and the plan as run;
 - steps.jsonl: one line per engine start: layout, attempt, status (finished, failed, start_failed,
   readback_failed), engine_dir, cells_measured, windows_reduced, windows_failed, time;
-- failures.jsonl: each failure with its traceback;
+- failures.jsonl: each failure: layout, attempt, engine_dir, status, cell (the cell in progress, if a run failed),
+  traceback (the driver's), server_log (server_error_lines: server.log's lines on the failure), time;
 - <layout>-<attempt>/: client/engine.py's layout (server_command.json, server.log, readback.json, plugin_logs/,
   traces/), cells.jsonl (run_cells' records: injection, profile_window, config), chunk_costs.jsonl (one row per
   profiled injection: profile_id, rid, rank, pi, c, repeat, forward_ct, worker_cost_ms, moe_ms, layers,
@@ -31,10 +34,12 @@ import argparse
 import asyncio
 import copy
 import json
+import re
 import shutil
 import signal
 import time
 import traceback
+from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
@@ -51,7 +56,12 @@ DEFAULT_RESULTS_DIR = Path("/workspace/results/zgrid")
 KERNEL_CLASSES_PATH = e2_run.REPOSITORY / "configs" / "kernel_classes.yaml"
 CELLS_FILE, CHUNK_COSTS_FILE = "cells.jsonl", "chunk_costs.jsonl"
 GRID_KEYS = ("context_tokens", "chunk_tokens")
-RUN_ATTEMPTS = 2   # engine starts per layout while cells are left and the runs fail
+RUN_ATTEMPTS = 3   # failed runs per layout and invocation, each followed by an engine start while cells are left
+CELL_ATTEMPTS = 2  # failed runs a cell may be in progress in (per invocation) before it is left
+SERVER_READY_LINE = "The server is fired up and ready to roll"   # SGLang's, once it serves
+SERVER_ERROR_PATTERN = re.compile(r"out of memory|CUDA error|illegal memory access|NCCL (WARN|ERROR)|watchdog|sigquit|"
+                                  r"Segmentation fault|Fatal Python error|core dumped|^Killed", re.IGNORECASE)
+SERVER_LOG_LINES, SERVER_LOG_WIDTH = 10, 300   # server_error_lines' excerpt: at most this many lines, of this width
 
 
 def read_config(path: Path = DEFAULT_CONFIG) -> dict:
@@ -125,8 +135,9 @@ def readback_sglang(handle: e2_run.EngineHandle, engine_config: dict, platform_c
     failures = [failure for failure in failures if failure not in warnings]
     need = capacity_tokens(config, spec)
     capacities = [state["memory_usage"]["token_capacity"] for state in server_info["internal_states"]]
-    failures += [f"rank {rank}: KV pool {capacity:,} tokens < {need:,} needed: set engine.mem_fraction_static"
-                 for rank, capacity in enumerate(capacities) if capacity < need]
+    failures += [f"rank {rank}: KV pool {capacity:,} tokens < {need:,} needed at mem_fraction_static "
+                 f"{server_info.get('mem_fraction_static')}: raise zgrid.yaml engine.mem_fraction_static_by_engine "
+                 f"{spec.name}" for rank, capacity in enumerate(capacities) if capacity < need]
     report = {"failures": failures, "warnings": warnings, "kv_need_tokens": need, "kv_capacity_tokens": capacities,
               "server_info": server_info}
     (handle.run_dir / "readback.json").write_text(json.dumps(report, indent=1, default=str))
@@ -148,11 +159,56 @@ def engine_dirs(campaign_dir: Path, layout: str) -> list[Path]:
     return sorted(campaign_dir.glob(f"{layout}-[0-9]*"), key=lambda path: int(path.name.rsplit("-", 1)[1]))
 
 
+def cell_key(cell: dict) -> tuple[int, int]:
+    """(π, c) of a grid_cells cell."""
+    return tuple(cell["configs"][0]["injections"][0][1:])
+
+
+def run_measured(run_dir: Path) -> set[tuple[int, int]]:
+    """(π, c) of the cells whose configuration passed run_cells' checks in one engine start."""
+    return {(record["injections"][0][1], record["injections"][0][2])
+            for record in read_jsonl(run_dir / CELLS_FILE) if record["record"] == "config"}
+
+
 def measured_cells(campaign_dir: Path, layout: str) -> set[tuple[int, int]]:
     """(π, c) of the layout's cells whose configuration passed run_cells' checks, in any engine start."""
-    return {(record["injections"][0][1], record["injections"][0][2])
-            for run_dir in engine_dirs(campaign_dir, layout)
-            for record in read_jsonl(run_dir / CELLS_FILE) if record["record"] == "config"}
+    return set().union(*map(run_measured, engine_dirs(campaign_dir, layout)))
+
+
+def server_error_lines(log_path: Path) -> list[str]:
+    """What server.log says of a failure, a few lines short enough to type back: the first traceback after the
+    server became ready (in the whole log if it never did), as its first line, its last two frames and its
+    exception; the first further lines naming an out-of-memory, a CUDA or NCCL error, the watchdog, a SIGQUIT or a
+    crash; how many tracebacks the log holds (one per failing rank, typically). Without any: the log's last lines.
+    [] without a log."""
+    if not log_path.exists():
+        return []
+    lines = log_path.read_text(errors="replace").splitlines()
+    ready = max((index for index, line in enumerate(lines) if SERVER_READY_LINE in line), default=-1)
+    lines = lines[ready + 1:]
+    starts = [index for index, line in enumerate(lines) if "Traceback (most recent call last)" in line]
+    excerpt = []
+    if starts:
+        first = starts[0]
+        end = next((index for index in range(first + 1, len(lines)) if lines[index] and not lines[index][0].isspace()),
+                   len(lines) - 1)
+        frames = [line for line in lines[first + 1:end] if line.lstrip().startswith("File ")]
+        excerpt += [lines[first], *frames[-2:], lines[end]]
+
+    def bare(line: str) -> str:   # without SGLang's "[time DP0 TP0 EP0] " prefix
+        return re.sub(r"^\[[^\]]*\]\s*", "", line)
+
+    seen = {bare(line) for line in excerpt}
+    for line in lines:
+        if SERVER_ERROR_PATTERN.search(bare(line)) and bare(line) not in seen and len(excerpt) < SERVER_LOG_LINES - 1:
+            excerpt.append(line)
+            seen.add(bare(line))
+    if len(starts) > 1:
+        excerpt.append(f"({len(starts)} tracebacks in server.log)")
+    if not excerpt:
+        excerpt = ["(no traceback or error line after the server became ready; its last lines:)", *lines[-3:]]
+    return [line if len(line) <= SERVER_LOG_WIDTH else line[:SERVER_LOG_WIDTH] + " ..."
+            for line in excerpt[:SERVER_LOG_LINES]]
 
 
 def reduce_chunk_windows(run_dir: Path, moe_layers: int, keep_traces: bool) -> dict:
@@ -212,7 +268,9 @@ def describe(config: dict, pending: dict[str, list[dict]]) -> str:
         cells = pending[layout]
         lines.append(f"{layout}: (d, t, e) = ({spec.attn_dp_size}, {spec.attn_tp_size}, {spec.ep_size}), "
                      f"B_r = {spec.decodes_per_replica}, --chunked-prefill-size "
-                     f"{spec.load_flags()['chunked_prefill_size']} (separate batching), KV need "
+                     f"{spec.load_flags()['chunked_prefill_size']} (separate batching)"
+                     + (f", --mem-fraction-static {fraction}" if (fraction := e2_plan.mem_fraction_static(config, spec))
+                        is not None else "") + ", KV need "
                      f"{capacity_tokens(config, spec):,} tokens/replica; {len(cells)} of "
                      f"{len(grid['context_tokens']) * len(grid['chunk_tokens'])} cells left"
                      + (f", ~{estimate_s(config, len(cells), 1) / 60:.0f} min" if cells else ""))
@@ -225,8 +283,7 @@ def pending_cells(config: dict, campaign_dir: Path) -> dict[str, list[dict]]:
     pending = {}
     for layout in config["layouts_run"]:
         done = measured_cells(campaign_dir, layout)
-        pending[layout] = [cell for cell in grid_cells(config, engine_spec(config, layout))
-                           if tuple(cell["configs"][0]["injections"][0][1:]) not in done]
+        pending[layout] = [cell for cell in grid_cells(config, engine_spec(config, layout)) if cell_key(cell) not in done]
     return pending
 
 
@@ -253,9 +310,11 @@ def run_campaign(campaign: str, config_path: Path, results_dir: Path, launcher: 
         launcher.check_model(config["model_path"])
     for layout in config["layouts_run"]:
         spec = engine_spec(config, layout)
-        failed_starts = 0
-        while failed_starts < RUN_ATTEMPTS:
-            cells = pending_cells(config, campaign_dir)[layout]
+        failed_runs, cell_failures = 0, Counter()   # this invocation's, the latter by the cell in progress
+        while failed_runs < RUN_ATTEMPTS:
+            left = pending_cells(config, campaign_dir)[layout]
+            cells = ([cell for cell in left if not cell_failures[cell["name"]]]
+                     + [cell for cell in left if 0 < cell_failures[cell["name"]] < CELL_ATTEMPTS])
             if not cells:
                 break
             attempt = len(engine_dirs(campaign_dir, layout)) + 1
@@ -264,39 +323,46 @@ def run_campaign(campaign: str, config_path: Path, results_dir: Path, launcher: 
             engine_config, platform_config = e2_run.engine_configs(config, spec, node)
             if node.get("admission_gate_dir"):
                 engine_config["admission_gate_dir"] = node["admission_gate_dir"]
-            e2_run.log(f"engine {layout} (attempt {attempt}): {len(cells)} cells left")
+            e2_run.log(f"engine {layout} (attempt {attempt}): {len(cells)} cells left"
+                       + (f", {cells[-1]['name']} last (it failed before)" if cell_failures[cells[-1]["name"]] else ""))
             step = {"layout": layout, "attempt": attempt, "engine_dir": str(run_dir)}
-
-            def fail(status: str) -> None:
-                e2_run.append_line(campaign_dir / "failures.jsonl", {**step, "status": status,
-                                                                     "traceback": traceback.format_exc(),
-                                                                     "time": time.time()})
-                e2_run.log(f"FAILED {layout} ({status}): {traceback.format_exc().strip().splitlines()[-1]}")
-                step["status"] = status
-
+            failure = None   # {status, cell, traceback}
             try:
                 handle = launcher.start(engine_config, platform_config, spec.name, run_dir)
             except Exception:   # noqa: BLE001: an engine that does not start skips its layout
-                fail("start_failed")
+                failure = {"status": "start_failed", "cell": None, "traceback": traceback.format_exc()}
+            else:
+                engine_config["server_url"] = handle.server_url
+                try:
+                    try:
+                        launcher.readback(handle, engine_config, platform_config, config, spec, cells)
+                    except Exception:   # noqa: BLE001: a readback failure would recur: the layout is skipped
+                        failure = {"status": "readback_failed", "cell": None, "traceback": traceback.format_exc()}
+                    else:
+                        try:
+                            asyncio.run(inject.run_cells(engine_config, config["cells"], cells, run_dir,
+                                                         run_dir / CELLS_FILE))
+                        except Exception:   # noqa: BLE001: recorded, then the engine is restarted for the cells left
+                            done = run_measured(run_dir)
+                            in_progress = next((cell["name"] for cell in cells if cell_key(cell) not in done), None)
+                            failure = {"status": "failed", "cell": in_progress, "traceback": traceback.format_exc()}
+                finally:
+                    handle.stop()
+            step["status"] = failure["status"] if failure else "finished"
+            if failure:   # once the server has stopped, its log complete
+                server_log = server_error_lines(run_dir / "server.log")
+                e2_run.append_line(campaign_dir / "failures.jsonl", {**step, **failure, "server_log": server_log,
+                                                                     "time": time.time()})
+                e2_run.log(f"FAILED {layout} ({failure['status']})"
+                           + (f" at {failure['cell']}" if failure["cell"] else "")
+                           + f": {failure['traceback'].strip().splitlines()[-1]}")
+                for line in server_log:
+                    e2_run.log(f"  server.log: {line}")
+            if step["status"] == "start_failed":
                 e2_run.append_line(campaign_dir / "steps.jsonl", {**step, "time": time.time()})
                 break
-            engine_config["server_url"] = handle.server_url
-            step["status"] = "finished"
-            try:
-                try:
-                    launcher.readback(handle, engine_config, platform_config, config, spec, cells)
-                except Exception:   # noqa: BLE001: a readback failure would recur: the layout is skipped
-                    fail("readback_failed")
-                else:
-                    try:
-                        asyncio.run(inject.run_cells(engine_config, config["cells"], cells, run_dir,
-                                                     run_dir / CELLS_FILE))
-                    except Exception:   # noqa: BLE001: recorded, then the engine is restarted for the cells left
-                        fail("failed")
-            finally:
-                handle.stop()
             counts = reduce(run_dir, engine_config["moe_layers"], config["keep_traces"])
-            measured = len(cells) - len(pending_cells(config, campaign_dir)[layout])
+            measured = len(run_measured(run_dir))
             e2_run.append_line(campaign_dir / "steps.jsonl", {**step, "cells_measured": measured,
                                                               "windows_reduced": counts["reduced"],
                                                               "windows_failed": counts["failed"], "time": time.time()})
@@ -305,7 +371,15 @@ def run_campaign(campaign: str, config_path: Path, results_dir: Path, launcher: 
                           if counts["failed"] else ""))
             if step["status"] == "readback_failed":
                 break
-            failed_starts += step["status"] == "failed"
+            if step["status"] == "failed":
+                failed_runs += 1
+                if failure["cell"]:
+                    cell_failures[failure["cell"]] += 1
+        given_up = sorted(name for name, n in cell_failures.items() if n >= CELL_ATTEMPTS
+                          and name in {cell["name"] for cell in pending_cells(config, campaign_dir)[layout]})
+        for name in given_up:
+            e2_run.log(f"  {layout}: {name} was in progress in {cell_failures[name]} failed runs: left (a rerun of "
+                       f"the campaign tries it again)")
     left = pending_cells(config, campaign_dir)
     total = len(config["layouts_run"]) * len(config["grid"]["context_tokens"]) * len(config["grid"]["chunk_tokens"])
     summary = {"measured": total - sum(map(len, left.values())), "total": total,

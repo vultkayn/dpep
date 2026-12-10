@@ -98,7 +98,7 @@ def main() -> None:
 
     rows = simulate_grid(config, simulator, arguments.simulator)
     analysis = bilinear.analyse(rows, ("model", "layout"), fit_min)
-    pairs, slices, fits = bilinear.flat_tables(analysis, ("model", "layout"), fit_min)
+    pairs, slices, fits = bilinear.flat_tables(analysis, ("model", "layout"))
     bilinear.write_csv(arguments.out / "sim_grid.csv", rows)
     bilinear.write_csv(arguments.out / "sim_pairs.csv", pairs)
     bilinear.write_csv(arguments.out / "sim_slices.csv", slices)
@@ -116,11 +116,8 @@ def main() -> None:
             for layout in layouts:
                 result = analysis[(model, layout)]
                 d, t = layout_shape(config, layout)
-                fit = result["fits"][f"pi>={fit_min}"]
-                out.append({"title": f"{layout} (d = {d}, attention TP {t})", "rows": result["rows"], "fit": fit,
-                            "note": (f"fit over π ≥ {bilinear.tokens_label(fit_min)}: R² {fit['r2']:.4f}, "
-                                     f"|rel err| median {fit['rel_err_median']:.1%}, max {fit['rel_err_max']:.1%}")
-                            if note_fit else ""})
+                out.append({"title": f"{layout} (d = {d}, attention TP {t})", "rows": result["rows"],
+                            "fit": result["headline"], "note": bilinear.headline_note(result) if note_fit else ""})
             return out
         caption = (f"Simulator, {model} law (thunderagent-replay cost-calibration, Qwen3-30B-A3B on A100, carried to "
                    f"each layout): z = CostModel.pre_barrier_latency of one chunk alone. "

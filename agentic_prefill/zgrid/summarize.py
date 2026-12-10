@@ -168,9 +168,51 @@ def parse_grid_text(text: str, config: dict) -> list[dict]:
     return rows
 
 
+def failure_cell(campaign_dir: Path, config: dict, record: dict) -> str | None:
+    """The cell in progress at a failed run: the record's, or for a record without one (written by run.py before it
+    recorded cells, which ran them in grid order), the grid's first cell that neither this engine start nor an
+    earlier one measured."""
+    if record.get("cell") or record["status"] != "failed":
+        return record.get("cell")
+    attempt = record["attempt"]
+    dirs = zgrid_run.engine_dirs(campaign_dir, record["layout"])
+    done = set().union(*(zgrid_run.run_measured(run_dir) for run_dir in dirs
+                         if int(run_dir.name.rsplit("-", 1)[1]) <= attempt))
+    spec = zgrid_run.engine_spec(config, record["layout"])
+    return next((cell["name"] for cell in zgrid_run.grid_cells(config, spec) if zgrid_run.cell_key(cell) not in done),
+                None)
+
+
+def campaign_lines(campaign_dir: Path, config: dict, rows: list[dict]) -> list[str]:
+    """The summary's end: the grid's cells not measured, by layout; each failure (failures.jsonl): its engine start,
+    status, cell, the driver's error and server.log's lines on it (run.py server_error_lines)."""
+    lines = []
+    measured = {(row["layout"], row["pi"], row["c"]) for row in rows}
+    missing = {layout: [zgrid_run.cell_name(pi, c) for pi in config["grid"]["context_tokens"]
+                        for c in config["grid"]["chunk_tokens"] if (layout, pi, c) not in measured]
+               for layout in config["layouts_run"]}
+    if any(missing.values()):
+        lines.append("not measured: " + "; ".join(f"{layout} {', '.join(names)}"
+                                                  for layout, names in missing.items() if names))
+    failures = zgrid_run.read_jsonl(campaign_dir / "failures.jsonl")
+    if failures:
+        lines.append(f"failures (failures.jsonl): {len(failures)}")
+    for record in failures:
+        run_dir = campaign_dir / Path(record["engine_dir"]).name
+        cell = failure_cell(campaign_dir, config, record)
+        lines.append(f"  {run_dir.name} {record['status']}" + (f" at {cell}" if cell else "")
+                     + f": {record['traceback'].strip().splitlines()[-1]}")
+        server_log = record.get("server_log")
+        if server_log is None:   # a record of run.py before server_error_lines
+            server_log = zgrid_run.server_error_lines(run_dir / "server.log")
+        lines += [f"    server.log: {line}" for line in server_log]
+    return lines
+
+
 def write_outputs(rows: list[dict], samples: list[dict], counts: dict, config: dict, out: Path, header: str,
-                  sim_dir: Path = SIM_DIR) -> str:
-    """The CSVs, plots and summary (module docstring) of the grid rows; returns the summary."""
+                  sim_dir: Path = SIM_DIR, end_lines: list[str] = ()) -> str:
+    """The CSVs, plots and summary (module docstring) of the grid rows, the summary closed by end_lines; returns the
+    summary."""
     fit_min = config["fit_min_context_tokens"]
     fit_name = f"pi>={fit_min}"
     sim_fits, sim_z = simulator_reference(sim_dir, fit_name)
@@ -179,7 +221,7 @@ def write_outputs(rows: list[dict], samples: list[dict], counts: dict, config: d
         row["sim_over_measured"] = row["sim_z_ms"] / row["z_ms"] if row["sim_z_ms"] else None
     layouts = sorted(dict.fromkeys(row["layout"] for row in rows), key=lambda layout: -layout_shape(config, layout)[0])
     analysis = bilinear.analyse(rows, ("layout",), fit_min)
-    pairs, slices, fits = bilinear.flat_tables(analysis, ("layout",), fit_min)
+    pairs, slices, fits = bilinear.flat_tables(analysis, ("layout",))
     out.mkdir(parents=True, exist_ok=True)
     if samples:
         bilinear.write_csv(out / "measured.csv", samples)
@@ -215,7 +257,7 @@ def write_outputs(rows: list[dict], samples: list[dict], counts: dict, config: d
                          f"range {min(ratios):.2f}-{max(ratios):.2f}"
                          + (f"; at π >= {bilinear.tokens_label(fit_min)}: median {statistics.median(long_ratios):.2f}, "
                             f"range {min(long_ratios):.2f}-{max(long_ratios):.2f}" if long_ratios else ""))
-    summary = "\n".join(lines) + "\n"
+    summary = "\n".join([*lines, *end_lines]) + "\n"
     (out / "summary.txt").write_text(summary)
 
     try:
@@ -229,37 +271,35 @@ def write_outputs(rows: list[dict], samples: list[dict], counts: dict, config: d
                    "one chunk alone in its replica's batch per forward (not a sample of a run)" if n_total
                    else "medians per cell typed back from the node (grid.txt)")
     caption = (f"Measured on the 8×A100 node, Qwen3-Coder-30B-A3B: z = the chunk replica's worker cost A_w from its "
-               f"kernel trace. {sample_note}. Dashed: the simulator's ({REFERENCE_MODEL} law) fit at the same π range.")
+               f"kernel trace. {sample_note}.")
+    dashed = f" Dashed: the simulator's ({REFERENCE_MODEL} law) bilinear fit over π ≥ {bilinear.tokens_label(fit_min)}."
 
     def panels(with_note: bool = True) -> list[dict]:
         out_panels = []
         for layout in layouts:
             result = analysis[(layout,)]
             d, t = layout_shape(config, layout)
-            fit = result["fits"][fit_name]
             reference = sim_fits.get(layout)
-            out_panels.append({"title": f"{layout} (d = {d}, attention TP {t})", "rows": result["rows"], "fit": fit,
+            out_panels.append({"title": f"{layout} (d = {d}, attention TP {t})", "rows": result["rows"],
+                               "fit": result["headline"],
                                "reference_fit": ({key: reference[key] for key in ("a", "b", "e", "f", "pi_min")}
                                                  if reference else None),
-                               "note": (f"fit over π ≥ {bilinear.tokens_label(fit_min)}: R² {fit['r2']:.4f}, |rel err| "
-                                        f"median {fit['rel_err_median']:.1%}, max {fit['rel_err_max']:.1%}")
-                               if with_note else ""})
+                               "note": bilinear.headline_note(result) if with_note else ""})
         return out_panels
 
     bilinear.plot_pairs(panels(), "c", out / "measured_dz_vs_dc.png",
                         "Pre-barrier latency shift vs chunk-size difference at fixed cached context, measured",
-                        caption=caption)
+                        caption=caption + dashed)
     bilinear.plot_pairs(panels(), "c", out / "measured_dz_vs_dc_linear.png",
                         "Pre-barrier latency shift vs chunk-size difference at fixed cached context, measured, "
-                        "linear axes", linear_axes=True, caption=caption)
+                        "linear axes", linear_axes=True, caption=caption + dashed)
     bilinear.plot_pairs(panels(), "pi", out / "measured_dz_vs_dpi.png",
                         "Pre-barrier latency shift vs cached-context difference at fixed chunk size, measured",
-                        caption=caption)
+                        caption=caption + dashed)
     if any(row.get("new_kernel_ms") is not None for row in rows):
         bilinear.plot_quadratic_share(panels(with_note=False), out / "measured_quadratic_share.png",
                                       "Share of z in the new-token (causal) attention kernel, measured",
-                                      caption=caption.replace(" Dashed: the simulator's (wave law) fit at the same π "
-                                                              "range.", ""))
+                                      caption=caption)
     return summary
 
 
@@ -288,7 +328,9 @@ def main() -> None:
     checkout = (campaign_dir / "checkout.txt").read_text().strip() if (campaign_dir / "checkout.txt").exists() else "?"
     header = (f"zgrid {config['campaign']} (checkout {checkout}): π {config['grid']['context_tokens']}, "
               f"c {config['grid']['chunk_tokens']}")
-    summary = write_outputs(grid_rows(samples), samples, counts, config, arguments.out or campaign_dir, header)
+    rows = grid_rows(samples)
+    summary = write_outputs(rows, samples, counts, config, arguments.out or campaign_dir, header,
+                            end_lines=campaign_lines(campaign_dir, config, rows))
     print(summary, end="")
 
 

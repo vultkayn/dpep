@@ -7,6 +7,7 @@ not split keeps its traces and is counted. CPU only; needs aiohttp and numpy; fr
 """
 import gzip
 import json
+import math
 import sys
 import tempfile
 import unittest
@@ -148,13 +149,33 @@ class SyntheticTraces:
         return zgrid_run.reduce_chunk_windows(run_dir, moe_layers, keep_traces)
 
 
+# What SGLang's server.log holds when a scheduler raises: each rank's traceback, then the SIGQUIT that ends the server.
+CRASH_LOG = """[2026-12-10 10:00:01 DP0 TP0 EP0] Prefill batch, #new-seq: 1, #new-token: 16, #cached-token: 256
+[2026-12-10 10:00:02 DP0 TP0 EP0] Scheduler hit an exception: Traceback (most recent call last):
+  File "/sglang/python/sglang/srt/managers/scheduler.py", line 3011, in run_scheduler_process
+    scheduler.event_loop_overlap()
+  File "/sglang/python/sglang/srt/model_executor/model_runner.py", line 2210, in forward_extend
+    return self.model.forward(
+  File "/sglang/python/sglang/srt/layers/attention/flashinfer_backend.py", line 812, in forward_extend
+    o2, s2 = prefill_wrapper_paged.forward_return_lse(
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB. GPU 1 has a total capacity of 79.25 GiB
+[2026-12-10 10:00:02 DP0 TP1 EP1] Scheduler hit an exception: Traceback (most recent call last):
+  File "/sglang/python/sglang/srt/managers/scheduler.py", line 3011, in run_scheduler_process
+    scheduler.event_loop_overlap()
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB. GPU 1 has a total capacity of 79.25 GiB
+[2026-12-10 10:00:02] Received sigquit from a child process. It usually means the child failed.
+"""
+
+
 class FakeLauncher:
     """run.py's Launcher calls on fake engines, one per start; retract_in_starts: the starts (1-based) in whose engine
-    a population decode is retracted, which fails the run in progress."""
+    a population decode is retracted, which fails the run in progress; die_on: (π, c) of an injection that crashes
+    every engine (FakeEngine.die), its server.log then CRASH_LOG's."""
 
-    def __init__(self, gate_dir: Path, retract_in_starts: tuple[int, ...] = ()):
+    def __init__(self, gate_dir: Path, retract_in_starts: tuple[int, ...] = (), die_on: tuple[int, int] | None = None):
         self.gate_dir = gate_dir
         self.retract_in_starts = retract_in_starts
+        self.die_on = die_on
         self.starts: list[tuple[str, dict]] = []
         self.readbacks = 0
 
@@ -165,6 +186,15 @@ class FakeLauncher:
         fake = FakeEngine(run_dir / engine.PLUGIN_LOGS_SUBDIR, flags["attn_dp_size"], ITERATION_S, self.gate_dir)
         if len(self.starts) in self.retract_in_starts:
             fake.retract_at_forward_ct = 40
+        server_log = run_dir / "server.log"
+        server_log.write_text("[2026-12-10 10:00:00] The server is fired up and ready to roll!\n")
+        fake.die_on_injection = self.die_on
+
+        def on_death() -> None:
+            with server_log.open("a") as log:
+                log.write(CRASH_LOG)
+
+        fake.on_death = on_death
         return e2_run.EngineHandle(fake.start(), run_dir, fake.stop, fake)
 
     def readback(self, handle, engine_config, platform_config, config, spec, cells) -> dict:
@@ -278,6 +308,55 @@ class ZgridTest(unittest.TestCase):
                    for record in zgrid_run.read_jsonl(run_dir / zgrid_run.CELLS_FILE) if record["record"] == "config"]
         self.assertEqual(sorted(configs), sorted((pi, c) for pi in (0, 64, 256, 512) for c in (8, 16, 32)))
 
+    def test_a_cell_that_crashes_the_server_is_deferred_then_left(self):
+        # Z-pi256-c16, 8th of T-D4's 12 cells in grid order, crashes every engine (the node's S-D2 smoke).
+        launcher = FakeLauncher(self.gate_dir, die_on=(256, 16))
+        outcome = self.run_campaign(launcher, layouts=["T-D4"])
+        self.assertEqual(outcome, {"measured": 11, "total": 12, "left": {"T-D4": 1}})
+        campaign_dir = self.results_dir / "test"
+        steps = zgrid_run.read_jsonl(campaign_dir / "steps.jsonl")
+        self.assertEqual([step["status"] for step in steps], ["failed", "failed"])
+        # The 7 cells before it, then in the restart the 4 after it, it last: one failed cell costs no other.
+        self.assertEqual([step["cells_measured"] for step in steps], [7, 4])
+        failures = zgrid_run.read_jsonl(campaign_dir / "failures.jsonl")
+        self.assertEqual([failure["cell"] for failure in failures], ["Z-pi256-c16"] * 2)
+        self.assertIn("ServerDisconnectedError", failures[0]["traceback"].strip().splitlines()[-1])
+        self.assertIn("torch.OutOfMemoryError: CUDA out of memory", "\n".join(failures[0]["server_log"]))
+
+        out = Path(self.directory.name) / "summary"
+        with unittest.mock.patch.object(sys, "argv", ["summarize", str(campaign_dir), "--out", str(out)]), \
+                unittest.mock.patch("builtins.print"):
+            summarize.main()
+        summary = (out / "summary.txt").read_text()
+        self.assertIn("not measured: T-D4 Z-pi256-c16", summary)
+        self.assertIn("T-D4-1 failed at Z-pi256-c16: aiohttp.client_exceptions.ServerDisconnectedError", summary)
+        self.assertIn("    server.log: torch.OutOfMemoryError: CUDA out of memory", summary)
+        # A record of the driver before it recorded cells and server lines: the same cell, from the engine starts.
+        record = {key: value for key, value in failures[1].items() if key not in ("cell", "server_log")}
+        self.assertEqual(summarize.failure_cell(campaign_dir, json.loads((campaign_dir / "plan.json").read_text())
+                                                ["config"], record), "Z-pi256-c16")
+
+        # A rerun of the campaign tries it again.
+        self.assertEqual(self.run_campaign(FakeLauncher(self.gate_dir), layouts=["T-D4"]),
+                         {"measured": 12, "total": 12, "left": {}})
+
+    def test_server_error_lines(self):
+        log = Path(self.directory.name) / "server.log"
+        self.assertEqual(zgrid_run.server_error_lines(log), [])
+        log.write_text("Traceback (most recent call last):\n  File \"x.py\", line 1, in <module>\nImportError: an "
+                       "optional import at start-up\n[2026-12-10 10:00:00] The server is fired up and ready to roll!\n"
+                       + CRASH_LOG)
+        self.assertEqual(zgrid_run.server_error_lines(log), [
+            "[2026-12-10 10:00:02 DP0 TP0 EP0] Scheduler hit an exception: Traceback (most recent call last):",
+            '  File "/sglang/python/sglang/srt/model_executor/model_runner.py", line 2210, in forward_extend',
+            '  File "/sglang/python/sglang/srt/layers/attention/flashinfer_backend.py", line 812, in forward_extend',
+            "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB. GPU 1 has a total capacity of "
+            "79.25 GiB",
+            "[2026-12-10 10:00:02] Received sigquit from a child process. It usually means the child failed.",
+            "(2 tracebacks in server.log)"])
+        log.write_text("The server is fired up and ready to roll!\n" + "".join(f"line {i}\n" for i in range(9)))
+        self.assertEqual(zgrid_run.server_error_lines(log)[1:], ["line 6", "line 7", "line 8"])
+
     def test_a_window_that_does_not_split_keeps_its_traces(self):
         broken = "Z-pi64-c8-c0-r0-a0"
         launcher = FakeLauncher(self.gate_dir)
@@ -313,6 +392,28 @@ class ZgridTest(unittest.TestCase):
         pairs = bilinear.pair_rows(rows, "c")
         self.assertEqual(len(pairs), 9)
         self.assertEqual(bilinear.tokens_label(131072), "128K")
+
+        # The smoke's grid, a cell left: π >= 8K holds 3 cells, fewer than the 4 coefficients, so the headline fit
+        # takes every π; with 3 cells in all, no fit, and the summary and plots still come out.
+        def smoke_rows(cells):
+            return [{"layout": "S-D2", "pi": pi, "c": c, "z_ms": 1 + 0.01 * c + 1e-4 * pi + 2e-5 * c * pi,
+                     "new_kernel_ms": None} for pi, c in cells]
+        smoke = [(pi, c) for pi in (0, 32768, 131072) for c in (256, 4096)][:-1]
+        result = bilinear.analyse(smoke_rows(smoke), ("layout",), 8192)[("S-D2",)]
+        self.assertEqual((result["headline_min"], result["headline"]["n"]), (0, 5))
+        self.assertIn("pi>=0+c2", result["fits"])
+        lines = bilinear.summary_lines(result, 8192)
+        self.assertIn("bilinear fit over π >= 0 (5 cells; π >= 8K holds 3, fewer than its 4 coefficients)", lines[0])
+        sparse = bilinear.analyse(smoke_rows(smoke[2:]), ("layout",), 8192)[("S-D2",)]
+        self.assertIsNone(sparse["headline"])
+        self.assertTrue(math.isnan(sparse["rows"][0]["z_bilinear_ms"]))
+        self.assertEqual(bilinear.summary_lines(sparse, 8192)[0], "  bilinear fit: 3 cells, fewer than its 4 coefficients")
+        pairs_rows, _, _ = bilinear.flat_tables({("S-D2",): sparse}, ("layout",))
+        self.assertTrue(all(math.isnan(pair["dz_bilinear"]) for pair in pairs_rows))
+        out = Path(self.directory.name)
+        bilinear.plot_pairs([{"title": "S-D2", "rows": sparse["rows"], "fit": None,
+                              "note": bilinear.headline_note(sparse)}], "c", out / "sparse.png", "sparse")
+        self.assertTrue((out / "sparse.png").exists())
 
 
 if __name__ == "__main__":

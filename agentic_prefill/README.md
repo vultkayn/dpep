@@ -289,7 +289,13 @@ wave law, current, and the pairs law, the pod's), carried by `for_deployment`. I
 | `bash agentic_prefill/native/zgrid_stop.sh` | stops the driver and its server |
 | `bash agentic_prefill/native/zgrid_summarize.sh full` | the CSVs, the plots, `summary.txt`, `grid.txt` |
 
-Type back `summary.txt`, from `zgrid` to the last layout's `simulator ... / measured z` line. The plots and CSVs
+A failed run restarts its layout's engine for the cells left, up to 3 failed runs per layout. The cell in progress
+then runs last, and after a second failure it is left for a rerun of the campaign, so a cell that crashes the server
+costs no other cell. The driver's log prints each failure's cell and server.log's lines on it.
+
+Type back the whole `summary.txt`. After the layouts it lists the cells not measured and each failure: its engine
+start, its cell, the driver's error and server.log's lines on it (the first traceback, the out-of-memory, CUDA, NCCL
+or watchdog lines). The plots and CSVs
 stay on the node, in `$IV_DATA/native/results/zgrid/<campaign>/`: `measured_dz_vs_dc.png` is the asked view, with
 the simulator's iso lines dashed. To redraw them on the dev box, paste back `grid.txt` (the medians, 3 lines per π
 and layout) and run `python -m agentic_prefill.zgrid.summarize --from-grid grid.txt --out <dir>`. The plots need
@@ -299,7 +305,9 @@ the same.
 What a cell measures (`zgrid/run.py`'s docstring):
 - **Engine.** One engine per layout: E2's flags, separate batching (SGLang's default), and a per-replica chunk budget
   of 4096, so every injection is one chunk. Every c of the grid is a prefill CUDA-graph capture size, so the chunk's
-  rank runs no pad rows.
+  rank runs no pad rows. S-D2 runs at `--mem-fraction-static 0.5` (`zgrid.yaml`
+  `engine.mem_fraction_static_by_engine`). SGLang's own value reserves activations by the global chunk flag, d x 4096,
+  which leaves the least at S-D2, where the smoke's largest cell crashed the server.
 - **Cells.** P2's cells driver (`client/inject.py` `run_cells`) runs one cell per (π, c): E2's decode population on
   every replica but replica 0, then profiled injections on replica 0 (a mock prefix of π tokens, c new ones). Replica
   0 holds nothing else, so the chunk is alone in its batch (P2's I-split); the other replicas keep the forwards

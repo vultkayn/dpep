@@ -49,6 +49,7 @@ class FakeRequest:
     first_forward_ct: int = 0    # not run before this forward
     retractions: int = 0
     output_events: asyncio.Queue = field(default_factory=asyncio.Queue)  # each output token, then None at the end
+    transport: asyncio.Transport | None = None   # its /generate connection's
 
 
 class FakeEngine:
@@ -75,6 +76,9 @@ class FakeEngine:
         self.late_releases = 0               # the next injections pinned to the last rank run
         self.late_release_forwards = 1       # this many forwards after the others of their gate
         self.retract_at_forward_ct: int | None = None   # retract the first decoding population request there
+        self.die_on_injection: tuple[int, int] | None = None   # (mock prefix, new tokens): its arrival crashes it (die)
+        self.on_death = None                 # called as it dies, e.g. to write the server log's traceback
+        self.dead = False
 
     def start(self) -> str:
         """Serve in a new thread; returns the server URL."""
@@ -116,7 +120,15 @@ class FakeEngine:
                 return web.Response(status=403, text="Forbidden")
             return await handler(http_request)
 
-        app = web.Application(middlewares=[admin_only])
+        @web.middleware
+        async def crashed(http_request: web.Request, handler):
+            # After die, as a crashed server: the connection closed without a response.
+            if self.dead:
+                http_request.transport.close()
+                return web.Response(status=503)   # never sent
+            return await handler(http_request)
+
+        app = web.Application(middlewares=[crashed, admin_only])
         app.add_routes([web.post("/generate", self.generate), web.post("/abort_request", self.abort_request),
                         web.post("/flush_cache", self.flush_cache), web.post("/start_profile", self.start_profile),
                         web.post("/stop_profile", self.stop_profile)])
@@ -138,6 +150,18 @@ class FakeEngine:
                 "prompt_tokens": len(request.body["input_ids"]), "completion_tokens": request.output_tokens,
                 "cached_tokens": prefix_tokens, "dp_rank": request.rank, "num_retractions": request.retractions}
 
+    def die(self) -> None:
+        """Crash as SGLang does when a scheduler raises: no forward any more, every connection closed without a
+        response (the client's aiohttp ServerDisconnectedError), every later request too (start_site's crashed)."""
+        self.dead = True
+        self.iteration_task.cancel()
+        if self.on_death:
+            self.on_death()
+        for request in list(self.requests):
+            if request.transport is not None:
+                request.transport.close()
+            self.end(request, {"type": "abort", "message": "server crashed"})
+
     def end(self, request: FakeRequest, finish_reason: dict) -> None:
         request.finish_reason = finish_reason
         self.requests.remove(request)
@@ -149,8 +173,13 @@ class FakeEngine:
         rank = body["routed_dp_rank"]
         if rank is None:
             rank, self.next_unpinned_rank = self.next_unpinned_rank, (self.next_unpinned_rank + 1) % self.n_ranks
-        request = FakeRequest(body, rank)
+        request = FakeRequest(body, rank, transport=http_request.transport)
         prefix_tokens = body["kv_hints"]["actions"][0]["payload"]["prefix_tokens"]
+        if body["sampling_params"]["max_new_tokens"] == 1 \
+                and (prefix_tokens, len(body["input_ids"]) - prefix_tokens) == self.die_on_injection:
+            self.die()
+            http_request.transport.close()
+            return web.Response(status=503)   # never sent
         if prefix_tokens:
             self.write_plugin_record(f"mock_prefix/rank{rank}.jsonl", {"record": "hooks", "rank": rank, "targets": []},
                                      {"record": "mock_prefix", "rid": body["rid"], "prefix_tokens": prefix_tokens})

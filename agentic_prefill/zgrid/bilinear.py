@@ -126,39 +126,66 @@ def median_rows(samples: list[dict], keys: tuple[str, ...], values: tuple[str, .
 FIT_RANGES = (0, 8192, 32768)   # π >= each: the fits beside the headline range (zgrid.yaml fit_min_context_tokens)
 
 
+BILINEAR_COEFFICIENTS = 4   # a, b, e, f
+
+
+def fit_rows(rows: list[dict], pi_min: int) -> int:
+    """How many of rows fit_bilinear would use over π >= pi_min."""
+    return sum(row["pi"] >= pi_min and row["z_ms"] > 0 for row in rows)
+
+
+def headline_range(rows: list[dict], fit_min: int) -> int | None:
+    """The π range of a group's headline fit: π >= fit_min while it holds a cell per coefficient, else every π (a
+    sparse grid: the smoke's, or one with cells left), else None: too few cells for any fit."""
+    return next((pi_min for pi_min in (fit_min, 0) if fit_rows(rows, pi_min) >= BILINEAR_COEFFICIENTS), None)
+
+
 def analyse(rows: list[dict], group_keys: tuple[str, ...], fit_min: int) -> dict:
-    """The views above for each group of rows (by group_keys): {group: {rows, fits, slices, pairs}}; fits by π range
-    ("pi>=N", FIT_RANGES and fit_min) and "pi>=<fit_min>+c2", the headline range with a c² term. Sets each row's
-    z_bilinear_ms and bilinear_rel_err (the headline fit's) and quadratic_share."""
+    """The views above for each group of rows (by group_keys): {group: {rows, fits, headline, headline_min, slices,
+    pairs}}. headline_min: headline_range's; headline: its fit, None without one. fits by π range ("pi>=N": the
+    headline's, and FIT_RANGES' and fit_min's with twice the coefficients in cells) and "pi>=<headline_min>+c2", the
+    headline range with a c² term, given a cell per coefficient. Sets each row's z_bilinear_ms and bilinear_rel_err
+    (the headline fit's, NaN without one) and quadratic_share."""
     groups = {}
     for row in rows:
         groups.setdefault(tuple(row[key] for key in group_keys), []).append(row)
     analysis = {}
     for group, members in groups.items():
-        fits = {f"pi>={pi_min}": fit_bilinear(members, pi_min) for pi_min in sorted({*FIT_RANGES, fit_min})
-                if pi_min == fit_min or sum(row["pi"] >= pi_min for row in members) >= 2 * 4}
-        fits[f"pi>={fit_min}+c2"] = fit_bilinear(members, fit_min, quadratic=True)
-        headline = fits[f"pi>={fit_min}"]
+        headline_min = headline_range(members, fit_min)
+        fits = {f"pi>={pi_min}": fit_bilinear(members, pi_min) for pi_min in sorted({*FIT_RANGES, fit_min, 0})
+                if pi_min == headline_min or fit_rows(members, pi_min) >= 2 * BILINEAR_COEFFICIENTS}
+        if headline_min is not None and fit_rows(members, headline_min) > BILINEAR_COEFFICIENTS:
+            fits[f"pi>={headline_min}+c2"] = fit_bilinear(members, headline_min, quadratic=True)
+        headline = fits[f"pi>={headline_min}"] if headline_min is not None else None
         for row in members:
-            row["z_bilinear_ms"] = bilinear_z(headline, row["c"], row["pi"])
-            row["bilinear_rel_err"] = (row["z_bilinear_ms"] - row["z_ms"]) / row["z_ms"]
+            row["z_bilinear_ms"] = bilinear_z(headline, row["c"], row["pi"]) if headline else math.nan
+            row["bilinear_rel_err"] = (row["z_bilinear_ms"] - row["z_ms"]) / row["z_ms"] if row["z_ms"] else math.nan
             row["quadratic_share"] = quadratic_share(row)
-        analysis[group] = {"rows": members, "fits": fits,
+        analysis[group] = {"rows": members, "fits": fits, "headline": headline, "headline_min": headline_min,
                            "slices": {along: slice_fits(members, along) for along in ALONG},
                            "pairs": {along: pair_rows(members, along) for along in ALONG}}
     return analysis
 
 
-def flat_tables(analysis: dict, group_keys: tuple[str, ...], fit_min: int) -> tuple[list, list, list]:
+def headline_note(result: dict) -> str:
+    """A panel's note on its headline fit."""
+    fit = result["headline"]
+    if fit is None:
+        return f"{len(result['rows'])} cells: too few for a bilinear fit"
+    return (f"fit over π ≥ {tokens_label(result['headline_min'])}: R² {fit['r2']:.4f}, |rel err| median "
+            f"{fit['rel_err_median']:.1%}, max {fit['rel_err_max']:.1%}")
+
+
+def flat_tables(analysis: dict, group_keys: tuple[str, ...]) -> tuple[list, list, list]:
     """The pairs, slices and fits of analyse's result as CSV rows, each led by its group's keys. A pair carries
-    dz_bilinear, the headline fit's slope x dx, and its deviation from it."""
+    dz_bilinear, the headline fit's slope x dx (NaN without a fit), and its deviation from it."""
     pairs, slices, fits = [], [], []
     for group, result in analysis.items():
         labels = dict(zip(group_keys, group))
-        headline = result["fits"][f"pi>={fit_min}"]
+        headline = result["headline"]
         for along, members in result["pairs"].items():
             for pair in members:
-                predicted = bilinear_slope(headline, along, pair["fixed"]) * pair["dx"]
+                predicted = bilinear_slope(headline, along, pair["fixed"]) * pair["dx"] if headline else math.nan
                 pairs.append({**labels, **pair, "dz_bilinear": predicted,
                               "deviation": (pair["dz"] - predicted) / predicted if predicted > 0 else math.nan})
         for along, by_fixed in result["slices"].items():
@@ -191,17 +218,30 @@ def summary_lines(result: dict, fit_min: int) -> list[str]:
     """A group's summary: the headline bilinear fit; z linear in c at each π >= fit_min and in π at each c (the
     slices' worst R², the pairs' deviation from proportional, median and max); the new-token kernel's share of z;
     ∂z/∂c by π (each slice's slope)."""
-    fit = result["fits"][f"pi>={fit_min}"]
+    fit, headline_min = result["headline"], result["headline_min"]
     label = tokens_label(fit_min)
+    if fit is None:
+        lines = [f"  bilinear fit: {len(result['rows'])} cells, fewer than its {BILINEAR_COEFFICIENTS} coefficients"]
+    else:
+        shortfall = ("" if headline_min == fit_min else f"; π >= {label} holds {fit_rows(result['rows'], fit_min)}, "
+                     f"fewer than its {BILINEAR_COEFFICIENTS} coefficients")
+        lines = [f"  bilinear fit over π >= {tokens_label(headline_min)} ({fit['n']} cells{shortfall}): "
+                 f"z = {fit['a']:.4g} + {fit['b']:.4g} c + {fit['e']:.4g} π + {fit['f']:.4g} cπ ms; R² {fit['r2']:.4f}, "
+                 f"|rel err| median {fit['rel_err_median']:.1%}, max {fit['rel_err_max']:.1%}"]
     along_c = [s for pi, s in result["slices"]["c"].items() if pi >= fit_min]
     along_pi = list(result["slices"]["pi"].values())
     dev_c, dev_pi = pair_deviations(result, "c", fit_min), pair_deviations(result, "pi")
-    lines = [f"  bilinear fit over π >= {label} ({fit['n']} cells): z = {fit['a']:.4g} + {fit['b']:.4g} c "
-             f"+ {fit['e']:.4g} π + {fit['f']:.4g} cπ ms; R² {fit['r2']:.4f}, |rel err| median "
-             f"{fit['rel_err_median']:.1%}, max {fit['rel_err_max']:.1%}",
-             f"  linear in c at each π >= {label}: R² >= {min(s['r2'] for s in along_c):.4f}, pairs off proportional "
-             f"median {statistics.median(dev_c):.1%}, max {max(dev_c):.1%}; in π at each c: R² >= "
-             f"{min(s['r2'] for s in along_pi):.4f}, median {statistics.median(dev_pi):.1%}, max {max(dev_pi):.1%}"]
+
+    def linearity(slices: list[dict], deviations: list[float], pairs_label: str) -> str:
+        if not slices:
+            return "no slice of 2 cells"
+        text = f"R² >= {min(s['r2'] for s in slices):.4f}"
+        if deviations:
+            text += f", {pairs_label}median {statistics.median(deviations):.1%}, max {max(deviations):.1%}"
+        return text
+
+    lines.append(f"  linear in c at each π >= {label}: {linearity(along_c, dev_c, 'pairs off proportional ')}; "
+                 f"in π at each c: {linearity(along_pi, dev_pi, '')}")
     shares = [(row["quadratic_share"], row) for row in result["rows"]
               if row["pi"] >= fit_min and not math.isnan(row.get("quadratic_share", math.nan))]
     if shares:
