@@ -220,6 +220,13 @@ def capacity_tokens(config: dict, engine: EngineSpec, runs: list[RunSpec]) -> in
             + injection["cached_tokens"] + injection["new_tokens"] + 1 + 1)
 
 
+def mem_fraction_static(config: dict, engine: EngineSpec) -> float | None:
+    """The engine's --mem-fraction-static: e2.yaml's engine.mem_fraction_static_by_engine for it, else
+    engine.mem_fraction_static; None leaves SGLang's own."""
+    by_engine = config["engine"].get("mem_fraction_static_by_engine") or {}
+    return by_engine.get(engine.name, config["engine"]["mem_fraction_static"])
+
+
 def estimate_s(config: dict, result: Plan) -> dict[str, float]:
     """Seconds per engine: its start, then each run's forwards at estimates.iteration_s plus run_overhead_s."""
     estimates = config["estimates"]
@@ -248,7 +255,9 @@ def describe(result: Plan) -> str:
         lines.append(f"{engine.name}: (d, t, e) = ({engine.attn_dp_size}, {engine.attn_tp_size}, {engine.ep_size}), "
                      f"B_r = {engine.decodes_per_replica}, chunk budget {engine.chunk_budget_per_replica}/replica "
                      f"(--chunked-prefill-size {engine.load_flags()['chunked_prefill_size']}), "
-                     f"KV need {capacity_tokens(config, engine, runs):,} tokens/replica, ~{seconds[engine.name] / 60:.0f} min")
+                     f"KV need {capacity_tokens(config, engine, runs):,} tokens/replica"
+                     + (f" (mem_fraction_static {fraction})" if (fraction := mem_fraction_static(config, engine))
+                        is not None else "") + f", ~{seconds[engine.name] / 60:.0f} min")
         for interval in sorted({run.interval for run in measured}):
             sample = next(run for run in measured if run.interval == interval)
             lines.append(f"    M = {interval:>3}: n = {sample.chunks_per_prefill} chunks/prefill, "

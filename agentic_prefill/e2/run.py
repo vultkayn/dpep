@@ -94,8 +94,9 @@ class EngineRunState:
 
 def engine_configs(config: dict, spec: e2_plan.EngineSpec, node: dict) -> tuple[dict, dict]:
     """configs/engine.yaml with the model, e2.yaml's server flags, the layout's and the load's (one load per engine,
-    named as the engine, without a pinned KV pool), and a platform config for client/engine.py and
-    client/preflight.py: the node's tuned-MoE directory, no flag overrides. node: node.yaml's keys, and optionally
+    named as the engine, without a pinned KV pool, with its mem_fraction_static if e2.yaml sets one: plan.py
+    mem_fraction_static), and a platform config for client/engine.py and client/preflight.py: the node's tuned-MoE
+    directory, no flag overrides. node: node.yaml's keys, and optionally
     sglang_version, the SGLang version the readback requires in place of engine.yaml's (the image's): the native
     environment's build of another SGLang."""
     engine_config = yaml.safe_load((REPOSITORY / "configs" / "engine.yaml").read_text())
@@ -105,8 +106,8 @@ def engine_configs(config: dict, spec: e2_plan.EngineSpec, node: dict) -> tuple[
                                      "tp_size": spec.tp_size, "attn_dp_size": spec.attn_dp_size,
                                      "ep_size": spec.ep_size}
     load = {**spec.load_flags(), "pin_kv_pool": False}
-    if config["engine"]["mem_fraction_static"] is not None:
-        load["mem_fraction_static"] = config["engine"]["mem_fraction_static"]
+    if (fraction := e2_plan.mem_fraction_static(config, spec)) is not None:
+        load["mem_fraction_static"] = fraction
     engine_config["loads"] = {spec.name: load}
     platform_config = {"name": node["name"], "server_flags": {}, "moe_config_dir": node["moe_config_dir"],
                        "kv_pool_tokens": None, "mem_fraction_static": None}
@@ -144,8 +145,9 @@ def readback_sglang(handle: EngineHandle, engine_config: dict, platform_config: 
     failures = [failure for failure in failures if failure not in warnings]
     need = e2_plan.capacity_tokens(config, spec, runs)
     capacities = [state["memory_usage"]["token_capacity"] for state in server_info["internal_states"]]
-    failures += [f"rank {rank}: KV pool {capacity:,} tokens < {need:,} needed: set engine.mem_fraction_static"
-                 for rank, capacity in enumerate(capacities) if capacity < need]
+    failures += [f"rank {rank}: KV pool {capacity:,} tokens < {need:,} needed at mem_fraction_static "
+                 f"{server_info.get('mem_fraction_static')}: raise e2.yaml engine.mem_fraction_static_by_engine "
+                 f"{spec.name}" for rank, capacity in enumerate(capacities) if capacity < need]
     report = {"failures": failures, "warnings": warnings, "kv_need_tokens": need, "kv_capacity_tokens": capacities,
               "server_info": server_info}
     (handle.run_dir / "readback.json").write_text(json.dumps(report, indent=1, default=str))

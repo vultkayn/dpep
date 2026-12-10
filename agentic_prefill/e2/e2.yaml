@@ -78,6 +78,16 @@ engine:                  # over configs/engine.yaml (its image, plugins, server_
     max_running_requests: 512   # global: 512 / d per replica, above every B_r + its injections
   mem_fraction_static: null     # SGLang's own if null; run.py fails at the readback if a replica's KV pool cannot hold
                                 # its population, the shared context and one injection (plan.py capacity_tokens)
+  mem_fraction_static_by_engine:  # over mem_fraction_static, per engine (plan.py's names). SGLang's own reserves 1.5 MB
+                                # per token of the global --chunked-prefill-size for activations, before it divides
+                                # the flag by d (f434170b9 arg_groups/pipeline.py:255 runs memory_hook.py:339-344
+                                # before :316, parallel_hook.py:395): at S-D8 c = 4096, 8 x 4,104 tokens, ~48 GB per
+                                # GPU, which left a KV pool of 190,731 tokens per replica for a need of 204,002 (node,
+                                # 2026-12-10). A replica's forward holds 4,104 tokens (32,832 in the MoE's gather):
+                                # 0.5 leaves ~40 GB of the A100's 80 to activations (S-D4 c = 4096 ran with ~27 GB)
+                                # and ~320K KV tokens per replica (estimates: +0.15 at ~0.87M tokens per unit)
+    S-D8-mixed-c4096: 0.5
+    S-D8-separate-c4096: 0.5    # same global flag (8 x 4,096); E3's batching
   require_tuned_moe: false      # true: fail the readback without node/04_tune_moe.sh's config (else a warning)
 
 estimates:               # plan.py's time estimate only (estimates, not measurements)

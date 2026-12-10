@@ -108,6 +108,23 @@ class E2PlanTest(unittest.TestCase):
         self.assertEqual([run.name for run in smoke.runs["S-D4-mixed-c512"]],
                          ["warmup-aligned", "warmup-staggered", "M32-aligned-r0", "M32-staggered-r0"])
 
+    def test_only_s_d8_at_c_4096_sets_its_mem_fraction_static(self):
+        # SGLang's own reserves activations for the global chunk flag, 8 x 4,104 tokens at S-D8 c = 4096: a KV pool
+        # of 190,731 tokens per replica on the node (2026-12-10), below this need.
+        full = e2_plan.plan(e2_plan.read_config(), "full")
+        with tempfile.TemporaryDirectory() as directory:
+            for spec in full.engines:
+                engine_config, platform_config = e2_run.engine_configs(full.config, spec, NODE)
+                command, _ = engine.build_server_command(engine_config, platform_config, spec.name, Path(directory))
+                expected = ["--mem-fraction-static", "0.5"] if spec.name == "S-D8-mixed-c4096" else []
+                flag = command.index("--mem-fraction-static") if "--mem-fraction-static" in command else None
+                self.assertEqual(command[flag:flag + 2] if flag is not None else [], expected, spec.name)
+                self.assertNotIn("--max-total-tokens", command)
+        s_d8 = next(spec for spec in full.engines if spec.name == "S-D8-mixed-c4096")
+        self.assertEqual(e2_plan.capacity_tokens(full.config, s_d8, full.runs[s_d8.name]), 204_002)
+        self.assertIn("S-D8-mixed-c4096: (d, t, e) = (8, 1, 8)", e2_plan.describe(full))
+        self.assertIn("(mem_fraction_static 0.5)", e2_plan.describe(full))
+
     def test_the_native_build_replaces_the_images_sglang_version(self):
         spec = e2_plan.plan(e2_plan.read_config(), "smoke").engines[0]
         image_version = yaml.safe_load((e2_run.REPOSITORY / "configs" / "engine.yaml").read_text())["sglang_version"]
