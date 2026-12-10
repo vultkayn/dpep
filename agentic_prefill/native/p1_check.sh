@@ -260,7 +260,8 @@ main_run() {   # the driver: every arm, then the summary
         else rm -f "$GSM8K_DATA.part"
              echo "   not downloaded: gsm8k skipped (IV_GSM8K=<a copy of that test.jsonl> to run it)"; fi
     fi
-    ls "$IV_MOE_CONFIGS"/configs/*/*.json "$IV_MOE_CONFIGS"/configs/*.json > /dev/null 2>&1 \
+    # Each pattern alone: one ls of both fails whenever either matches nothing (the config is in configs/triton_<v>/).
+    compgen -G "$IV_MOE_CONFIGS/configs/*/*.json" > /dev/null || compgen -G "$IV_MOE_CONFIGS/configs/*.json" > /dev/null \
         || echo "== warning: no tuned MoE config in $IV_MOE_CONFIGS (04_tune_moe.sh); the MoE runs on SGLang's default"
     for arm in "$@"; do run_arm "$arm"; done
     echo "== all arms ran $(date +%T)"
