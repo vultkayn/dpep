@@ -340,9 +340,24 @@ class ZgridTest(unittest.TestCase):
         self.assertEqual(summarize.failure_cell(campaign_dir, json.loads((campaign_dir / "plan.json").read_text())
                                                 ["config"], record), "Z-pi256-c16")
 
-        # A rerun of the campaign tries it again.
+        # A rerun of the campaign tries it again; the summary then folds the failures, resolved, in one line.
         self.assertEqual(self.run_campaign(FakeLauncher(self.gate_dir), layouts=["T-D4"]),
                          {"measured": 12, "total": 12, "left": {}})
+        with unittest.mock.patch.object(sys, "argv", ["summarize", str(campaign_dir), "--out", str(out)]), \
+                unittest.mock.patch("builtins.print"):
+            summarize.main()
+        summary = (out / "summary.txt").read_text()
+        self.assertIn("failures (failures.jsonl): 2, 2 resolved since\n"
+                      "  T-D4 attempts 1, 2 failed at Z-pi256-c16: resolved, the cell measured since\n", summary)
+        self.assertNotIn("not measured", summary)
+        self.assertNotIn("server.log:", summary)
+
+        # Cells not measured: named up to summarize.NOT_MEASURED_NAMES per layout, else counted.
+        config = zgrid_run.campaign_config(self.config, "test")
+        rows = [{"layout": "T-D4", "pi": pi, "c": c} for pi in (0, 64, 256, 512) for c in (8, 16, 32)][:-2]
+        rows += [{"layout": "T-D2", "pi": 0, "c": c} for c in (8, 16, 32)]
+        self.assertEqual(summarize.campaign_lines(Path(self.directory.name), config, rows),
+                         ["not measured: T-D4 Z-pi512-c16, Z-pi512-c32; T-D2 9 of 12 cells"])
 
     def test_server_error_lines(self):
         log = Path(self.directory.name) / "server.log"

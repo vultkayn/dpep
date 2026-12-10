@@ -183,23 +183,59 @@ def failure_cell(campaign_dir: Path, config: dict, record: dict) -> str | None:
                 None)
 
 
+NOT_MEASURED_NAMES = 6   # campaign_lines names a layout's cells not measured up to this many, else counts them
+
+
+def failure_resolved(campaign_dir: Path, record: dict, cell: str | None, measured_now: set) -> bool:
+    """Whether a failure no longer stands: its cell has been measured since (measured_now: (layout, π, c) of the
+    measured cells), or, for a failure at no cell (an engine start, a readback), a later engine start of its layout
+    measured cells."""
+    if cell is not None:
+        pi, c = cell_grid_key(cell)
+        return pi is not None and (record["layout"], pi, c) in measured_now
+    later = [run_dir for run_dir in zgrid_run.engine_dirs(campaign_dir, record["layout"])
+             if int(run_dir.name.rsplit("-", 1)[1]) > record["attempt"]]
+    return any(zgrid_run.run_measured(run_dir) for run_dir in later)
+
+
+def cell_grid_key(name: str) -> tuple[int | None, int | None]:
+    """(π, c) of a cell named by zgrid_run.cell_name, (None, None) for another name."""
+    match = re.fullmatch(r"Z-pi(\d+)-c(\d+)", name)
+    return (int(match[1]), int(match[2])) if match else (None, None)
+
+
 def campaign_lines(campaign_dir: Path, config: dict, rows: list[dict]) -> list[str]:
-    """The summary's end: the grid's cells not measured, by layout; each failure (failures.jsonl): its engine start,
-    status, cell, the driver's error and server.log's lines on it (run.py server_error_lines)."""
+    """The summary's end: the grid's cells not measured, by layout (named up to NOT_MEASURED_NAMES, else counted);
+    the failures (failures.jsonl, the campaign's whole history): those resolved since (failure_resolved), one line per
+    layout, status and cell; each standing one with its engine start, status, cell, the driver's error and
+    server.log's lines on it (run.py server_error_lines)."""
     lines = []
     measured = {(row["layout"], row["pi"], row["c"]) for row in rows}
-    missing = {layout: [zgrid_run.cell_name(pi, c) for pi in config["grid"]["context_tokens"]
-                        for c in config["grid"]["chunk_tokens"] if (layout, pi, c) not in measured]
+    grid = [(pi, c) for pi in config["grid"]["context_tokens"] for c in config["grid"]["chunk_tokens"]]
+    missing = {layout: [zgrid_run.cell_name(pi, c) for pi, c in grid if (layout, pi, c) not in measured]
                for layout in config["layouts_run"]}
     if any(missing.values()):
-        lines.append("not measured: " + "; ".join(f"{layout} {', '.join(names)}"
-                                                  for layout, names in missing.items() if names))
+        lines.append("not measured: " + "; ".join(
+            f"{layout} {', '.join(names)}" if len(names) <= NOT_MEASURED_NAMES
+            else f"{layout} {len(names)} of {len(grid)} cells"
+            for layout, names in missing.items() if names))
     failures = zgrid_run.read_jsonl(campaign_dir / "failures.jsonl")
-    if failures:
-        lines.append(f"failures (failures.jsonl): {len(failures)}")
+    standing, resolved = [], {}
     for record in failures:
-        run_dir = campaign_dir / Path(record["engine_dir"]).name
         cell = failure_cell(campaign_dir, config, record)
+        if failure_resolved(campaign_dir, record, cell, measured):
+            resolved.setdefault((record["layout"], record["status"], cell), []).append(record["attempt"])
+        else:
+            standing.append((record, cell))
+    if failures:
+        lines.append(f"failures (failures.jsonl): {len(failures)}"
+                     + (f", {len(failures) - len(standing)} resolved since" if resolved else ""))
+    for (layout, status, cell), attempts in resolved.items():
+        lines.append(f"  {layout} attempt{'s' * (len(attempts) > 1)} {', '.join(map(str, attempts))} {status}"
+                     + (f" at {cell}: resolved, the cell measured since" if cell
+                        else ": resolved, a later engine start measured cells"))
+    for record, cell in standing:
+        run_dir = campaign_dir / Path(record["engine_dir"]).name
         lines.append(f"  {run_dir.name} {record['status']}" + (f" at {cell}" if cell else "")
                      + f": {record['traceback'].strip().splitlines()[-1]}")
         server_log = record.get("server_log")
