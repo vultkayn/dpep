@@ -233,3 +233,88 @@ Every engine takes `configs/engine.yaml`'s image, plugins, environment and serve
 
 Tests: `python -m unittest discover -s tests` (the driver against `tests/fake_engine.py`, a CPU stand-in for the
 server and its step log, in `tests/test_agentic_e2.py`).
+
+## Z-grid: is the pre-barrier latency bilinear in (context, chunk)?
+
+The pre-barrier latency z of a chunk of c new tokens after π cached ones is a worker's own time before the
+iteration's barrier (the MoE dispatch): its attention and its per-token work. The question: at long enough π, is
+z = a + b c + e π + f c π, the causal attention's c² term marginal? Then a shift δz between two chunks at one π is
+proportional to their δc (slope b + f π), and between two contexts at one c proportional to δπ (slope e + f c).
+`zgrid/` answers it on one grid (`zgrid/zgrid.yaml`: π ∈ {0, 2K, 4K, 8K, 16K, 32K, 64K, 128K} × 14 chunk sizes from
+64 to 4096), from the simulator's cost model and on the node, with the same CSVs and plots. The asked view is
+|z₁ − z₂| (x) against |c₁ − c₂| (y), every pair of chunks at one π, with the iso-π lines of the bilinear fit (log axes,
+where those lines are parallel; `*_linear.png` on linear axes). The dual view is |π₁ − π₂| with iso-c lines, and a
+third shows the causal kernel's share of z. `zgrid/bilinear.py` holds the analysis: pairs, slices, fits and plots.
+
+### From the simulator
+
+`python -m agentic_prefill.zgrid.simulate` (dev box: numpy, matplotlib, `~/thunderagent-replay`; ~5 s) evaluates
+`CostModel.pre_barrier_latency([(c, π)], [])`, one chunk alone in its batch, at each layout with both A100 fits (the
+wave law, current, and the pairs law, the pod's), carried by `for_deployment`. It writes `zgrid/sim/`: `sim_grid.csv`
+(z and its parts: the cached-prefix kernel, the new-token causal kernel, γ c, the attention-TP collectives),
+`sim_pairs.csv`, `sim_slices.csv`, `sim_fits.csv`, `summary.txt` and the plots `sim_<law>_*.png`. Fit over π ≥ 8K
+(thunderagent-replay bf35c0e, whose cost model is main's):
+
+| Law, layout | bilinear fit: R², \|rel err\| median / max | δz vs δc at one π ≥ 8K, off proportional: median / max | δz vs δπ at one c: median / max | causal kernel / z, max at π ≥ 8K / ≥ 32K |
+|---|---|---|---|---|
+| wave, S-D8 | 0.982, 6.0 % / 38.5 % | 8.8 % / 530 % | 0.1 % / 174 % | 16.8 % / 5.9 % |
+| wave, S-D4 | 0.971, 5.4 % / 37.6 % | 10.7 % / 1105 % | 0.2 % / 426 % | 15.1 % / 6.7 % |
+| wave, S-D2 | 0.969, 3.7 % / 30.3 % | 12.7 % / 237 % | 0.4 % / 426 % | 13.5 % / 9.3 % |
+| pairs, S-D8 | 0.9994, 1.2 % / 13.3 % | 3.0 % / 18.4 % | 0 / 0 (exact) | 20.1 % / 7.6 % |
+| pairs, S-D4 | 0.9995, 1.1 % / 11.4 % | 2.9 % / 16.8 % | 0 / 0 | 18.2 % / 7.4 % |
+| pairs, S-D2 | 0.9995, 1.0 % / 9.3 % | 2.7 % / 14.3 % | 0 / 0 | 15.4 % / 6.8 % |
+
+- **Claim 2, δz ∝ δπ at one c, holds.** It is exact in the pairs law. In the wave law it holds to a median of 0.1-0.4 %;
+  its maxima are pairs of small c next to π = 0, where FlashInfer's KV split changes.
+- **The causal (quadratic) term is marginal at long context in both laws.** From π = 32K it is at most 6-9 % of z (c =
+  4096), and it falls as c/π: in the pairs law it is α c / 2β π = 0.74 c / π of the cached-prefix attention.
+- **Claim 1, δz ∝ δc at one π, holds in the pairs law** to within that term. **The wave law adds a staircase that does
+  not fade with π.** Each wave of the prefix kernel's CTAs (108 SMs) walks the whole prefix, so z steps up by a whole
+  walk where the chunk's CTAs open a wave, and stays flat between steps. At t = 1, π = 128K: z = 223 ms at c = 384-432,
+  442-447 ms from 448 to 864, 666 ms at 896. Steps come every wave unit (432 tokens at t = 1, 864 at t = 2, 1728 at
+  t = 4; `CostModel.wave_chunk_unit`, the simulator's `--align-chunks`), with KV-split steps below it. So δz ∝ δc holds
+  between wave-aligned chunk sizes, while an off-aligned chunk sits up to 30-38 % above the bilinear fit. That gap
+  grows with π, since a step costs β_wave π. The grid's 384 | 448 and 832 | 896 straddle these steps, so that the node
+  says whether the real kernels have them. P2's calibration fitted the wave law within ~5 % at H = 32K and 128K, so
+  the steps are likely real.
+
+### On the node
+
+| Command | What it does |
+|---|---|
+| `bash agentic_prefill/native/zgrid_run.sh smoke` | **first**: every layout's engine and trace split on 6 cells, one repeat, ~20 min (estimate) |
+| `bash agentic_prefill/native/zgrid_summarize.sh smoke` | its summary |
+| `bash agentic_prefill/native/zgrid_run.sh full [--layouts S-D8]` | the grid: 112 cells x 2 repeats per layout, ~20 min per layout (estimate); the same command resumes it |
+| `tail -f $IV_DATA/native/results/zgrid/<campaign>/driver-*.log` | progress: one line per engine start |
+| `bash agentic_prefill/native/zgrid_stop.sh` | stops the driver and its server |
+| `bash agentic_prefill/native/zgrid_summarize.sh full` | the CSVs, the plots, `summary.txt`, `grid.txt` |
+
+Type back `summary.txt`, from `zgrid` to the last layout's `simulator ... / measured z` line. The plots and CSVs
+stay on the node, in `$IV_DATA/native/results/zgrid/<campaign>/`: `measured_dz_vs_dc.png` is the asked view, with
+the simulator's iso lines dashed. To redraw them on the dev box, paste back `grid.txt` (the medians, 3 lines per π
+and layout) and run `python -m agentic_prefill.zgrid.summarize --from-grid grid.txt --out <dir>`. The plots need
+matplotlib, which SGLang's venv may lack: without it the summary says so, and the CSVs and `grid.txt` are written all
+the same.
+
+What a cell measures (`zgrid/run.py`'s docstring):
+- **Engine.** One engine per layout: E2's flags, separate batching (SGLang's default), and a per-replica chunk budget
+  of 4096, so every injection is one chunk. Every c of the grid is a prefill CUDA-graph capture size, so the chunk's
+  rank runs no pad rows.
+- **Cells.** P2's cells driver (`client/inject.py` `run_cells`) runs one cell per (π, c): E2's decode population on
+  every replica but replica 0, then profiled injections on replica 0 (a mock prefix of π tokens, c new ones). Replica
+  0 holds nothing else, so the chunk is alone in its batch (P2's I-split); the other replicas keep the forwards
+  running.
+- **z.** The chunk forward's worker cost A_w on replica 0's first GPU (`analysis/traces.py`): per layer, from its first
+  kernel to its gather's start, summed.
+- **Kernels.** The new-token causal part is FlashInfer's ragged prefill kernel, the cached-prefix part the paged one.
+- **Modes.** The graph and padding modes come from the step log.
+- **Traces.** Each window's traces are deleted once reduced (`keep_traces` keeps them). A window that does not split
+  keeps them for `native/trace_census.sh`, and the summary counts it.
+
+At attention TP t > 1, A_w ends where the attention-TP group's reduce-scatter starts. The simulator's z includes that
+collective (`attn_tp_transfer`, estimated: 1.58 ms + 0.0034 ms x (1 - 1/t) per token, linear in c), so its dashed
+lines sit slightly above the measured ones there.
+
+Tests: `tests/test_zgrid.py` runs the driver against `tests/fake_engine.py`, with synthetic traces of a known
+bilinear z that the reduction and the fit must recover. It also covers a resumed campaign, a failed run that
+restarts its engine for the cells left, a window that does not split, and the `grid.txt` round trip.

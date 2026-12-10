@@ -1,0 +1,353 @@
+"""Whether a chunk's pre-barrier latency z is bilinear in (cached context π, chunk tokens c): the analysis that
+simulate.py (z from the simulator's cost model) and summarize.py (z measured on the node) share. numpy; matplotlib
+for the plots only, imported by them.
+
+z(c, π): a worker's own time before the iteration's barrier (the MoE dispatch), its batch holding one chunk of c new
+tokens after π cached ones and nothing else. In the simulator, thunderagent-replay's CostModel.pre_barrier_latency;
+on the node, the chunk rank's worker cost A_w from its kernel traces (analysis/traces.py worker_cost_ms).
+
+The claim tested: at long enough π, z = a + b c + e π + f c π, so that
+1. at a fixed π, the shift δz between two chunks is proportional to their δc, with slope b + f π;
+2. at a fixed c, δz is proportional to δπ, with slope e + f c;
+and the causal (new, new) attention, quadratic in c, adds little. A row is a grid point: pi, c, z_ms, and optionally
+new_kernel_ms and prefix_kernel_ms, the new-token (causal, ragged) and cached-prefix (paged) attention kernels'.
+"""
+import csv
+import math
+import statistics
+import textwrap
+from collections import defaultdict
+from itertools import combinations
+
+import numpy as np
+
+ALONG = {"c": ("pi", "c"), "pi": ("c", "pi")}   # along x: (the key held fixed, the key that varies)
+# The iso-π lines: the validated blue ramp's ordinal steps 250-700 (light surface, lightest 2.06:1). The iso-c lines:
+# matplotlib's Oranges from 0.45 (lightest ~2:1 on white), a second sequential context in its own hue.
+BLUE_STEPS = ["#84b9f3", "#6aabf1", "#338ced", "#257de0", "#2370cd", "#1b64be", "#0f4a96", "#0e3d7e"]
+INK, MUTED, GRID = "#1f1f1f", "#6b6b6b", "#e6e6e6"
+
+
+def tokens_label(tokens: int) -> str:
+    """2048 -> 2K, 131072 -> 128K, 768 -> 768."""
+    return f"{tokens // 1024}K" if tokens >= 1024 and tokens % 1024 == 0 else str(tokens)
+
+
+def pair_rows(rows: list[dict], along: str) -> list[dict]:
+    """Every pair of rows sharing the fixed key, along x ("c": pairs of chunks at one π; "pi": pairs of contexts at
+    one c): fixed, x1 < x2, dx = x2 - x1, z1, z2, dz = |z2 - z1|."""
+    fixed_key, x_key = ALONG[along]
+    by_fixed = defaultdict(list)
+    for row in rows:
+        by_fixed[row[fixed_key]].append(row)
+    pairs = []
+    for fixed, members in sorted(by_fixed.items()):
+        for low, high in combinations(sorted(members, key=lambda row: row[x_key]), 2):
+            pairs.append({"along": along, "fixed": fixed, "x1": low[x_key], "x2": high[x_key],
+                          "dx": high[x_key] - low[x_key], "z1": low["z_ms"], "z2": high["z_ms"],
+                          "dz": abs(high["z_ms"] - low["z_ms"])})
+    return pairs
+
+
+def slice_fits(rows: list[dict], along: str) -> dict[int, dict]:
+    """Per value of the fixed key, z = intercept + slope x by least squares over the slice: slope (ms per token),
+    intercept, r2, and max_pair_deviation, the worst pair's |dz - slope dx| / (slope dx): how far a shift strays
+    from proportional within the slice."""
+    fixed_key, x_key = ALONG[along]
+    by_fixed = defaultdict(list)
+    for row in rows:
+        by_fixed[row[fixed_key]].append(row)
+    fits = {}
+    for fixed, members in sorted(by_fixed.items()):
+        x = np.array([row[x_key] for row in members], dtype=float)
+        z = np.array([row["z_ms"] for row in members], dtype=float)
+        if len(set(x)) < 2:
+            continue
+        slope, intercept = np.polyfit(x, z, 1)
+        residual = z - (intercept + slope * x)
+        total = float(((z - z.mean()) ** 2).sum())
+        deviations = [abs(pair["dz"] - slope * pair["dx"]) / (slope * pair["dx"])
+                      for pair in pair_rows(members, along) if slope > 0]
+        fits[fixed] = {"slope": float(slope), "intercept": float(intercept),
+                       "r2": 1 - float((residual ** 2).sum()) / total if total else 1.0,
+                       "max_pair_deviation": max(deviations) if deviations else math.nan}
+    return fits
+
+
+def fit_bilinear(rows: list[dict], pi_min: int = 0, quadratic: bool = False) -> dict:
+    """z = a + b c + e π + f c π (+ q c² if quadratic) over the rows with π >= pi_min, by relative least squares
+    (each residual over its z, as z spans decades): the coefficients (ms, ms per token, ms per token²), n, pi_min,
+    r2 (of z itself), and the relative errors' median and max. Fails with fewer rows than coefficients."""
+    used = [row for row in rows if row["pi"] >= pi_min and row["z_ms"] > 0]
+    columns = ["a", "b", "e", "f"] + (["q"] if quadratic else [])
+    assert len(used) >= len(columns), (len(used), "rows for", columns)
+    c = np.array([row["c"] for row in used], dtype=float)
+    pi = np.array([row["pi"] for row in used], dtype=float)
+    z = np.array([row["z_ms"] for row in used], dtype=float)
+    design = np.column_stack([np.ones_like(c), c, pi, c * pi] + ([c * c] if quadratic else []))
+    coefficients, *_ = np.linalg.lstsq(design / z[:, None], np.ones_like(z), rcond=None)
+    predicted = design @ coefficients
+    relative = np.abs(predicted - z) / z
+    total = float(((z - z.mean()) ** 2).sum())
+    return {**dict(zip(columns, map(float, coefficients))), "n": len(used), "pi_min": pi_min,
+            "r2": 1 - float(((predicted - z) ** 2).sum()) / total if total else 1.0,
+            "rel_err_median": float(np.median(relative)), "rel_err_max": float(relative.max())}
+
+
+def bilinear_z(fit: dict, c: float, pi: float) -> float:
+    return fit["a"] + fit["b"] * c + fit["e"] * pi + fit["f"] * c * pi + fit.get("q", 0.0) * c * c
+
+
+def bilinear_slope(fit: dict, along: str, fixed: float) -> float:
+    """∂z/∂x of the bilinear law at the fixed key's value: b + f π along c (without the c² term), e + f c along π."""
+    return fit["b"] + fit["f"] * fixed if along == "c" else fit["e"] + fit["f"] * fixed
+
+
+def quadratic_share(row: dict) -> float:
+    """The share of z in the new-token (causal) attention kernel, NaN without it."""
+    return row["new_kernel_ms"] / row["z_ms"] if row.get("new_kernel_ms") is not None and row["z_ms"] > 0 else math.nan
+
+
+def median_rows(samples: list[dict], keys: tuple[str, ...], values: tuple[str, ...]) -> list[dict]:
+    """One row per distinct keys, each of values the median of its samples (None ignored), and n, the samples."""
+    groups = defaultdict(list)
+    for sample in samples:
+        groups[tuple(sample[key] for key in keys)].append(sample)
+    rows = []
+    for key, members in sorted(groups.items()):
+        row = dict(zip(keys, key)) | {"n": len(members)}
+        for value in values:
+            present = [member[value] for member in members if member.get(value) is not None]
+            row[value] = statistics.median(present) if present else None
+        rows.append(row)
+    return rows
+
+
+FIT_RANGES = (0, 8192, 32768)   # π >= each: the fits beside the headline range (zgrid.yaml fit_min_context_tokens)
+
+
+def analyse(rows: list[dict], group_keys: tuple[str, ...], fit_min: int) -> dict:
+    """The views above for each group of rows (by group_keys): {group: {rows, fits, slices, pairs}}; fits by π range
+    ("pi>=N", FIT_RANGES and fit_min) and "pi>=<fit_min>+c2", the headline range with a c² term. Sets each row's
+    z_bilinear_ms and bilinear_rel_err (the headline fit's) and quadratic_share."""
+    groups = {}
+    for row in rows:
+        groups.setdefault(tuple(row[key] for key in group_keys), []).append(row)
+    analysis = {}
+    for group, members in groups.items():
+        fits = {f"pi>={pi_min}": fit_bilinear(members, pi_min) for pi_min in sorted({*FIT_RANGES, fit_min})
+                if pi_min == fit_min or sum(row["pi"] >= pi_min for row in members) >= 2 * 4}
+        fits[f"pi>={fit_min}+c2"] = fit_bilinear(members, fit_min, quadratic=True)
+        headline = fits[f"pi>={fit_min}"]
+        for row in members:
+            row["z_bilinear_ms"] = bilinear_z(headline, row["c"], row["pi"])
+            row["bilinear_rel_err"] = (row["z_bilinear_ms"] - row["z_ms"]) / row["z_ms"]
+            row["quadratic_share"] = quadratic_share(row)
+        analysis[group] = {"rows": members, "fits": fits,
+                           "slices": {along: slice_fits(members, along) for along in ALONG},
+                           "pairs": {along: pair_rows(members, along) for along in ALONG}}
+    return analysis
+
+
+def flat_tables(analysis: dict, group_keys: tuple[str, ...], fit_min: int) -> tuple[list, list, list]:
+    """The pairs, slices and fits of analyse's result as CSV rows, each led by its group's keys. A pair carries
+    dz_bilinear, the headline fit's slope x dx, and its deviation from it."""
+    pairs, slices, fits = [], [], []
+    for group, result in analysis.items():
+        labels = dict(zip(group_keys, group))
+        headline = result["fits"][f"pi>={fit_min}"]
+        for along, members in result["pairs"].items():
+            for pair in members:
+                predicted = bilinear_slope(headline, along, pair["fixed"]) * pair["dx"]
+                pairs.append({**labels, **pair, "dz_bilinear": predicted,
+                              "deviation": (pair["dz"] - predicted) / predicted if predicted > 0 else math.nan})
+        for along, by_fixed in result["slices"].items():
+            for fixed, fit in by_fixed.items():
+                slices.append({**labels, "along": along, "fixed": fixed, **fit})
+        for name, fit in result["fits"].items():
+            fits.append({**labels, "fit": name, **fit})
+    return pairs, slices, fits
+
+
+def write_csv(path, rows: list[dict]) -> None:
+    columns = list(dict.fromkeys(key for row in rows for key in row))
+    with open(path, "w", newline="") as output:
+        writer = csv.DictWriter(output, columns)
+        writer.writeheader()
+        writer.writerows({key: (f"{value:.6g}" if isinstance(value, float) else value) for key, value in row.items()}
+                         for row in rows)
+
+
+def pair_deviations(result: dict, along: str, fixed_min: int = 0) -> list[float]:
+    """|dz - slope dx| / (slope dx) of every pair of the slices along x whose fixed value is >= fixed_min, slope the
+    slice's own (slice_fits'): how far each shift strays from proportional within its slice."""
+    slices = result["slices"][along]
+    return [abs(pair["dz"] - slices[pair["fixed"]]["slope"] * pair["dx"]) / (slices[pair["fixed"]]["slope"] * pair["dx"])
+            for pair in result["pairs"][along]
+            if pair["fixed"] >= fixed_min and pair["fixed"] in slices and slices[pair["fixed"]]["slope"] > 0]
+
+
+def summary_lines(result: dict, fit_min: int) -> list[str]:
+    """A group's summary: the headline bilinear fit; z linear in c at each π >= fit_min and in π at each c (the
+    slices' worst R², the pairs' deviation from proportional, median and max); the new-token kernel's share of z;
+    ∂z/∂c by π (each slice's slope)."""
+    fit = result["fits"][f"pi>={fit_min}"]
+    label = tokens_label(fit_min)
+    along_c = [s for pi, s in result["slices"]["c"].items() if pi >= fit_min]
+    along_pi = list(result["slices"]["pi"].values())
+    dev_c, dev_pi = pair_deviations(result, "c", fit_min), pair_deviations(result, "pi")
+    lines = [f"  bilinear fit over π >= {label} ({fit['n']} cells): z = {fit['a']:.4g} + {fit['b']:.4g} c "
+             f"+ {fit['e']:.4g} π + {fit['f']:.4g} cπ ms; R² {fit['r2']:.4f}, |rel err| median "
+             f"{fit['rel_err_median']:.1%}, max {fit['rel_err_max']:.1%}",
+             f"  linear in c at each π >= {label}: R² >= {min(s['r2'] for s in along_c):.4f}, pairs off proportional "
+             f"median {statistics.median(dev_c):.1%}, max {max(dev_c):.1%}; in π at each c: R² >= "
+             f"{min(s['r2'] for s in along_pi):.4f}, median {statistics.median(dev_pi):.1%}, max {max(dev_pi):.1%}"]
+    shares = [(row["quadratic_share"], row) for row in result["rows"]
+              if row["pi"] >= fit_min and not math.isnan(row.get("quadratic_share", math.nan))]
+    if shares:
+        worst, row = max(shares, key=lambda item: item[0])
+        long = [share for share, row in shares if row["pi"] >= 4 * fit_min]
+        lines.append(f"  new-token (causal) attention kernel / z at π >= {label}: max {worst:.1%} (c {row['c']}, "
+                     f"π {row['pi']})" + (f"; at π >= {tokens_label(4 * fit_min)}: max {max(long):.1%}" if long else ""))
+    lines.append("  ∂z/∂c by π (ms/token): " + " ".join(f"{tokens_label(pi)} {s['slope']:.3g}"
+                                                       for pi, s in sorted(result["slices"]["c"].items())))
+    return lines
+
+
+# ----------------------------------------------------------------------------------------------- plots
+
+
+def level_colors(levels: list[int], along: str) -> dict[int, str]:
+    """A color per level: the blue ramp for iso-π lines (along c), Oranges for iso-c lines (along π), light to dark
+    with the level."""
+    import matplotlib
+    if along == "c":
+        steps = BLUE_STEPS if len(levels) <= len(BLUE_STEPS) else [
+            matplotlib.colors.to_hex(matplotlib.colormaps["Blues"](x)) for x in np.linspace(0.45, 1.0, len(levels))]
+        picks = np.linspace(0, len(steps) - 1, len(levels)).round().astype(int)
+        return {level: steps[pick] for level, pick in zip(levels, picks)}
+    return {level: matplotlib.colors.to_hex(matplotlib.colormaps["Oranges"](x))
+            for level, x in zip(levels, np.linspace(0.45, 0.95, len(levels)))}
+
+
+def style_axes(axes) -> None:
+    axes.grid(True, which="major", color=GRID, linewidth=0.6)
+    axes.set_axisbelow(True)
+    for side in ("top", "right"):
+        axes.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        axes.spines[side].set_color(MUTED)
+    axes.tick_params(colors=MUTED, labelsize=8)
+
+
+def plot_pairs(panels: list[dict], along: str, path, title: str, linear_axes: bool = False,
+               caption: str = "") -> None:
+    """|δz| (x, ms) against |δx| (y, tokens) of every pair of a slice, one panel each of panels, colored by the fixed
+    key's level; through each level's points, its iso line of the panel's bilinear fit, δx = δz / (∂z/∂x) (solid
+    where the fit's π range holds it, dotted where it extrapolates below pi_min), and of its reference fit if any
+    (dashed: the simulator's beside a measurement). A point on its line is a shift proportional to δx.
+    panels: {title, rows, fit (fit_bilinear's), reference_fit (or None), note}. Writes path (PNG)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
+    fixed_key, x_key = ALONG[along]
+    figure, axes_row = plt.subplots(1, len(panels), figsize=(4.6 * len(panels), 4.6), squeeze=False)
+    for axes, panel in zip(axes_row[0], panels):
+        pairs = pair_rows(panel["rows"], along)
+        levels = sorted({pair["fixed"] for pair in pairs})
+        colors = level_colors(levels, along)
+        dropped = 0
+        for level in levels:
+            members = [pair for pair in pairs if pair["fixed"] == level]
+            shown = [pair for pair in members if pair["dz"] > 0 or linear_axes]
+            dropped += len(members) - len(shown)
+            if not shown:
+                continue
+            axes.scatter([pair["dz"] for pair in shown], [pair["dx"] for pair in shown], s=18, color=colors[level],
+                         edgecolors="white", linewidths=0.6, zorder=3)
+            for fit, style in ((panel.get("fit"), "-"), (panel.get("reference_fit"), "--")):
+                if not fit:
+                    continue
+                slope = bilinear_slope(fit, along, level)
+                if slope <= 0:
+                    continue
+                dx_max = max(pair["dx"] for pair in shown)
+                dx_line = np.array([min(pair["dx"] for pair in shown) * (0.8 if not linear_axes else 0), dx_max * 1.1])
+                below_range = along == "c" and level < fit["pi_min"]
+                axes.plot(dx_line * slope, dx_line, linestyle=":" if style == "-" and below_range else style,
+                          color=colors[level], linewidth=1.6 if style == "-" else 1.1,
+                          alpha=1.0 if style == "-" else 0.75, zorder=2)
+        if not linear_axes:
+            axes.set_xscale("log")
+            axes.set_yscale("log")
+        else:
+            axes.set_xlim(left=0)
+            axes.set_ylim(bottom=0)
+        style_axes(axes)
+        note = panel.get("note", "") + (f"\n{dropped} pairs with δz = 0 not shown (log axes)" if dropped else "")
+        axes.set_title(panel["title"], fontsize=10, color=INK, loc="left", pad=6 + 9 * (note.count("\n") + 1) * bool(note))
+        if note:
+            axes.text(0, 1.015, note, transform=axes.transAxes, fontsize=7, color=MUTED, va="bottom", ha="left")
+        axes.set_xlabel("|z₁ − z₂|, pre-barrier latency shift (ms)", fontsize=9, color=INK)
+        axes.set_ylabel(f"|{'c₁ − c₂' if along == 'c' else 'π₁ − π₂'}| ({'chunk' if along == 'c' else 'cached context'}"
+                        " tokens)", fontsize=9, color=INK)
+        handles = [Line2D([], [], color=colors[level], marker="o", linestyle="-", markersize=4,
+                          label=f"{'π' if along == 'c' else 'c'} = {tokens_label(level)}") for level in levels]
+        axes.legend(handles=handles, fontsize=7, frameon=False, loc="lower right",
+                    title=f"iso-{'π' if along == 'c' else 'c'} lines", title_fontsize=7)
+    style_handles = [Line2D([], [], color=MUTED, marker="o", linestyle="none", markersize=4,
+                            label=f"a pair of grid points at one {'π' if along == 'c' else 'c'}"),
+                     Line2D([], [], color=MUTED, linestyle="-", label="bilinear fit: δ = δz / (∂z/∂x)"),
+                     Line2D([], [], color=MUTED, linestyle=":", label="the fit below its π range (extrapolated)")]
+    if any(panel.get("reference_fit") for panel in panels):
+        style_handles.append(Line2D([], [], color=MUTED, linestyle="--", label="simulator's bilinear fit"))
+    figure.legend(handles=style_handles, loc="lower center", ncol=len(style_handles), fontsize=7.5, frameon=False)
+    figure.suptitle(title, fontsize=11, color=INK, x=0.01, ha="left")
+    caption = textwrap.fill(caption, 60 * len(panels))
+    lines = caption.count("\n") + 1 if caption else 0
+    if caption:
+        figure.text(0.01, 0.045, caption, fontsize=7, color=MUTED, ha="left", va="bottom")
+    figure.tight_layout(rect=(0, 0.06 + 0.03 * lines, 1, 0.95))
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+
+
+def plot_quadratic_share(panels: list[dict], path, title: str, caption: str = "") -> None:
+    """The share of z in the new-token (causal, quadratic in c) attention kernel against π, a line per c, one panel
+    each of panels ({title, rows, note}; the rows with new_kernel_ms). Writes path (PNG)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    figure, axes_row = plt.subplots(1, len(panels), figsize=(4.6 * len(panels), 4.0), squeeze=False)
+    for axes, panel in zip(axes_row[0], panels):
+        rows = [row for row in panel["rows"] if not math.isnan(quadratic_share(row))]
+        pis = sorted({row["pi"] for row in rows})
+        chunks = sorted({row["c"] for row in rows})
+        colors = level_colors(chunks, "pi")
+        position = {pi: index for index, pi in enumerate(pis)}
+        for c in chunks:
+            members = sorted((row for row in rows if row["c"] == c), key=lambda row: row["pi"])
+            axes.plot([position[row["pi"]] for row in members], [100 * quadratic_share(row) for row in members],
+                      marker="o", markersize=3.5, linewidth=1.6, color=colors[c], label=f"c = {tokens_label(c)}")
+        for level in (5, 10):
+            axes.axhline(level, color=MUTED, linewidth=0.7, linestyle=":")
+        axes.set_xticks(range(len(pis)), [tokens_label(pi) for pi in pis])
+        style_axes(axes)
+        axes.set_ylim(bottom=0)
+        axes.set_title(panel["title"], fontsize=10, color=INK, loc="left")
+        axes.set_xlabel("π, cached context (tokens)", fontsize=9, color=INK)
+        axes.set_ylabel("new-token attention kernel / z (%)", fontsize=9, color=INK)
+        if panel.get("note"):
+            axes.text(0.98, 0.98, panel["note"], transform=axes.transAxes, fontsize=7, color=MUTED, va="top", ha="right")
+        axes.legend(fontsize=7, frameon=False, loc="upper right", ncol=2)
+    figure.suptitle(title, fontsize=11, color=INK, x=0.01, ha="left")
+    caption = textwrap.fill(caption, 60 * len(panels))
+    lines = caption.count("\n") + 1 if caption else 0
+    if caption:
+        figure.text(0.01, 0.015, caption, fontsize=7, color=MUTED, ha="left", va="bottom")
+    figure.tight_layout(rect=(0, 0.035 * lines, 1, 0.94))
+    figure.savefig(path, dpi=150)
+    plt.close(figure)

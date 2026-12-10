@@ -1,0 +1,31 @@
+z-grid from the simulator (thunderagent-replay bf35c0e1523f-dirty): 8 π x 14 c per layout, one chunk alone in its batch
+wave law, S-D8 (d 8, t 1):
+  bilinear fit over π >= 8K (70 cells): z = 0.9813 + 0.01573 c + -2.694e-05 π + 4.549e-06 cπ ms; R² 0.9824, |rel err| median 6.0%, max 38.5%
+  linear in c at each π >= 8K: R² >= 0.9871, pairs off proportional median 8.8%, max 529.5%; in π at each c: R² >= 0.9993, median 0.1%, max 173.5%
+  new-token (causal) attention kernel / z at π >= 8K: max 16.8% (c 4096, π 8192); at π >= 32K: max 5.9%
+  ∂z/∂c by π (ms/token): 0 0.0194 2K 0.0285 4K 0.0367 8K 0.0531 16K 0.0859 32K 0.152 64K 0.283 128K 0.545
+wave law, S-D4 (d 4, t 2):
+  bilinear fit over π >= 8K (70 cells): z = 2.666 + 0.0108 c + -2.517e-05 π + 2.294e-06 cπ ms; R² 0.9709, |rel err| median 5.4%, max 37.6%
+  linear in c at each π >= 8K: R² >= 0.9643, pairs off proportional median 10.7%, max 1105.4%; in π at each c: R² >= 0.9966, median 0.2%, max 425.8%
+  new-token (causal) attention kernel / z at π >= 8K: max 15.1% (c 4096, π 8192); at π >= 32K: max 6.7%
+  ∂z/∂c by π (ms/token): 0 0.0124 2K 0.017 4K 0.0212 8K 0.0297 16K 0.0466 32K 0.0805 64K 0.148 128K 0.284
+wave law, S-D2 (d 2, t 4):
+  bilinear fit over π >= 8K (70 cells): z = 2.715 + 0.008454 c + -1.397e-05 π + 1.114e-06 cπ ms; R² 0.9691, |rel err| median 3.7%, max 30.3%
+  linear in c at each π >= 8K: R² >= 0.9692, pairs off proportional median 12.7%, max 237.0%; in π at each c: R² >= 0.9872, median 0.4%, max 425.8%
+  new-token (causal) attention kernel / z at π >= 8K: max 13.5% (c 4096, π 8192); at π >= 32K: max 9.3%
+  ∂z/∂c by π (ms/token): 0 0.00918 2K 0.0118 4K 0.0143 8K 0.0193 16K 0.0294 32K 0.0495 64K 0.0897 128K 0.17
+pairs law, S-D8 (d 8, t 1):
+  bilinear fit over π >= 8K (70 cells): z = -0.4571 + 0.02401 c + -8.84e-07 π + 4.925e-06 cπ ms; R² 0.9994, |rel err| median 1.2%, max 13.3%
+  linear in c at each π >= 8K: R² >= 0.9969, pairs off proportional median 3.0%, max 18.4%; in π at each c: R² >= 1.0000, median 0.0%, max 0.0%
+  new-token (causal) attention kernel / z at π >= 8K: max 20.1% (c 4096, π 8192); at π >= 32K: max 7.6%
+  ∂z/∂c by π (ms/token): 0 0.0331 2K 0.0432 4K 0.0533 8K 0.0734 16K 0.114 32K 0.194 64K 0.355 128K 0.678
+pairs law, S-D4 (d 4, t 2):
+  bilinear fit over π >= 8K (70 cells): z = 1.258 + 0.01587 c + 7.073e-07 π + 2.459e-06 cπ ms; R² 0.9995, |rel err| median 1.1%, max 11.4%
+  linear in c at each π >= 8K: R² >= 0.9974, pairs off proportional median 2.9%, max 16.8%; in π at each c: R² >= 1.0000, median 0.0%, max 0.0%
+  new-token (causal) attention kernel / z at π >= 8K: max 18.2% (c 4096, π 8192); at π >= 32K: max 7.4%
+  ∂z/∂c by π (ms/token): 0 0.0201 2K 0.0252 4K 0.0302 8K 0.0403 16K 0.0604 32K 0.101 64K 0.181 128K 0.342
+pairs law, S-D2 (d 2, t 4):
+  bilinear fit over π >= 8K (70 cells): z = 1.388 + 0.0116 c + 6.308e-07 π + 1.228e-06 cπ ms; R² 0.9995, |rel err| median 1.0%, max 9.3%
+  linear in c at each π >= 8K: R² >= 0.9982, pairs off proportional median 2.7%, max 14.3%; in π at each c: R² >= 1.0000, median 0.0%, max 0.0%
+  new-token (causal) attention kernel / z at π >= 8K: max 15.4% (c 4096, π 8192); at π >= 32K: max 6.8%
+  ∂z/∂c by π (ms/token): 0 0.0136 2K 0.0162 4K 0.0187 8K 0.0237 16K 0.0338 32K 0.0539 64K 0.0942 128K 0.175

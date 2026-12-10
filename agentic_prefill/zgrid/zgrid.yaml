@@ -1,0 +1,76 @@
+# The z-grid (agentic_prefill/zgrid, README "Z-grid"): the pre-barrier latency z of one chunk of c new tokens after
+# π cached ones, alone in its rank's batch, over a grid of (π, c). Is z bilinear in (π, c) at long enough π, the
+# causal (quadratic) attention marginal? simulate.py derives the grid from the simulator's cost model (dev box);
+# run.py measures it on the node (kernel traces: the chunk rank's worker cost A_w, analysis/traces.py); summarize.py
+# writes both as the same CSVs and plots. Units: tokens, forwards, seconds unless named.
+
+model_path: Qwen/Qwen3-Coder-30B-A3B-Instruct   # E2's (e2.yaml): 48 full-attention layers, 4 KV heads, 128 experts
+
+layouts:                 # (d, t, e) = (attention-DP replicas, attention TP per replica, EP), as e2.yaml's
+  S-D2: {attn_dp_size: 2, tp_size: 8, ep_size: 8}    # (2, 4, 8)
+  S-D4: {attn_dp_size: 4, tp_size: 8, ep_size: 8}    # (4, 2, 8)
+  S-D8: {attn_dp_size: 8, tp_size: 8, ep_size: 8}    # (8, 1, 8): attention TP 1, as P2's fit (fitted_attn_tp 1)
+
+grid:
+  context_tokens: [0, 2048, 4096, 8192, 16384, 32768, 65536, 131072]       # π, the chunk's cached prefix
+  chunk_tokens: [64, 128, 256, 384, 448, 512, 768, 832, 896, 1024, 1536, 2048, 3072, 4096]
+                         # c: each a prefill CUDA graph capture size (multiples of 16 to 256, of 32 to 512, of 64 to
+                         # 1024, of 256 to 4096; cost model prefill_graph_capture_size), so the chunk rank runs no pad
+                         # rows; at most E2's largest chunk, 4096, the engine's per-replica chunk budget (one chunk per
+                         # injection) and the largest capture size it captures. 384 | 448 and 832 | 896 straddle the
+                         # wave law's steps at attention TP 1 (wave unit 432: 96 | 112 CTAs of the prefix kernel over
+                         # 108 SMs) and its unit at TP 2 (864), where the simulator's z jumps by a whole prefix walk
+
+fit_min_context_tokens: 8192   # the bilinear law's headline fit: π >= this ("at long enough context"); the fits CSV
+                               # also holds π >= 0 and π >= 32768
+
+campaigns:               # python -m agentic_prefill.zgrid.run <campaign>; each sets the layouts, and may narrow the grid
+  smoke:                 # ~20 min (estimate): every layout's engine and trace split, 6 cells, one repeat
+    layouts: [S-D8, S-D4, S-D2]
+    context_tokens: [0, 32768, 131072]
+    chunk_tokens: [256, 4096]
+    repeats: 1
+  full:                  # ~1 h (estimate): the whole grid, 112 cells x 2 repeats per layout (P2's kernel medians
+    layouts: [S-D8, S-D4, S-D2]   # repeated within ~1 %; the summary prints the repeats' spread)
+    repeats: 2
+
+population:              # the decodes of every replica but the chunk's: they keep the engine's forwards running for
+  decodes_per_gpu: 8     # the profile windows, as E2's population (8 decodes per GPU at 16K: B_r = 8 x t); the chunk's
+  context_tokens: 16384  # replica holds none, so its batch holds the chunk alone (P2's cell I-split)
+injection_rank: 0        # the chunk's replica (attention-DP rank); its first GPU's trace gives A_w
+
+cells:                   # client/inject.py run_cells' pacing (configs/cells.yaml's keys): one configuration per (π, c),
+                         # its population admitted and settled, then `repeats` profiled injections
+  decode_steps_between_injections: 3
+  population_settle_steps: 6
+  profiled_window_iterations: 12   # P2's: a 131K-token body reaches its rank a forward or two after its send
+  population_max_new_tokens: 512   # outlasts a configuration (~6 + repeats x 20 forwards); aborted at its end
+  token_id_seed: 0
+  profile_lead_iterations: 4
+  step_log_poll_s: 0.002
+  engine_wait_timeout_s: 600       # covers first-use JIT compiles (estimate)
+  injection_attempts: 2            # one injection per configuration: its chunk is always in one forward
+
+engine:                  # over configs/engine.yaml (its plugins, server_env and server_flags)
+  server_flags:
+    max_running_requests: 512   # global
+  mem_fraction_static: null     # SGLang's own if null; the readback fails if a replica's KV pool cannot hold its need
+  require_tuned_moe: false      # true: fail the readback without the tuned MoE config (else a warning)
+
+keep_traces: false       # true: keep every window's trace files after the reduction (~10 MB per window at d = 8);
+                         # a window whose reduction fails keeps them anyway, for native/trace_census.sh
+
+simulator:               # simulate.py: the cost models, relative to the thunderagent-replay checkout
+  wave:                  # the current fit (wave law of a chunk batch's attention), carried to each layout
+    - cost-calibration/qwen3_30b_a100_scaling.yaml
+  pairs:                 # the pod's fit (pairs law: alpha per causal pair, beta per (new, cached) pair), carried alike
+    - cost-calibration/qwen3_30b_a100_4w_pairs.yaml
+    - cost-calibration/qwen3_30b_a100_ep.yaml
+    - cost-calibration/qwen3_30b_a100_attn_tp.yaml
+    - cost-calibration/qwen3_30b_a100_memory.yaml
+
+estimates:               # run.py's time estimate only (estimates, not measurements)
+  engine_start_s: 300
+  config_s: 1.5          # a configuration's population admission, settle and abort
+  injection_s: 2.5       # a profiled injection: lead, window, trace written (~1 s), decode steps
+  reduce_window_s: 0.5   # reducing one window's chunk-rank trace

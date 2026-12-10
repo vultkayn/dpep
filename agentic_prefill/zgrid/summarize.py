@@ -1,0 +1,296 @@
+"""The z-grid's measurements (run.py's results) as the simulator's (simulate.py): CSVs, the bilinear analysis of
+bilinear.py, the same plots with the simulator's iso lines beside them, a summary. On the node, from the checkout
+(native/zgrid_summarize.sh); numpy, and matplotlib for the plots (skipped without it):
+    python -m agentic_prefill.zgrid.summarize <results_dir>/<campaign> [--out <dir>]
+On the dev box, from grid.txt's lines typed back from the node (the medians per cell), the same CSVs and plots:
+    python -m agentic_prefill.zgrid.summarize --from-grid grid.txt --out <dir>
+
+z of a cell is the median over its repeats of the chunk forward's worker cost A_w on the chunk's replica
+(chunk_costs.jsonl worker_cost_ms: per layer, its first kernel to its gather's start, summed; analysis/traces.py).
+Its new-token kernel is FlashInfer's ragged prefill kernel (the chunk's causal attention, quadratic in c), its
+prefix kernel the paged one (the cached prefix, bilinear in (c, π)). The simulator's lines are sim/sim_fits.csv's
+(the wave law, carried to the same layout); simulator / measured z per cell are sim/sim_grid.csv's over the medians.
+A window reduce_chunk_windows did not reduce yet (a stopped driver) is reduced first, if its traces are there.
+
+Writes into --out (default: the campaign directory): measured.csv (one row per traced chunk forward: layout, pi, c,
+repeat, z_ms, its kernels, the step log's graph and padding modes and padded tokens, the forward's GPU time),
+measured_grid.csv (per layout and cell: medians, n, repeat spread, the simulator's z), measured_pairs.csv,
+measured_slices.csv, measured_fits.csv, measured_dz_vs_dc.png (log axes), measured_dz_vs_dc_linear.png,
+measured_dz_vs_dpi.png, measured_quadratic_share.png, summary.txt (printed: type it back) and grid.txt (the medians,
+to redraw all of this on the dev box).
+"""
+import argparse
+import csv
+import json
+import math
+import re
+import statistics
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import yaml
+
+from agentic_prefill.zgrid import bilinear
+from agentic_prefill.zgrid import run as zgrid_run
+from client import engine
+
+SIM_DIR = Path(__file__).resolve().parent / "sim"
+REFERENCE_MODEL = "wave"   # the simulator's current fit
+GRID_LINE = re.compile(r"^(?P<layout>\S+) (?P<value>z_ms|ragged_ms|paged_ms) pi=(?P<pi>\d+): (?P<cells>.*)$")
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    return zgrid_run.read_jsonl(path)
+
+
+def step_rows(run_dir: Path, rank: int) -> tuple[dict[int, dict], dict[int, float]]:
+    """The rank's step log (ivsg.steplog): its step rows and its forwards' GPU times (device_time), by forward_ct."""
+    steps, gpu_ms = {}, {}
+    for row in read_jsonl(run_dir / engine.PLUGIN_LOGS_SUBDIR / "steplog" / f"rank{rank}.jsonl"):
+        if row.get("record") == "step":
+            steps[row["forward_ct"]] = row
+        elif row.get("record") == "device_time":
+            gpu_ms.setdefault(row["forward_ct"], row["gpu_ms"])
+    return steps, gpu_ms
+
+
+def layout_shape(config: dict, layout: str) -> tuple[int, int]:
+    flags = config["layouts"][layout]
+    return flags["attn_dp_size"], flags["tp_size"] // flags["attn_dp_size"]
+
+
+def measured_samples(campaign_dir: Path, config: dict, moe_layers: int) -> tuple[list[dict], dict]:
+    """One row per profiled injection of every engine start (measured.csv's), the windows not reduced yet reduced
+    first; and the counts: injections, windows without a split (by error), cells measured, per layout."""
+    samples, counts = [], {}
+    for layout in config["layouts_run"]:
+        d, t = layout_shape(config, layout)
+        errors, cells = Counter(), set()
+        for run_dir in zgrid_run.engine_dirs(campaign_dir, layout):
+            if (run_dir / engine.TRACES_SUBDIR).exists():
+                zgrid_run.reduce_chunk_windows(run_dir, moe_layers, config["keep_traces"])
+            costs = {row["profile_id"]: row for row in read_jsonl(run_dir / zgrid_run.CHUNK_COSTS_FILE)}
+            steps_by_rank: dict[int, tuple] = {}
+            for record in read_jsonl(run_dir / zgrid_run.CELLS_FILE):
+                if record["record"] == "config":
+                    cells.add(tuple(record["injections"][0][1:]))
+                if record["record"] != "injection" or record["profile_id"] is None:
+                    continue
+                cost = costs.get(record["profile_id"])
+                if cost is None or "error" in cost:
+                    errors[cost["error"].split(":")[0] if cost else "not reduced (traces gone)"] += 1
+                    continue
+                rank = record["rank"]
+                steps, gpu_ms = steps_by_rank.setdefault(rank, step_rows(run_dir, rank))
+                step = steps.get(record["forward_ct"], {})
+                kernels = cost["prefill_attention"]
+                samples.append({"layout": layout, "d": d, "t": t, "engine_dir": run_dir.name, "pi": cost["pi"],
+                                "c": cost["c"], "repeat": cost["repeat"], "forward_ct": cost["forward_ct"],
+                                "z_ms": cost["worker_cost_ms"],
+                                "ragged_ms": kernels.get("ragged", {}).get("ms"),
+                                "paged_ms": kernels.get("paged", {}).get("ms"),
+                                "attention_ms": cost["kernel_group_ms"].get("attention"),
+                                "moe_ms": cost["moe_ms"], "layers": cost["layers"],
+                                "forward_mode": step.get("forward_mode"), "graph_mode": step.get("graph_mode"),
+                                "padding_mode": step.get("padding_mode"), "padded_tokens": step.get("padded_tokens"),
+                                "forward_gpu_ms": gpu_ms.get(record["forward_ct"])})
+        counts[layout] = {"injections": sum(1 for sample in samples if sample["layout"] == layout),
+                          "errors": dict(errors), "cells": len(cells)}
+    return samples, counts
+
+
+def grid_rows(samples: list[dict]) -> list[dict]:
+    """measured_grid.csv's rows: per layout and cell the medians of z, the ragged (new-token) and paged (prefix)
+    kernels, n, and the repeats' spread (max - min) / median; new_kernel_ms and prefix_kernel_ms for bilinear.py."""
+    rows = bilinear.median_rows(samples, ("layout", "d", "t", "pi", "c"), ("z_ms", "ragged_ms", "paged_ms"))
+    for row in rows:
+        values = [sample["z_ms"] for sample in samples
+                  if (sample["layout"], sample["pi"], sample["c"]) == (row["layout"], row["pi"], row["c"])]
+        row["spread"] = (max(values) - min(values)) / row["z_ms"] if row["z_ms"] else math.nan
+        row["new_kernel_ms"], row["prefix_kernel_ms"] = row["ragged_ms"], row["paged_ms"]
+    return rows
+
+
+def read_csv(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    with path.open() as source:
+        return [{key: (float(value) if re.fullmatch(r"-?[\d.]+(e[-+]?\d+)?|nan", value or "") else value)
+                 for key, value in row.items()} for row in csv.DictReader(source)]
+
+
+def simulator_reference(sim_dir: Path, fit_name: str) -> tuple[dict, dict]:
+    """sim_fits.csv's fit `fit_name` of the reference model per layout, and sim_grid.csv's z per (layout, π, c)."""
+    fits = {row["layout"]: row for row in read_csv(sim_dir / "sim_fits.csv")
+            if row["model"] == REFERENCE_MODEL and row["fit"] == fit_name}
+    z = {(row["layout"], int(row["pi"]), int(row["c"])): row["z_ms"] for row in read_csv(sim_dir / "sim_grid.csv")
+         if row["model"] == REFERENCE_MODEL}
+    return fits, z
+
+
+def format_value(value) -> str:
+    return "-" if value is None or (isinstance(value, float) and math.isnan(value)) else f"{value:.4g}"
+
+
+def grid_text(rows: list[dict], header: str) -> str:
+    """grid.txt: per layout the chunk sizes, then per π the medians of z, ragged and paged, a cell missing as -."""
+    lines = [header]
+    for layout in dict.fromkeys(row["layout"] for row in rows):
+        members = {(row["pi"], row["c"]): row for row in rows if row["layout"] == layout}
+        chunks = sorted({c for _, c in members})
+        lines.append(f"{layout} c: {' '.join(map(str, chunks))}")
+        for value in ("z_ms", "ragged_ms", "paged_ms"):
+            for pi in sorted({pi for pi, _ in members}):
+                lines.append(f"{layout} {value} pi={pi}: "
+                             + " ".join(format_value(members.get((pi, c), {}).get(value)) for c in chunks))
+    return "\n".join(lines) + "\n"
+
+
+def parse_grid_text(text: str, config: dict) -> list[dict]:
+    """grid_text's rows back (z_ms, ragged_ms, paged_ms per layout and cell; n unknown)."""
+    chunks, values = {}, defaultdict(dict)
+    for line in text.splitlines():
+        line = line.strip()
+        if " c: " in line and not line.startswith(("zgrid", "#")):
+            layout, cells = line.split(" c: ")
+            chunks[layout] = [int(cell) for cell in cells.split()]
+        elif match := GRID_LINE.match(line):
+            layout, pi = match["layout"], int(match["pi"])
+            for c, cell in zip(chunks[layout], match["cells"].split(), strict=True):
+                values[(layout, pi, c)][match["value"]] = None if cell == "-" else float(cell)
+    rows = []
+    for (layout, pi, c), cell in sorted(values.items()):
+        if cell.get("z_ms") is None:
+            continue
+        d, t = layout_shape(config, layout)
+        rows.append({"layout": layout, "d": d, "t": t, "pi": pi, "c": c, "n": None, **cell,
+                     "new_kernel_ms": cell.get("ragged_ms"), "prefix_kernel_ms": cell.get("paged_ms")})
+    return rows
+
+
+def write_outputs(rows: list[dict], samples: list[dict], counts: dict, config: dict, out: Path, header: str,
+                  sim_dir: Path = SIM_DIR) -> str:
+    """The CSVs, plots and summary (module docstring) of the grid rows; returns the summary."""
+    fit_min = config["fit_min_context_tokens"]
+    fit_name = f"pi>={fit_min}"
+    sim_fits, sim_z = simulator_reference(sim_dir, fit_name)
+    for row in rows:
+        row["sim_z_ms"] = sim_z.get((row["layout"], row["pi"], row["c"]))
+        row["sim_over_measured"] = row["sim_z_ms"] / row["z_ms"] if row["sim_z_ms"] else None
+    layouts = sorted(dict.fromkeys(row["layout"] for row in rows), key=lambda layout: -layout_shape(config, layout)[0])
+    analysis = bilinear.analyse(rows, ("layout",), fit_min)
+    pairs, slices, fits = bilinear.flat_tables(analysis, ("layout",), fit_min)
+    out.mkdir(parents=True, exist_ok=True)
+    if samples:
+        bilinear.write_csv(out / "measured.csv", samples)
+    bilinear.write_csv(out / "measured_grid.csv", rows)
+    bilinear.write_csv(out / "measured_pairs.csv", pairs)
+    bilinear.write_csv(out / "measured_slices.csv", slices)
+    bilinear.write_csv(out / "measured_fits.csv", fits)
+    (out / "grid.txt").write_text(grid_text(rows, header))
+
+    lines = [header]
+    for layout in layouts:
+        result = analysis[(layout,)]
+        d, t = layout_shape(config, layout)
+        members = result["rows"]
+        n_forwards = sum(row["n"] for row in members) if all(row["n"] for row in members) else None
+        line = f"{layout} (d {d}, t {t}): {len(members)} cells"
+        if n_forwards is not None:
+            spreads = [row["spread"] for row in members if not math.isnan(row["spread"])]
+            line += (f", {n_forwards} traced chunk forwards (every repeat of every cell, one chunk alone per forward), "
+                     f"repeat spread median {statistics.median(spreads):.1%}, max {max(spreads):.1%}")
+        layout_counts = counts.get(layout, {})
+        if layout_counts.get("errors"):
+            line += f"; windows without a split: {layout_counts['errors']}"
+        lines.append(line)
+        modes = Counter(sample["graph_mode"] for sample in samples if sample["layout"] == layout)
+        if modes:
+            lines.append("  chunk forwards' graph modes: " + ", ".join(f"{mode} {n}" for mode, n in modes.most_common()))
+        lines += bilinear.summary_lines(result, fit_min)
+        ratios = [row["sim_over_measured"] for row in members if row["sim_over_measured"]]
+        long_ratios = [row["sim_over_measured"] for row in members if row["sim_over_measured"] and row["pi"] >= fit_min]
+        if ratios:
+            lines.append(f"  simulator ({REFERENCE_MODEL} law) / measured z: median {statistics.median(ratios):.2f}, "
+                         f"range {min(ratios):.2f}-{max(ratios):.2f}"
+                         + (f"; at π >= {bilinear.tokens_label(fit_min)}: median {statistics.median(long_ratios):.2f}, "
+                            f"range {min(long_ratios):.2f}-{max(long_ratios):.2f}" if long_ratios else ""))
+    summary = "\n".join(lines) + "\n"
+    (out / "summary.txt").write_text(summary)
+
+    try:
+        import matplotlib  # noqa: F401
+    except ModuleNotFoundError:
+        print("matplotlib is not installed: no plots (the CSVs and grid.txt are written; `uv pip install --python "
+              "<this python> matplotlib` adds it, or redraw on the dev box from grid.txt)")
+        return summary
+    n_total = sum(row["n"] for row in rows) if all(row["n"] for row in rows) else None
+    sample_note = (f"n = {n_total} traced chunk forwards, median of the repeats per cell; every cell of the grid, "
+                   "one chunk alone in its replica's batch per forward (not a sample of a run)" if n_total
+                   else "medians per cell typed back from the node (grid.txt)")
+    caption = (f"Measured on the 8×A100 node, Qwen3-Coder-30B-A3B: z = the chunk replica's worker cost A_w from its "
+               f"kernel trace. {sample_note}. Dashed: the simulator's ({REFERENCE_MODEL} law) fit at the same π range.")
+
+    def panels(with_note: bool = True) -> list[dict]:
+        out_panels = []
+        for layout in layouts:
+            result = analysis[(layout,)]
+            d, t = layout_shape(config, layout)
+            fit = result["fits"][fit_name]
+            reference = sim_fits.get(layout)
+            out_panels.append({"title": f"{layout} (d = {d}, attention TP {t})", "rows": result["rows"], "fit": fit,
+                               "reference_fit": ({key: reference[key] for key in ("a", "b", "e", "f", "pi_min")}
+                                                 if reference else None),
+                               "note": (f"fit over π ≥ {bilinear.tokens_label(fit_min)}: R² {fit['r2']:.4f}, |rel err| "
+                                        f"median {fit['rel_err_median']:.1%}, max {fit['rel_err_max']:.1%}")
+                               if with_note else ""})
+        return out_panels
+
+    bilinear.plot_pairs(panels(), "c", out / "measured_dz_vs_dc.png",
+                        "Pre-barrier latency shift vs chunk-size difference at fixed cached context, measured",
+                        caption=caption)
+    bilinear.plot_pairs(panels(), "c", out / "measured_dz_vs_dc_linear.png",
+                        "Pre-barrier latency shift vs chunk-size difference at fixed cached context, measured, "
+                        "linear axes", linear_axes=True, caption=caption)
+    bilinear.plot_pairs(panels(), "pi", out / "measured_dz_vs_dpi.png",
+                        "Pre-barrier latency shift vs cached-context difference at fixed chunk size, measured",
+                        caption=caption)
+    if any(row.get("new_kernel_ms") is not None for row in rows):
+        bilinear.plot_quadratic_share(panels(with_note=False), out / "measured_quadratic_share.png",
+                                      "Share of z in the new-token (causal) attention kernel, measured",
+                                      caption=caption.replace(" Dashed: the simulator's (wave law) fit at the same π "
+                                                              "range.", ""))
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("campaign_dir", type=Path, nargs="?")
+    parser.add_argument("--from-grid", type=Path, help="grid.txt typed back from the node, instead of a campaign")
+    parser.add_argument("--config", type=Path, default=zgrid_run.DEFAULT_CONFIG,
+                        help="with --from-grid: the zgrid.yaml for the layouts and the fit range")
+    parser.add_argument("--out", type=Path)
+    arguments = parser.parse_args()
+    if arguments.from_grid:
+        assert arguments.out, "--from-grid needs --out"
+        config = zgrid_run.read_config(arguments.config)
+        text = arguments.from_grid.read_text()
+        header = next((line for line in text.splitlines() if line.startswith("zgrid")), "zgrid (typed back)")
+        rows = parse_grid_text(text, config)
+        print(write_outputs(rows, [], {}, config, arguments.out, header), end="")
+        return
+    campaign_dir = arguments.campaign_dir
+    plan = json.loads((campaign_dir / "plan.json").read_text())
+    config = plan["config"]
+    moe_layers = yaml.safe_load((campaign_dir / "engine.yaml").read_text())["moe_layers"]
+    samples, counts = measured_samples(campaign_dir, config, moe_layers)
+    assert samples, (campaign_dir, "no reduced chunk forward", counts)
+    checkout = (campaign_dir / "checkout.txt").read_text().strip() if (campaign_dir / "checkout.txt").exists() else "?"
+    header = (f"zgrid {config['campaign']} (checkout {checkout}): π {config['grid']['context_tokens']}, "
+              f"c {config['grid']['chunk_tokens']}")
+    summary = write_outputs(grid_rows(samples), samples, counts, config, arguments.out or campaign_dir, header)
+    print(summary, end="")
+
+
+if __name__ == "__main__":
+    main()
