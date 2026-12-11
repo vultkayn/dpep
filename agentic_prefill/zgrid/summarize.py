@@ -183,6 +183,30 @@ def failure_cell(campaign_dir: Path, config: dict, record: dict) -> str | None:
                 None)
 
 
+STEP_PAIRS = ((384, 448), (832, 896), (1536, 2048))   # c either side of the wave law's step at attention TP 1, 2, 4
+
+
+def step_line(members: list[dict], sim_z: dict, layout: str) -> str | None:
+    """The wave law's staircase (README "Z-grid"), checked: at the largest π holding both cells of a STEP_PAIRS pair,
+    z's ratio across each such pair, measured, the simulator's (sim_z: (layout, π, c) → z, the wave law's) and c's.
+    The simulator's is ~2 across the pair that straddles the layout's wave unit; z linear in c gives about c's.
+    None without a pair."""
+    z = {(row["pi"], row["c"]): row["z_ms"] for row in members}
+    complete = [pi for pi in sorted({pi for pi, _ in z}, reverse=True)
+                if any((pi, a) in z and (pi, b) in z for a, b in STEP_PAIRS)]
+    if not complete:
+        return None
+    pi = complete[0]
+    parts = []
+    for a, b in STEP_PAIRS:
+        if (pi, a) in z and (pi, b) in z:
+            sim = (f"×{sim_z[(layout, pi, b)] / sim_z[(layout, pi, a)]:.2f}"
+                   if sim_z.get((layout, pi, a)) and sim_z.get((layout, pi, b)) else "-")
+            parts.append(f"{a}→{b} ×{z[(pi, b)] / z[(pi, a)]:.2f} ({sim}; ×{b / a:.2f})")
+    return (f"  z across the wave law's steps at π {bilinear.tokens_label(pi)}, measured (simulator; c's ratio): "
+            + ", ".join(parts))
+
+
 NOT_MEASURED_NAMES = 6   # campaign_lines names a layout's cells not measured up to this many, else counts them
 
 
@@ -286,6 +310,8 @@ def write_outputs(rows: list[dict], samples: list[dict], counts: dict, config: d
         if modes:
             lines.append("  chunk forwards' graph modes: " + ", ".join(f"{mode} {n}" for mode, n in modes.most_common()))
         lines += bilinear.summary_lines(result, fit_min)
+        if (steps := step_line(members, sim_z, layout)) is not None:
+            lines.append(steps)
         ratios = [row["sim_over_measured"] for row in members if row["sim_over_measured"]]
         long_ratios = [row["sim_over_measured"] for row in members if row["sim_over_measured"] and row["pi"] >= fit_min]
         if ratios:

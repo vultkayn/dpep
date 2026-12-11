@@ -412,6 +412,15 @@ class ZgridTest(unittest.TestCase):
         self.assertEqual(len(pairs), 9)
         self.assertEqual(bilinear.tokens_label(131072), "128K")
 
+        # The staircase line: at the largest π holding a pair, z's ratio across it, measured and the simulator's.
+        members = [{"pi": pi, "c": c, "z_ms": z} for pi, c, z in
+                   ((131072, 384, 100.0), (131072, 448, 200.0), (65536, 832, 1.0), (65536, 896, 2.0))]
+        sim_z = {("S-D8", 131072, 384): 50.0, ("S-D8", 131072, 448): 99.0}
+        self.assertEqual(summarize.step_line(members, sim_z, "S-D8"),
+                         "  z across the wave law's steps at π 128K, measured (simulator; c's ratio): "
+                         "384→448 ×2.00 (×1.98; ×1.17)")
+        self.assertIsNone(summarize.step_line([{"pi": 0, "c": 8, "z_ms": 1.0}], {}, "S-D8"))
+
         # The smoke's grid, a cell left: π >= 8K holds 3 cells, fewer than the 4 coefficients, so the headline fit
         # takes every π; with 3 cells in all, no fit, and the summary and plots still come out.
         def smoke_rows(cells):
