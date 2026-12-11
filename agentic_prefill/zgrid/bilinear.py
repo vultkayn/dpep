@@ -280,76 +280,93 @@ def style_axes(axes) -> None:
     axes.tick_params(colors=MUTED, labelsize=8)
 
 
-def plot_pairs(panels: list[dict], along: str, path, title: str, linear_axes: bool = False,
-               caption: str = "") -> None:
-    """|δz| (x, ms) against |δx| (y, tokens) of every pair of a slice, one panel each of panels, colored by the fixed
-    key's level; through each level's points, its iso line of the panel's bilinear fit, δx = δz / (∂z/∂x) (solid
-    where the fit's π range holds it, dotted where it extrapolates below pi_min), and of its reference fit if any
-    (dashed: the simulator's beside a measurement). A point on its line is a shift proportional to δx.
-    panels: {title, rows, fit (fit_bilinear's), reference_fit (or None), note}. Writes path (PNG)."""
+ZOOM_MAX = {"c": 8192, "pi": 512}   # plot_pairs' second row: the levels up to this (π along c, c along π), whose
+                                    # shifts, a few ms, the first row's scale squeezes against its y axis
+
+
+def figure_margins(figure, caption: str, n_columns: int) -> tuple[str, float, float]:
+    """The figure's caption wrapped to its width, and the bottom and top of tight_layout's rect for a figure-wide
+    legend and that caption below the axes and a suptitle above, in inches as the figure's height varies."""
+    caption = textwrap.fill(caption, 60 * n_columns) if caption else ""
+    lines = caption.count("\n") + 1 if caption else 0
+    height = figure.get_figheight()
+    return caption, (0.28 + 0.14 * lines) / height, 1 - 0.25 / height
+
+
+def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = "") -> None:
+    """|δz| (x, ms) against |δx| (y, tokens) of every pair of a slice, on linear axes, one column each of panels,
+    colored by the fixed key's level (a ramp per row): every level in the first row, those up to ZOOM_MAX[along] zoomed in the second.
+    Through each level's points, its iso line of the panel's bilinear fit, δx = δz / (∂z/∂x), a ray from the origin
+    (solid where the fit's π range holds it, dotted where it extrapolates below pi_min), and of its reference fit if
+    any (dashed: the simulator's beside a measurement). A point on its line is a shift proportional to δx. The axes
+    end past the points; a longer line is cut. panels: {title, rows, fit (fit_bilinear's), reference_fit (or None),
+    note}. Writes path (PNG)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
+    from matplotlib.ticker import FuncFormatter, MultipleLocator
 
-    fixed_key, x_key = ALONG[along]
-    figure, axes_row = plt.subplots(1, len(panels), figsize=(4.6 * len(panels), 4.6), squeeze=False)
-    for axes, panel in zip(axes_row[0], panels):
+    level_name = "π" if along == "c" else "c"
+    figure, grid = plt.subplots(2, len(panels), figsize=(4.6 * len(panels), 8.4), squeeze=False)
+    for column, panel in enumerate(panels):
         pairs = pair_rows(panel["rows"], along)
-        levels = sorted({pair["fixed"] for pair in pairs})
-        colors = level_colors(levels, along)
-        dropped = 0
-        for level in levels:
-            members = [pair for pair in pairs if pair["fixed"] == level]
-            shown = [pair for pair in members if pair["dz"] > 0 or linear_axes]
-            dropped += len(members) - len(shown)
+        all_levels = sorted({pair["fixed"] for pair in pairs})
+        zoomed = [level for level in all_levels if level <= ZOOM_MAX[along]]
+        for row, levels in enumerate((all_levels, zoomed)):
+            axes = grid[row][column]
+            colors = level_colors(levels, along)   # the row's own ramp, so the zoomed levels stay apart
+            shown = [pair for pair in pairs if pair["fixed"] in levels]
             if not shown:
+                axes.axis("off")
                 continue
-            axes.scatter([pair["dz"] for pair in shown], [pair["dx"] for pair in shown], s=18, color=colors[level],
-                         edgecolors="white", linewidths=0.6, zorder=3)
-            for fit, style in ((panel.get("fit"), "-"), (panel.get("reference_fit"), "--")):
-                if not fit:
-                    continue
-                slope = bilinear_slope(fit, along, level)
-                if slope <= 0:
-                    continue
-                dx_max = max(pair["dx"] for pair in shown)
-                dx_line = np.array([min(pair["dx"] for pair in shown) * (0.8 if not linear_axes else 0), dx_max * 1.1])
-                below_range = along == "c" and level < fit["pi_min"]
-                axes.plot(dx_line * slope, dx_line, linestyle=":" if style == "-" and below_range else style,
-                          color=colors[level], linewidth=1.6 if style == "-" else 1.1,
-                          alpha=1.0 if style == "-" else 0.75, zorder=2)
-        if not linear_axes:
-            axes.set_xscale("log")
-            axes.set_yscale("log")
-        else:
-            axes.set_xlim(left=0)
-            axes.set_ylim(bottom=0)
-        style_axes(axes)
-        note = panel.get("note", "") + (f"\n{dropped} pairs with δz = 0 not shown (log axes)" if dropped else "")
-        axes.set_title(panel["title"], fontsize=10, color=INK, loc="left", pad=6 + 9 * (note.count("\n") + 1) * bool(note))
-        if note:
-            axes.text(0, 1.015, note, transform=axes.transAxes, fontsize=7, color=MUTED, va="bottom", ha="left")
-        axes.set_xlabel("|z₁ − z₂|, pre-barrier latency shift (ms)", fontsize=9, color=INK)
-        axes.set_ylabel(f"|{'c₁ − c₂' if along == 'c' else 'π₁ − π₂'}| ({'chunk' if along == 'c' else 'cached context'}"
-                        " tokens)", fontsize=9, color=INK)
-        handles = [Line2D([], [], color=colors[level], marker="o", linestyle="-", markersize=4,
-                          label=f"{'π' if along == 'c' else 'c'} = {tokens_label(level)}") for level in levels]
-        axes.legend(handles=handles, fontsize=7, frameon=False, loc="lower right",
-                    title=f"iso-{'π' if along == 'c' else 'c'} lines", title_fontsize=7)
+            for level in levels:
+                members = [pair for pair in shown if pair["fixed"] == level]
+                axes.scatter([pair["dz"] for pair in members], [pair["dx"] for pair in members], s=18,
+                             color=colors[level], edgecolors="white", linewidths=0.6, zorder=3)
+                for fit, style in ((panel.get("fit"), "-"), (panel.get("reference_fit"), "--")):
+                    slope = bilinear_slope(fit, along, level) if fit else 0
+                    if slope <= 0:
+                        continue
+                    dx_line = np.array([0, max(pair["dx"] for pair in members) * 1.05])
+                    below_range = along == "c" and level < fit["pi_min"]
+                    axes.plot(dx_line * slope, dx_line, linestyle=":" if style == "-" and below_range else style,
+                              color=colors[level], linewidth=1.6 if style == "-" else 1.1,
+                              alpha=1.0 if style == "-" else 0.75, zorder=2)
+            axes.set_xlim(0, max(pair["dz"] for pair in shown) * 1.08 or 1)
+            axes.set_ylim(0, max(pair["dx"] for pair in shown) * 1.08 or 1)
+            if along == "pi":   # π's ticks at powers of 2, in K
+                step = 2 ** max(0, math.floor(math.log2(max(pair["dx"] for pair in shown) / 8 or 1)))
+                axes.yaxis.set_major_locator(MultipleLocator(step))
+                axes.yaxis.set_major_formatter(FuncFormatter(lambda value, _: tokens_label(int(value))))
+            style_axes(axes)
+            if row == 0:
+                note = panel.get("note", "")
+                axes.set_title(panel["title"], fontsize=10, color=INK, loc="left", pad=6 + 9 * bool(note))
+                if note:
+                    axes.text(0, 1.015, note, transform=axes.transAxes, fontsize=7, color=MUTED, va="bottom", ha="left")
+            else:
+                axes.set_title(f"{panel['title']}: {level_name} ≤ {tokens_label(ZOOM_MAX[along])}, zoomed", fontsize=9,
+                               color=INK, loc="left")
+            axes.set_xlabel("|z₁ − z₂|, pre-barrier latency shift (ms)", fontsize=9, color=INK)
+            axes.set_ylabel(f"|{'c₁ − c₂' if along == 'c' else 'π₁ − π₂'}| "
+                            f"({'chunk' if along == 'c' else 'cached context'} tokens)", fontsize=9, color=INK)
+            handles = [Line2D([], [], color=colors[level], marker="o", linestyle="-", markersize=4,
+                              label=f"{level_name} = {tokens_label(level)}") for level in levels]
+            axes.legend(handles=handles, fontsize=7, frameon=False, loc="lower right",
+                        title=f"iso-{level_name} lines", title_fontsize=7)
     style_handles = [Line2D([], [], color=MUTED, marker="o", linestyle="none", markersize=4,
-                            label=f"a pair of grid points at one {'π' if along == 'c' else 'c'}"),
+                            label=f"a pair of grid points at one {level_name}"),
                      Line2D([], [], color=MUTED, linestyle="-", label="bilinear fit: δ = δz / (∂z/∂x)"),
                      Line2D([], [], color=MUTED, linestyle=":", label="the fit below its π range (extrapolated)")]
     if any(panel.get("reference_fit") for panel in panels):
         style_handles.append(Line2D([], [], color=MUTED, linestyle="--", label="simulator's bilinear fit"))
     figure.legend(handles=style_handles, loc="lower center", ncol=len(style_handles), fontsize=7.5, frameon=False)
     figure.suptitle(title, fontsize=11, color=INK, x=0.01, ha="left")
-    caption = textwrap.fill(caption, 60 * len(panels))
-    lines = caption.count("\n") + 1 if caption else 0
+    caption, bottom, top = figure_margins(figure, caption, len(panels))
     if caption:
-        figure.text(0.01, 0.045, caption, fontsize=7, color=MUTED, ha="left", va="bottom")
-    figure.tight_layout(rect=(0, 0.06 + 0.03 * lines, 1, 0.95))
+        figure.text(0.01, 0.21 / figure.get_figheight(), caption, fontsize=7, color=MUTED, ha="left", va="bottom")
+    figure.tight_layout(rect=(0, bottom, 1, top))
     figure.savefig(path, dpi=150)
     plt.close(figure)
 
@@ -367,14 +384,16 @@ def plot_quadratic_share(panels: list[dict], path, title: str, caption: str = ""
         pis = sorted({row["pi"] for row in rows})
         chunks = sorted({row["c"] for row in rows})
         colors = level_colors(chunks, "pi")
-        position = {pi: index for index, pi in enumerate(pis)}
         for c in chunks:
             members = sorted((row for row in rows if row["c"] == c), key=lambda row: row["pi"])
-            axes.plot([position[row["pi"]] for row in members], [100 * quadratic_share(row) for row in members],
+            axes.plot([row["pi"] for row in members], [100 * quadratic_share(row) for row in members],
                       marker="o", markersize=3.5, linewidth=1.6, color=colors[c], label=f"c = {tokens_label(c)}")
         for level in (5, 10):
             axes.axhline(level, color=MUTED, linewidth=0.7, linestyle=":")
-        axes.set_xticks(range(len(pis)), [tokens_label(pi) for pi in pis])
+        step = 2 ** max(0, math.floor(math.log2(max(pis) / 8))) if pis and max(pis) > 0 else 1
+        ticks = list(range(0, max(pis, default=0) + step, step))
+        axes.set_xticks(ticks, [tokens_label(tick) for tick in ticks])
+        axes.set_xlim(-step / 4, max(pis, default=0) + step / 4)
         style_axes(axes)
         axes.set_ylim(bottom=0)
         axes.set_title(panel["title"], fontsize=10, color=INK, loc="left")
@@ -384,10 +403,9 @@ def plot_quadratic_share(panels: list[dict], path, title: str, caption: str = ""
             axes.text(0.98, 0.98, panel["note"], transform=axes.transAxes, fontsize=7, color=MUTED, va="top", ha="right")
         axes.legend(fontsize=7, frameon=False, loc="upper right", ncol=2)
     figure.suptitle(title, fontsize=11, color=INK, x=0.01, ha="left")
-    caption = textwrap.fill(caption, 60 * len(panels))
-    lines = caption.count("\n") + 1 if caption else 0
+    caption, bottom, top = figure_margins(figure, caption, len(panels))
     if caption:
-        figure.text(0.01, 0.015, caption, fontsize=7, color=MUTED, ha="left", va="bottom")
-    figure.tight_layout(rect=(0, 0.035 * lines, 1, 0.94))
+        figure.text(0.01, 0.06 / figure.get_figheight(), caption, fontsize=7, color=MUTED, ha="left", va="bottom")
+    figure.tight_layout(rect=(0, bottom - 0.2 / figure.get_figheight(), 1, top))
     figure.savefig(path, dpi=150)
     plt.close(figure)

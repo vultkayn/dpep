@@ -242,9 +242,10 @@ z = a + b c + e π + f c π, the causal attention's c² term marginal? Then a sh
 proportional to their δc (slope b + f π), and between two contexts at one c proportional to δπ (slope e + f c).
 `zgrid/` answers it on one grid (`zgrid/zgrid.yaml`: π ∈ {0, 2K, 4K, 8K, 16K, 32K, 64K, 128K} × 14 chunk sizes from
 64 to 4096), from the simulator's cost model and on the node, with the same CSVs and plots. The asked view is
-|z₁ − z₂| (x) against |c₁ − c₂| (y), every pair of chunks at one π, with the iso-π lines of the bilinear fit (log axes,
-where those lines are parallel; `*_linear.png` on linear axes). The dual view is |π₁ − π₂| with iso-c lines, and a
-third shows the causal kernel's share of z. `zgrid/bilinear.py` holds the analysis: pairs, slices, fits and plots.
+|z₁ − z₂| (x) against |c₁ − c₂| (y), every pair of chunks at one π, with the iso-π lines of the bilinear fit, on
+linear axes: each line is a ray from the origin of slope 1 / (∂z/∂c), so a proportional shift is a point on its ray.
+A second row zooms in on π ≤ 8K, whose shifts the long contexts' scale squeezes against the y axis. The dual view is
+|π₁ − π₂| with iso-c lines (zoomed on c ≤ 512), and a third shows the causal kernel's share of z against π. `zgrid/bilinear.py` holds the analysis: pairs, slices, fits and plots.
 
 ### From the simulator
 

@@ -13,8 +13,8 @@ z's parts (they sum to it, checked):
 
 Writes into --out: sim_grid.csv (one row per model, layout, π, c), sim_pairs.csv (every pair of a slice),
 sim_slices.csv (z linear in c at each π, in π at each c), sim_fits.csv (the bilinear law at several π ranges, and
-with a c² term), and per model sim_<model>_dz_vs_dc.png (log axes), sim_<model>_dz_vs_dc_linear.png,
-sim_<model>_dz_vs_dpi.png, sim_<model>_quadratic_share.png; prints a summary.
+with a c² term), and per model sim_<model>_dz_vs_dc.png, sim_<model>_dz_vs_dpi.png (linear axes: every level, then
+the short ones zoomed) and sim_<model>_quadratic_share.png; prints a summary.
 """
 import argparse
 import math
@@ -126,9 +126,6 @@ def main() -> None:
         bilinear.plot_pairs(panels(), "c", arguments.out / f"sim_{model}_dz_vs_dc.png",
                             f"Pre-barrier latency shift vs chunk-size difference at fixed cached context, "
                             f"simulator ({model} law)", caption=caption)
-        bilinear.plot_pairs(panels(), "c", arguments.out / f"sim_{model}_dz_vs_dc_linear.png",
-                            f"Pre-barrier latency shift vs chunk-size difference at fixed cached context, "
-                            f"simulator ({model} law), linear axes", linear_axes=True, caption=caption)
         bilinear.plot_pairs(panels(), "pi", arguments.out / f"sim_{model}_dz_vs_dpi.png",
                             f"Pre-barrier latency shift vs cached-context difference at fixed chunk size, "
                             f"simulator ({model} law)", caption=caption)
