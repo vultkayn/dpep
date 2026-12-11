@@ -8,14 +8,15 @@ On the dev box, from grid.txt's lines typed back from the node (the medians per 
 z of a cell is the median over its repeats of the chunk forward's worker cost A_w on the chunk's replica
 (chunk_costs.jsonl worker_cost_ms: per layer, its first kernel to its gather's start, summed; analysis/traces.py).
 Its new-token kernel is FlashInfer's ragged prefill kernel (the chunk's causal attention, quadratic in c), its
-prefix kernel the paged one (the cached prefix, bilinear in (c, π)). The simulator's lines are sim/sim_fits.csv's
-(the wave law, carried to the same layout); simulator / measured z per cell are sim/sim_grid.csv's over the medians.
+prefix kernel the paged one (the cached prefix, bilinear in (c, π)). The simulator's lines are the two-segment fits
+of sim/sim_grid.csv's z (the wave law, carried to the same layout) on the measured cells; simulator / measured z per
+cell are sim/sim_grid.csv's over the medians.
 A window reduce_chunk_windows did not reduce yet (a stopped driver) is reduced first, if its traces are there.
 
 Writes into --out (default: the campaign directory): measured.csv (one row per traced chunk forward: layout, pi, c,
 repeat, z_ms, its kernels, the step log's graph and padding modes and padded tokens, the forward's GPU time),
 measured_grid.csv (per layout and cell: medians, n, repeat spread, the simulator's z), measured_pairs.csv,
-measured_slices.csv, measured_fits.csv, measured_dz_vs_dc.png, measured_dz_vs_dpi.png (linear axes: every level,
+measured_slices.csv, measured_fits.csv, measured_segments.csv, measured_dz_vs_dc.png, measured_dz_vs_dpi.png (linear axes: every level,
 then the short ones zoomed), measured_quadratic_share.png, summary.txt (printed: type it back) and grid.txt (the medians,
 to redraw all of this on the dev box).
 """
@@ -119,13 +120,10 @@ def read_csv(path: Path) -> list[dict]:
                  for key, value in row.items()} for row in csv.DictReader(source)]
 
 
-def simulator_reference(sim_dir: Path, fit_name: str) -> tuple[dict, dict]:
-    """sim_fits.csv's fit `fit_name` of the reference model per layout, and sim_grid.csv's z per (layout, π, c)."""
-    fits = {row["layout"]: row for row in read_csv(sim_dir / "sim_fits.csv")
-            if row["model"] == REFERENCE_MODEL and row["fit"] == fit_name}
-    z = {(row["layout"], int(row["pi"]), int(row["c"])): row["z_ms"] for row in read_csv(sim_dir / "sim_grid.csv")
-         if row["model"] == REFERENCE_MODEL}
-    return fits, z
+def simulator_reference(sim_dir: Path) -> dict:
+    """sim_grid.csv's z of the reference model per (layout, π, c)."""
+    return {(row["layout"], int(row["pi"]), int(row["c"])): row["z_ms"] for row in read_csv(sim_dir / "sim_grid.csv")
+            if row["model"] == REFERENCE_MODEL}
 
 
 def format_value(value) -> str:
@@ -274,14 +272,13 @@ def write_outputs(rows: list[dict], samples: list[dict], counts: dict, config: d
     """The CSVs, plots and summary (module docstring) of the grid rows, the summary closed by end_lines; returns the
     summary."""
     fit_min = config["fit_min_context_tokens"]
-    fit_name = f"pi>={fit_min}"
-    sim_fits, sim_z = simulator_reference(sim_dir, fit_name)
+    sim_z = simulator_reference(sim_dir)
     for row in rows:
         row["sim_z_ms"] = sim_z.get((row["layout"], row["pi"], row["c"]))
         row["sim_over_measured"] = row["sim_z_ms"] / row["z_ms"] if row["sim_z_ms"] else None
     layouts = sorted(dict.fromkeys(row["layout"] for row in rows), key=lambda layout: -layout_shape(config, layout)[0])
     analysis = bilinear.analyse(rows, ("layout",), fit_min)
-    pairs, slices, fits = bilinear.flat_tables(analysis, ("layout",))
+    pairs, slices, fits, segments = bilinear.flat_tables(analysis, ("layout",))
     out.mkdir(parents=True, exist_ok=True)
     if samples:
         bilinear.write_csv(out / "measured.csv", samples)
@@ -289,6 +286,7 @@ def write_outputs(rows: list[dict], samples: list[dict], counts: dict, config: d
     bilinear.write_csv(out / "measured_pairs.csv", pairs)
     bilinear.write_csv(out / "measured_slices.csv", slices)
     bilinear.write_csv(out / "measured_fits.csv", fits)
+    bilinear.write_csv(out / "measured_segments.csv", segments)
     (out / "grid.txt").write_text(grid_text(rows, header))
 
     lines = [header]
@@ -334,18 +332,17 @@ def write_outputs(rows: list[dict], samples: list[dict], counts: dict, config: d
                    else "medians per cell typed back from the node (grid.txt)")
     caption = (f"Measured on the 8×A100 node, Qwen3-Coder-30B-A3B: z = the chunk replica's worker cost A_w from its "
                f"kernel trace. {sample_note}.")
-    dashed = f" Dashed: the simulator's ({REFERENCE_MODEL} law) bilinear fit over π ≥ {bilinear.tokens_label(fit_min)}."
+    dashed = f" Dashed: the simulator's ({REFERENCE_MODEL} law) two-segment fits on the same cells."
 
     def panels(with_note: bool = True) -> list[dict]:
         out_panels = []
         for layout in layouts:
             result = analysis[(layout,)]
             d, t = layout_shape(config, layout)
-            reference = sim_fits.get(layout)
+            reference = [{"pi": row["pi"], "c": row["c"], "z_ms": sim_z[(layout, row["pi"], row["c"])]}
+                         for row in result["rows"] if sim_z.get((layout, row["pi"], row["c"]))]
             out_panels.append({"title": f"{layout} (d = {d}, attention TP {t})", "rows": result["rows"],
-                               "fit": result["headline"],
-                               "reference_fit": ({key: reference[key] for key in ("a", "b", "e", "f", "pi_min")}
-                                                 if reference else None),
+                               "reference_rows": reference or None,
                                "note": bilinear.headline_note(result) if with_note else ""})
         return out_panels
 

@@ -74,6 +74,54 @@ def slice_fits(rows: list[dict], along: str) -> dict[int, dict]:
     return fits
 
 
+SEGMENT_SIDE_SHIFTS = 2   # fit_two_segments: distinct |δx| on each side of the knee
+
+
+def fit_two_segments(pairs: list[dict]) -> dict | None:
+    """One level's pairs (pair_rows' at one value of the fixed key) fitted with two linear segments through the
+    origin, continuous at the knee k: δz = s₁ min(δx, k) + s₂ max(δx - k, 0), by least squares on δz, k the best of
+    the pairs' own δx with SEGMENT_SIDE_SHIFTS distinct δx on each side. δz proportional to δx gives s₂ = s₁; a
+    convex z (a c² term, a step) s₂ > s₁. Fewer distinct δx: one segment, s₂ = s₁ and knee None. Returns n, knee,
+    slope_1, slope_2 (ms per token), slope_ratio (s₂ / s₁), r2 and r2_one_segment (of δz, about its mean), or None
+    without a pair."""
+    if not pairs:
+        return None
+    dx = np.array([pair["dx"] for pair in pairs], dtype=float)
+    dz = np.array([pair["dz"] for pair in pairs], dtype=float)
+    total = float(((dz - dz.mean()) ** 2).sum())
+
+    def r2(sse: float) -> float:
+        return 1 - sse / total if total else 1.0
+
+    one = float(dx @ dz / (dx @ dx))
+    sse_one = float(((dz - one * dx) ** 2).sum())
+    best = (sse_one, None, (one, one))
+    distinct = sorted(set(dx.tolist()))
+    for knee in distinct[SEGMENT_SIDE_SHIFTS - 1:len(distinct) - SEGMENT_SIDE_SHIFTS]:
+        design = np.column_stack([np.minimum(dx, knee), np.maximum(dx - knee, 0)])
+        coefficients, *_ = np.linalg.lstsq(design, dz, rcond=None)
+        sse = float(((dz - design @ coefficients) ** 2).sum())
+        if best[1] is None or sse < best[0]:
+            best = (sse, knee, tuple(map(float, coefficients)))
+    sse, knee, (slope_1, slope_2) = best
+    return {"n": len(pairs), "knee": int(knee) if knee is not None else None, "slope_1": slope_1, "slope_2": slope_2,
+            "slope_ratio": slope_2 / slope_1 if slope_1 else math.nan, "r2": r2(sse), "r2_one_segment": r2(sse_one)}
+
+
+def two_segment_dz(fit: dict, dx: float) -> float:
+    """fit_two_segments' δz at δx."""
+    knee = fit["knee"] if fit["knee"] is not None else dx
+    return fit["slope_1"] * min(dx, knee) + fit["slope_2"] * max(dx - knee, 0)
+
+
+def level_segments(pairs: list[dict]) -> dict[int, dict]:
+    """fit_two_segments of pairs (pair_rows') at each value of the fixed key."""
+    by_fixed = defaultdict(list)
+    for pair in pairs:
+        by_fixed[pair["fixed"]].append(pair)
+    return {fixed: fit_two_segments(members) for fixed, members in sorted(by_fixed.items())}
+
+
 def fit_bilinear(rows: list[dict], pi_min: int = 0, quadratic: bool = False) -> dict:
     """z = a + b c + e π + f c π (+ q c² if quadratic) over the rows with π >= pi_min, by relative least squares
     (each residual over its z, as z spans decades): the coefficients (ms, ms per token, ms per token²), n, pi_min,
@@ -144,7 +192,7 @@ def analyse(rows: list[dict], group_keys: tuple[str, ...], fit_min: int) -> dict
     """The views above for each group of rows (by group_keys): {group: {rows, fits, headline, headline_min, slices,
     pairs}}. headline_min: headline_range's; headline: its fit, None without one. fits by π range ("pi>=N": the
     headline's, and FIT_RANGES' and fit_min's with twice the coefficients in cells) and "pi>=<headline_min>+c2", the
-    headline range with a c² term, given a cell per coefficient. Sets each row's z_bilinear_ms and bilinear_rel_err
+    headline range with a c² term, given a cell per coefficient. segments: {along: level_segments}. Sets each row's z_bilinear_ms and bilinear_rel_err
     (the headline fit's, NaN without one) and quadratic_share."""
     groups = {}
     for row in rows:
@@ -161,9 +209,10 @@ def analyse(rows: list[dict], group_keys: tuple[str, ...], fit_min: int) -> dict
             row["z_bilinear_ms"] = bilinear_z(headline, row["c"], row["pi"]) if headline else math.nan
             row["bilinear_rel_err"] = (row["z_bilinear_ms"] - row["z_ms"]) / row["z_ms"] if row["z_ms"] else math.nan
             row["quadratic_share"] = quadratic_share(row)
+        pairs = {along: pair_rows(members, along) for along in ALONG}
         analysis[group] = {"rows": members, "fits": fits, "headline": headline, "headline_min": headline_min,
-                           "slices": {along: slice_fits(members, along) for along in ALONG},
-                           "pairs": {along: pair_rows(members, along) for along in ALONG}}
+                           "slices": {along: slice_fits(members, along) for along in ALONG}, "pairs": pairs,
+                           "segments": {along: level_segments(pairs[along]) for along in ALONG}}
     return analysis
 
 
@@ -176,10 +225,11 @@ def headline_note(result: dict) -> str:
             f"{fit['rel_err_median']:.1%}, max {fit['rel_err_max']:.1%}")
 
 
-def flat_tables(analysis: dict, group_keys: tuple[str, ...]) -> tuple[list, list, list]:
-    """The pairs, slices and fits of analyse's result as CSV rows, each led by its group's keys. A pair carries
-    dz_bilinear, the headline fit's slope x dx (NaN without a fit), and its deviation from it."""
-    pairs, slices, fits = [], [], []
+def flat_tables(analysis: dict, group_keys: tuple[str, ...]) -> tuple[list, list, list, list]:
+    """The pairs, slices, fits and two-segment fits (per level) of analyse's result as CSV rows, each led by its
+    group's keys. A pair carries dz_bilinear, the headline fit's slope x dx (NaN without a fit), and its deviation
+    from it."""
+    pairs, slices, fits, segments = [], [], [], []
     for group, result in analysis.items():
         labels = dict(zip(group_keys, group))
         headline = result["headline"]
@@ -193,7 +243,10 @@ def flat_tables(analysis: dict, group_keys: tuple[str, ...]) -> tuple[list, list
                 slices.append({**labels, "along": along, "fixed": fixed, **fit})
         for name, fit in result["fits"].items():
             fits.append({**labels, "fit": name, **fit})
-    return pairs, slices, fits
+        for along, by_fixed in result["segments"].items():
+            for fixed, fit in by_fixed.items():
+                segments.append({**labels, "along": along, "fixed": fixed, **fit})
+    return pairs, slices, fits, segments
 
 
 def write_csv(path, rows: list[dict]) -> None:
@@ -251,6 +304,18 @@ def summary_lines(result: dict, fit_min: int) -> list[str]:
                      f"π {row['pi']})" + (f"; at π >= {tokens_label(4 * fit_min)}: max {max(long):.1%}" if long else ""))
     lines.append("  ∂z/∂c by π (ms/token): " + " ".join(f"{tokens_label(pi)} {s['slope']:.3g}"
                                                        for pi, s in sorted(result["slices"]["c"].items())))
+
+    def segments(along: str, fixed_min: int) -> str:
+        fits = [fit for fixed, fit in result["segments"][along].items()
+                if fixed >= fixed_min and fit and fit["knee"] is not None]
+        if not fits:
+            return f"fewer than {2 * SEGMENT_SIDE_SHIFTS} shifts per level"
+        ratios, knees = [fit["slope_ratio"] for fit in fits], [fit["knee"] for fit in fits]
+        return (f"{min(ratios):.2f}-{max(ratios):.2f}, knee δ{'c' if along == 'c' else 'π'} "
+                f"{tokens_label(min(knees))}-{tokens_label(max(knees))}")
+
+    lines.append(f"  two segments through 0, slope beyond the knee / before (1: proportional): δz on δc at each π >= "
+                 f"{label} {segments('c', fit_min)}; δz on δπ at each c {segments('pi', 0)}")
     return lines
 
 
@@ -300,12 +365,11 @@ def figure_margins(figure, caption: str, n_columns: int) -> tuple[str, float, fl
 
 def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = "") -> None:
     """|δz| (x, ms) against |δx| (y, tokens) of every pair of a slice, on linear axes, one column each of panels,
-    colored by the fixed key's level (a ramp per row): every level in the first row, those up to ZOOM_MAX[along] zoomed in the second.
-    Through each level's points, its iso line of the panel's bilinear fit, δx = δz / (∂z/∂x), a ray from the origin
-    (solid where the fit's π range holds it, dotted where it extrapolates below pi_min), and of its reference fit if
-    any (dashed: the simulator's beside a measurement). A point on its line is a shift proportional to δx. The axes
-    end past the points; a longer line is cut. panels: {title, rows, fit (fit_bilinear's), reference_fit (or None),
-    note}. Writes path (PNG)."""
+    colored by the fixed key's level (a ramp per row, dots and crosses alternating): every level in the first row,
+    those up to ZOOM_MAX[along] zoomed in the second. Through each level's points, its two-segment fit
+    (fit_two_segments: two rays joined at the knee, one if they have the same slope) of the panel's rows (solid) and
+    of its reference rows if any (dashed: the simulator's on the same cells, beside a measurement). The axes end past
+    the points; a longer line is cut. panels: {title, rows, reference_rows (or None), note}. Writes path (PNG)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -317,6 +381,9 @@ def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = 
     for column, panel in enumerate(panels):
         pairs = pair_rows(panel["rows"], along)
         all_levels = sorted({pair["fixed"] for pair in pairs})
+        fits = [(level_segments(pairs), "-")]
+        if panel.get("reference_rows"):
+            fits.append((level_segments(pair_rows(panel["reference_rows"], along)), "--"))
         zoomed = [level for level in all_levels if level <= ZOOM_MAX[along]]
         for row, levels in enumerate((all_levels, zoomed)):
             axes = grid[row][column]
@@ -331,13 +398,13 @@ def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = 
                 axes.scatter([pair["dz"] for pair in members], [pair["dx"] for pair in members],
                              s=18 if markers[level] == "o" else 30, marker=markers[level], color=colors[level],
                              edgecolors="white", linewidths=0.5, zorder=3)
-                for fit, style in ((panel.get("fit"), "-"), (panel.get("reference_fit"), "--")):
-                    slope = bilinear_slope(fit, along, level) if fit else 0
-                    if slope <= 0:
+                for by_level, style in fits:
+                    fit = by_level.get(level)
+                    if not fit:
                         continue
-                    dx_line = np.array([0, max(pair["dx"] for pair in members) * 1.05])
-                    below_range = along == "c" and level < fit["pi_min"]
-                    axes.plot(dx_line * slope, dx_line, linestyle=":" if style == "-" and below_range else style,
+                    dx_end = max(pair["dx"] for pair in members) * 1.05
+                    dx_line = [0, fit["knee"], dx_end] if fit["knee"] is not None else [0, dx_end]
+                    axes.plot([two_segment_dz(fit, dx) for dx in dx_line], dx_line, linestyle=style,
                               color=colors[level], linewidth=1.6 if style == "-" else 1.1,
                               alpha=1.0 if style == "-" else 0.75, zorder=2)
             axes.set_xlim(0, max(pair["dz"] for pair in shown) * 1.08 or 1)
@@ -365,10 +432,10 @@ def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = 
                         title=f"iso-{level_name} lines", title_fontsize=7)
     style_handles = [Line2D([], [], color=MUTED, marker="o", linestyle="none", markersize=4,
                             label=f"a pair of grid points at one {level_name} (dots and crosses alternate by level)"),
-                     Line2D([], [], color=MUTED, linestyle="-", label="bilinear fit: δ = δz / (∂z/∂x)"),
-                     Line2D([], [], color=MUTED, linestyle=":", label="the fit below its π range (extrapolated)")]
-    if any(panel.get("reference_fit") for panel in panels):
-        style_handles.append(Line2D([], [], color=MUTED, linestyle="--", label="simulator's bilinear fit"))
+                     Line2D([], [], color=MUTED, linestyle="-",
+                            label=f"two-segment fit per {level_name}, through 0, joined at a knee")]
+    if any(panel.get("reference_rows") for panel in panels):
+        style_handles.append(Line2D([], [], color=MUTED, linestyle="--", label="simulator's, on the same cells"))
     figure.legend(handles=style_handles, loc="lower center", ncol=len(style_handles), fontsize=7.5, frameon=False)
     figure.suptitle(title, fontsize=11, color=INK, x=0.01, ha="left")
     caption, bottom, top = figure_margins(figure, caption, len(panels))

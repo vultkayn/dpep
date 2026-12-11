@@ -313,10 +313,12 @@ z = a + b c + e π + f c π, the causal attention's c² term marginal? Then a sh
 proportional to their δc (slope b + f π), and between two contexts at one c proportional to δπ (slope e + f c).
 `zgrid/` answers it on one grid (`zgrid/zgrid.yaml`: π ∈ {0, 2K, 4K, 8K, 16K, 32K, 64K, 128K} × 14 chunk sizes from
 64 to 4096), from the simulator's cost model and on the node, with the same CSVs and plots. The asked view is
-|z₁ − z₂| (x) against |c₁ − c₂| (y), every pair of chunks at one π, with the iso-π lines of the bilinear fit, on
-linear axes: each line is a ray from the origin of slope 1 / (∂z/∂c), so a proportional shift is a point on its ray.
-A second row zooms in on π ≤ 8K, whose shifts the long contexts' scale squeezes against the y axis. The dual view is
-|π₁ − π₂| with iso-c lines (zoomed on c ≤ 512), and a third shows the causal kernel's share of z against π. `zgrid/bilinear.py` holds the analysis: pairs, slices, fits and plots.
+|z₁ − z₂| (x) against |c₁ − c₂| (y), every pair of chunks at one π, on linear axes. Each π's line is its pairs'
+two-segment fit: two rays through the origin joined at a knee, δz = s₁ δc up to it and s₂ beyond, the knee placed by
+least squares. Proportional shifts make one straight ray, s₂ / s₁ = 1; a c² term bends it outward (s₂ > s₁). A second
+row zooms in on π ≤ 8K, whose shifts the long contexts' scale squeezes against the y axis. The dual view is
+|π₁ − π₂| with iso-c lines (zoomed on c ≤ 512), and a third shows the causal kernel's share of z against π.
+`zgrid/bilinear.py` holds the analysis: pairs, slices, the bilinear and two-segment fits, and the plots.
 
 ### From the simulator
 
@@ -324,7 +326,7 @@ A second row zooms in on π ≤ 8K, whose shifts the long contexts' scale squeez
 `CostModel.pre_barrier_latency([(c, π)], [])`, one chunk alone in its batch, at each layout with both A100 fits (the
 wave law, current, and the pairs law, the pod's), carried by `for_deployment`. It writes `zgrid/sim/`: `sim_grid.csv`
 (z and its parts: the cached-prefix kernel, the new-token causal kernel, γ c, the attention-TP collectives),
-`sim_pairs.csv`, `sim_slices.csv`, `sim_fits.csv`, `summary.txt` and the plots `sim_<law>_*.png`. Fit over π ≥ 8K
+`sim_pairs.csv`, `sim_slices.csv`, `sim_fits.csv`, `sim_segments.csv`, `summary.txt` and the plots `sim_<law>_*.png`. Fit over π ≥ 8K
 (thunderagent-replay bf35c0e, whose cost model is main's):
 
 | Law, layout | bilinear fit: R², \|rel err\| median / max | δz vs δc at one π ≥ 8K, off proportional: median / max | δz vs δπ at one c: median / max | causal kernel / z, max at π ≥ 8K / ≥ 32K |
@@ -335,6 +337,11 @@ wave law, current, and the pairs law, the pod's), carried by `for_deployment`. I
 | pairs, S-D8 | 0.9994, 1.2 % / 13.3 % | 3.0 % / 18.4 % | 0 / 0 (exact) | 20.1 % / 7.6 % |
 | pairs, S-D4 | 0.9995, 1.1 % / 11.4 % | 2.9 % / 16.8 % | 0 / 0 | 18.2 % / 7.4 % |
 | pairs, S-D2 | 0.9995, 1.0 % / 9.3 % | 2.7 % / 14.3 % | 0 / 0 | 15.4 % / 6.8 % |
+
+The two-segment fits (`sim_segments.csv`), s₂ / s₁ over the levels: the pairs law 1.02-1.22 along c at π ≥ 8K (its
+c² term) and 1.00 along π; the wave law 0.50-1.19 along c (the staircase, below) and 0.42-0.98 along π, its knee at
+δπ = 4K. z rises faster below π = 4K, most at small c (c = 64 at t = 4: +0.67 ms per 2K up to 4K, +0.08 ms from 4K
+to 8K).
 
 - **Claim 2, δz ∝ δπ at one c, holds.** It is exact in the pairs law. In the wave law it holds to a median of 0.1-0.4 %;
   its maxima are pairs of small c next to π = 0, where FlashInfer's KV split changes.
@@ -369,7 +376,7 @@ Type back the whole `summary.txt`. After the layouts it lists the cells not meas
 start, its cell, the driver's error and server.log's lines on it (the first traceback, the out-of-memory, CUDA, NCCL
 or watchdog lines). The plots and CSVs
 stay on the node, in `$IV_DATA/native/results/zgrid/<campaign>/`: `measured_dz_vs_dc.png` is the asked view, with
-the simulator's iso lines dashed. To redraw them on the dev box, paste back `grid.txt` (the medians, 3 lines per π
+the simulator's two-segment fits on the same cells dashed. To redraw them on the dev box, paste back `grid.txt` (the medians, 3 lines per π
 and layout) and run `python -m agentic_prefill.zgrid.summarize --from-grid grid.txt --out <dir>`. The plots need
 matplotlib, which SGLang's venv may lack: without it the summary says so, and the CSVs and `grid.txt` are written all
 the same.

@@ -412,6 +412,22 @@ class ZgridTest(unittest.TestCase):
         self.assertEqual(len(pairs), 9)
         self.assertEqual(bilinear.tokens_label(131072), "128K")
 
+        # Two segments: a knee where δz's slope triples is found; proportional shifts give one slope.
+        kinked = [{"fixed": 0, "dx": dx, "dz": dx if dx <= 100 else 100 + 3 * (dx - 100)} for dx in (25, 50, 100, 200, 400)]
+        fit = bilinear.fit_two_segments(kinked)
+        self.assertEqual(fit["knee"], 100)
+        self.assertAlmostEqual(fit["slope_1"], 1.0)
+        self.assertAlmostEqual(fit["slope_2"], 3.0)
+        self.assertAlmostEqual(fit["r2"], 1.0)
+        self.assertLess(fit["r2_one_segment"], 0.99)
+        self.assertAlmostEqual(bilinear.two_segment_dz(fit, 300), 700.0)
+        straight = bilinear.fit_two_segments([{**pair, "dz": 2.0 * pair["dx"]} for pair in kinked])
+        self.assertAlmostEqual(straight["slope_ratio"], 1.0)
+        few = bilinear.fit_two_segments(kinked[:3])
+        self.assertIsNone(few["knee"])
+        self.assertEqual(few["slope_1"], few["slope_2"])
+        self.assertIsNone(bilinear.fit_two_segments([]))
+
         # The staircase line: at the largest π holding a pair, z's ratio across it, measured and the simulator's.
         members = [{"pi": pi, "c": c, "z_ms": z} for pi, c, z in
                    ((131072, 384, 100.0), (131072, 448, 200.0), (65536, 832, 1.0), (65536, 896, 2.0))]
@@ -436,10 +452,10 @@ class ZgridTest(unittest.TestCase):
         self.assertIsNone(sparse["headline"])
         self.assertTrue(math.isnan(sparse["rows"][0]["z_bilinear_ms"]))
         self.assertEqual(bilinear.summary_lines(sparse, 8192)[0], "  bilinear fit: 3 cells, fewer than its 4 coefficients")
-        pairs_rows, _, _ = bilinear.flat_tables({("S-D2",): sparse}, ("layout",))
+        pairs_rows, _, _, _ = bilinear.flat_tables({("S-D2",): sparse}, ("layout",))
         self.assertTrue(all(math.isnan(pair["dz_bilinear"]) for pair in pairs_rows))
         out = Path(self.directory.name)
-        bilinear.plot_pairs([{"title": "S-D2", "rows": sparse["rows"], "fit": None,
+        bilinear.plot_pairs([{"title": "S-D2", "rows": sparse["rows"],
                               "note": bilinear.headline_note(sparse)}], "c", out / "sparse.png", "sparse")
         self.assertTrue((out / "sparse.png").exists())
 
