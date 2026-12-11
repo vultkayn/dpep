@@ -17,7 +17,8 @@ Writes into --out (default: the campaign directory): measured.csv (one row per t
 repeat, z_ms, its kernels, the step log's graph and padding modes and padded tokens, the forward's GPU time),
 measured_grid.csv (per layout and cell: medians, n, repeat spread, the simulator's z), measured_pairs.csv,
 measured_slices.csv, measured_fits.csv, measured_segments.csv, measured_z_vs_c.png (z itself),
-measured_dz_vs_dc.png, measured_dz_vs_dpi.png (linear axes: every level, then the short ones zoomed),
+measured_dz_vs_dc.png, measured_dz_vs_dc_signed.png (z₁ - z₂ against c₁ - c₂, each pair both ways),
+measured_dz_vs_dpi.png (linear axes: every level, then the short ones zoomed),
 measured_quadratic_share.png, summary.txt (printed: type it back) and grid.txt (the medians, to redraw all of this on
 the dev box).
 """
@@ -353,6 +354,9 @@ def write_outputs(rows: list[dict], samples: list[dict], counts: dict, config: d
     bilinear.plot_pairs(panels(), "c", out / "measured_dz_vs_dc.png",
                         "Pre-barrier latency shift vs chunk-size difference at fixed cached context, measured",
                         caption=caption + dashed)
+    bilinear.plot_pairs(panels(), "c", out / "measured_dz_vs_dc_signed.png",
+                        "Pre-barrier latency shift vs chunk-size difference at fixed cached context, signed, measured",
+                        caption=caption + dashed, signed=True)
     bilinear.plot_pairs(panels(), "pi", out / "measured_dz_vs_dpi.png",
                         "Pre-barrier latency shift vs cached-context difference at fixed chunk size, measured",
                         caption=caption + dashed)

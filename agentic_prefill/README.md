@@ -378,7 +378,9 @@ Type back the whole `summary.txt`. After the layouts it lists the cells not meas
 start, its cell, the driver's error and server.log's lines on it (the first traceback, the out-of-memory, CUDA, NCCL
 or watchdog lines). The plots and CSVs
 stay on the node, in `$IV_DATA/native/results/zgrid/<campaign>/`: `measured_dz_vs_dc.png` is the asked view, with
-the simulator's two-segment fits on the same cells dashed. To redraw them on the dev box, paste back `grid.txt` (the medians, 3 lines per π
+the simulator's two-segment fits on the same cells dashed. `measured_dz_vs_dc_signed.png` is the same view with
+signed differences, z₁ − z₂ against c₁ − c₂, each pair in both orders and its fits through the origin both ways: a
+pair whose larger chunk ran faster falls in the upper-left quadrant (and, mirrored, the lower-right). To redraw them on the dev box, paste back `grid.txt` (the medians, 3 lines per π
 and layout) and run `python -m agentic_prefill.zgrid.summarize --from-grid grid.txt --out <dir>`. The plots need
 matplotlib, which SGLang's venv may lack: without it the summary says so, and the CSVs and `grid.txt` are written all
 the same.

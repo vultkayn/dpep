@@ -35,7 +35,7 @@ def tokens_label(tokens: int) -> str:
 
 def pair_rows(rows: list[dict], along: str) -> list[dict]:
     """Every pair of rows sharing the fixed key, along x ("c": pairs of chunks at one π; "pi": pairs of contexts at
-    one c): fixed, x1 < x2, dx = x2 - x1, z1, z2, dz = |z2 - z1|."""
+    one c): fixed, x1 < x2, dx = x2 - x1, z1, z2, dz = |z2 - z1|, dz_signed = z2 - z1 (< 0: the larger x faster)."""
     fixed_key, x_key = ALONG[along]
     by_fixed = defaultdict(list)
     for row in rows:
@@ -45,7 +45,7 @@ def pair_rows(rows: list[dict], along: str) -> list[dict]:
         for low, high in combinations(sorted(members, key=lambda row: row[x_key]), 2):
             pairs.append({"along": along, "fixed": fixed, "x1": low[x_key], "x2": high[x_key],
                           "dx": high[x_key] - low[x_key], "z1": low["z_ms"], "z2": high["z_ms"],
-                          "dz": abs(high["z_ms"] - low["z_ms"])})
+                          "dz": abs(high["z_ms"] - low["z_ms"]), "dz_signed": high["z_ms"] - low["z_ms"]})
     return pairs
 
 
@@ -363,13 +363,16 @@ def figure_margins(figure, caption: str, n_columns: int) -> tuple[str, float, fl
     return caption, (0.28 + 0.14 * lines) / height, 1 - 0.25 / height
 
 
-def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = "") -> None:
+def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = "", signed: bool = False) -> None:
     """|δz| (x, ms) against |δx| (y, tokens) of every pair of a slice, on linear axes, one column each of panels,
     colored by the fixed key's level (a ramp per row, dots and crosses alternating): every level in the first row,
     those up to ZOOM_MAX[along] zoomed in the second. Through each level's points, its two-segment fit
     (fit_two_segments: two rays joined at the knee, one if they have the same slope) of the panel's rows (solid) and
     of its reference rows if any (dashed: the simulator's on the same cells, beside a measurement). The axes end past
-    the points; a longer line is cut. panels: {title, rows, reference_rows (or None), note}. Writes path (PNG)."""
+    the points; a longer line is cut. panels: {title, rows, reference_rows (or None), note}. Writes path (PNG).
+    signed: z₁ - z₂ against x₁ - x₂ instead, each pair in both orders (point-symmetric through the origin), the fits
+    of the signed shifts (dz_signed) drawn through it both ways: a pair whose larger x was faster falls on the left
+    of the origin's upper half."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -379,11 +382,14 @@ def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = 
     level_name = "π" if along == "c" else "c"
     figure, grid = plt.subplots(2, len(panels), figsize=(4.6 * len(panels), 8.4), squeeze=False)
     for column, panel in enumerate(panels):
-        pairs = pair_rows(panel["rows"], along)
+        def shifts(rows: list[dict]) -> list[dict]:   # the pairs, dz the signed shift if signed
+            return [{**pair, "dz": pair["dz_signed"]} if signed else pair for pair in pair_rows(rows, along)]
+
+        pairs = shifts(panel["rows"])
         all_levels = sorted({pair["fixed"] for pair in pairs})
         fits = [(level_segments(pairs), "-")]
         if panel.get("reference_rows"):
-            fits.append((level_segments(pair_rows(panel["reference_rows"], along)), "--"))
+            fits.append((level_segments(shifts(panel["reference_rows"])), "--"))
         zoomed = [level for level in all_levels if level <= ZOOM_MAX[along]]
         for row, levels in enumerate((all_levels, zoomed)):
             axes = grid[row][column]
@@ -395,7 +401,9 @@ def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = 
                 continue
             for level in levels:
                 members = [pair for pair in shown if pair["fixed"] == level]
-                axes.scatter([pair["dz"] for pair in members], [pair["dx"] for pair in members],
+                sides = (1, -1) if signed else (1,)
+                axes.scatter([side * pair["dz"] for side in sides for pair in members],
+                             [side * pair["dx"] for side in sides for pair in members],
                              s=18 if markers[level] == "o" else 30, marker=markers[level], color=colors[level],
                              edgecolors="white", linewidths=0.5, zorder=3)
                 for by_level, style in fits:
@@ -404,11 +412,19 @@ def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = 
                         continue
                     dx_end = max(pair["dx"] for pair in members) * 1.05
                     dx_line = [0, fit["knee"], dx_end] if fit["knee"] is not None else [0, dx_end]
-                    axes.plot([two_segment_dz(fit, dx) for dx in dx_line], dx_line, linestyle=style,
+                    if signed:   # through the origin both ways
+                        dx_line = [-dx for dx in reversed(dx_line[1:])] + dx_line
+                    axes.plot([math.copysign(two_segment_dz(fit, abs(dx)), dx) for dx in dx_line], dx_line,
+                              linestyle=style,
                               color=colors[level], linewidth=1.6 if style == "-" else 1.1,
                               alpha=1.0 if style == "-" else 0.75, zorder=2)
-            axes.set_xlim(0, max(pair["dz"] for pair in shown) * 1.08 or 1)
-            axes.set_ylim(0, max(pair["dx"] for pair in shown) * 1.08 or 1)
+            x_end = max(abs(pair["dz"]) for pair in shown) * 1.08 or 1
+            y_end = max(pair["dx"] for pair in shown) * 1.08 or 1
+            axes.set_xlim(-x_end if signed else 0, x_end)
+            axes.set_ylim(-y_end if signed else 0, y_end)
+            if signed:
+                axes.axhline(0, color=MUTED, linewidth=0.7, zorder=1)
+                axes.axvline(0, color=MUTED, linewidth=0.7, zorder=1)
             if along == "pi":   # π's ticks at powers of 2, in K
                 step = 2 ** max(0, math.floor(math.log2(max(pair["dx"] for pair in shown) / 8 or 1)))
                 axes.yaxis.set_major_locator(MultipleLocator(step))
@@ -422,8 +438,9 @@ def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = 
             else:
                 axes.set_title(f"{panel['title']}: {level_name} ≤ {tokens_label(ZOOM_MAX[along])}, zoomed", fontsize=9,
                                color=INK, loc="left")
-            axes.set_xlabel("|z₁ − z₂|, pre-barrier latency shift (ms)", fontsize=9, color=INK)
-            axes.set_ylabel(f"|{'c₁ − c₂' if along == 'c' else 'π₁ − π₂'}| "
+            bars = "" if signed else "|"
+            axes.set_xlabel(f"{bars}z₁ − z₂{bars}, pre-barrier latency shift (ms)", fontsize=9, color=INK)
+            axes.set_ylabel(f"{bars}{'c₁ − c₂' if along == 'c' else 'π₁ − π₂'}{bars} "
                             f"({'chunk' if along == 'c' else 'cached context'} tokens)", fontsize=9, color=INK)
             handles = [Line2D([], [], color=colors[level], marker=markers[level], linestyle="-",
                               markersize=4.5 if markers[level] == "o" else 6, markeredgecolor="white",
@@ -431,9 +448,11 @@ def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = 
             axes.legend(handles=handles, fontsize=7, frameon=False, loc="lower right",
                         title=f"iso-{level_name} lines", title_fontsize=7)
     style_handles = [Line2D([], [], color=MUTED, marker="o", linestyle="none", markersize=4,
-                            label=f"a pair of grid points at one {level_name} (dots and crosses alternate by level)"),
+                            label=f"a pair of grid points at one {level_name}{', both orders' if signed else ''} "
+                                  "(dots and crosses alternate by level)"),
                      Line2D([], [], color=MUTED, linestyle="-",
-                            label=f"two-segment fit per {level_name}, through 0, joined at a knee")]
+                            label=f"two-segment fit per {level_name}{' of the signed shifts' if signed else ''}, "
+                                  "through 0, joined at a knee")]
     if any(panel.get("reference_rows") for panel in panels):
         style_handles.append(Line2D([], [], color=MUTED, linestyle="--", label="simulator's, on the same cells"))
     figure.legend(handles=style_handles, loc="lower center", ncol=len(style_handles), fontsize=7.5, frameon=False)
