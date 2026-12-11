@@ -446,32 +446,39 @@ def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = 
     plt.close(figure)
 
 
+SMALL_CHUNKS = 512   # plot_z_vs_c's third row: the chunks below this, every π
+
+
 def plot_z_vs_c(panels: list[dict], path, title: str, caption: str = "") -> None:
     """z itself (y, ms) against the chunk size c (x, tokens) on linear axes, a line per π through its cells, one column
     each of panels, colored by π (a ramp per row, dots and crosses alternating): every π in the first row, those up
-    to ZOOM_MAX["c"] zoomed in the second. The reference rows if any are drawn dashed (the simulator's z on the same
-    cells, beside a measurement). panels: {title, rows, reference_rows (or None), note}. Writes path (PNG)."""
+    to ZOOM_MAX["c"] zoomed in the second, every π at c < SMALL_CHUNKS in the third. The reference rows if any are
+    drawn dashed (the simulator's z on the same cells, beside a measurement). panels: {title, rows, reference_rows
+    (or None), note}. Writes path (PNG)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
     from matplotlib.ticker import FuncFormatter, MultipleLocator
 
-    figure, grid = plt.subplots(2, len(panels), figsize=(4.6 * len(panels), 8.4), squeeze=False)
+    figure, grid = plt.subplots(3, len(panels), figsize=(4.6 * len(panels), 12.4), squeeze=False)
     for column, panel in enumerate(panels):
         all_levels = sorted({row["pi"] for row in panel["rows"]})
         zoomed = [level for level in all_levels if level <= ZOOM_MAX["c"]]
-        for row_index, levels in enumerate((all_levels, zoomed)):
+        views = ((all_levels, math.inf, ""), (zoomed, math.inf, f"π ≤ {tokens_label(ZOOM_MAX['c'])}, zoomed"),
+                 (all_levels, SMALL_CHUNKS, f"c < {tokens_label(SMALL_CHUNKS)}, zoomed"))
+        for row_index, (levels, c_below, zoom_title) in enumerate(views):
             axes = grid[row_index][column]
             colors = level_colors(levels, "c")   # the row's own ramp, so the zoomed levels stay apart
             markers = level_markers(levels)
-            shown = [row for row in panel["rows"] if row["pi"] in levels]
+            shown = [row for row in panel["rows"] if row["pi"] in levels and row["c"] < c_below]
             if not shown:
                 axes.axis("off")
                 continue
             for level in levels:
                 for rows, style in ((panel["rows"], "-"), (panel.get("reference_rows") or [], "--")):
-                    members = sorted((row for row in rows if row["pi"] == level), key=lambda row: row["c"])
+                    members = sorted((row for row in rows if row["pi"] == level and row["c"] < c_below),
+                                     key=lambda row: row["c"])
                     if not members:
                         continue
                     solid = style == "-"
@@ -480,7 +487,7 @@ def plot_z_vs_c(panels: list[dict], path, title: str, caption: str = "") -> None
                               marker=markers[level] if solid else None,
                               markersize=4.5 if markers[level] == "o" else 6, markeredgecolor="white",
                               markeredgewidth=0.5, zorder=3 if solid else 2)
-            axes.set_xlim(0, max(row["c"] for row in shown) * 1.03)
+            axes.set_xlim(0, min(max(row["c"] for row in shown) * 1.03, c_below))
             axes.set_ylim(0, max(row["z_ms"] for row in shown) * 1.06 or 1)
             axes.xaxis.set_major_locator(MultipleLocator(2 ** max(0, math.floor(math.log2(max(row["c"] for row in shown) / 4)))))
             axes.xaxis.set_major_formatter(FuncFormatter(lambda value, _: tokens_label(int(value))))
@@ -491,8 +498,7 @@ def plot_z_vs_c(panels: list[dict], path, title: str, caption: str = "") -> None
                 if note:
                     axes.text(0, 1.015, note, transform=axes.transAxes, fontsize=7, color=MUTED, va="bottom", ha="left")
             else:
-                axes.set_title(f"{panel['title']}: π ≤ {tokens_label(ZOOM_MAX['c'])}, zoomed", fontsize=9, color=INK,
-                               loc="left")
+                axes.set_title(f"{panel['title']}: {zoom_title}", fontsize=9, color=INK, loc="left")
             axes.set_xlabel("c, chunk size (tokens)", fontsize=9, color=INK)
             axes.set_ylabel("z, pre-barrier latency (ms)", fontsize=9, color=INK)
             handles = [Line2D([], [], color=colors[level], marker=markers[level], linestyle="-",

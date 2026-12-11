@@ -318,7 +318,7 @@ two-segment fit: two rays through the origin joined at a knee, δz = s₁ δc up
 least squares. Proportional shifts make one straight ray, s₂ / s₁ = 1; a c² term bends it outward (s₂ > s₁). A second
 row zooms in on π ≤ 8K, whose shifts the long contexts' scale squeezes against the y axis. The dual view is
 |π₁ − π₂| with iso-c lines (zoomed on c ≤ 512). `*_z_vs_c.png` shows z itself against c, a line per π (zoomed
-likewise; on the node, the simulator's z on the same cells dashed), and a last plot the causal kernel's share of z
+likewise, and a third row on every π at c < 512; on the node, the simulator's z on the same cells dashed), and a last plot the causal kernel's share of z
 against π.
 `zgrid/bilinear.py` holds the analysis: pairs, slices, the bilinear and two-segment fits, and the plots.
 
