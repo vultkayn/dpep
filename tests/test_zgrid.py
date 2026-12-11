@@ -282,7 +282,7 @@ class ZgridTest(unittest.TestCase):
         self.assertIn("T-D4 (d 4, t 1): 12 cells, 24 traced chunk forwards", summary)
         self.assertIn("R² 1.0000", summary)
         for name in ("measured.csv", "measured_pairs.csv", "measured_slices.csv", "measured_dz_vs_dc.png",
-                     "measured_dz_vs_dpi.png", "measured_quadratic_share.png"):
+                     "measured_dz_vs_dpi.png", "measured_quadratic_share.png", "measured_z_vs_c.png"):
             self.assertTrue((out / name).exists(), name)
 
         # grid.txt typed back gives the same grid and fit on the dev box.
