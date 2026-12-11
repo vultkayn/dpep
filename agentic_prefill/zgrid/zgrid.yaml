@@ -56,6 +56,14 @@ engine:                  # over configs/engine.yaml (its plugins, server_env and
   server_flags:
     max_running_requests: 512   # global
   mem_fraction_static: null     # SGLang's own if null; the readback fails if a replica's KV pool cannot hold its need
+  mem_fraction_static_by_engine:  # over mem_fraction_static, per layout (e2/plan.py mem_fraction_static). SGLang's own
+                                # reserves ~1.5 MB per token of the global --chunked-prefill-size for activations,
+                                # d x 4,096 here: at S-D8 ~48 GB per GPU, 0.351, ~190K KV tokens per replica on free
+                                # GPUs (E2) for a need of 135,176, and 75,639 in full's first start (node, 2026-12-11:
+                                # ~11 GB of the GPUs taken elsewhere, as the smoke's S-D8 had passed). 0.5, E2's at S-D8
+                                # c = 4,096: ~320K KV tokens and ~40 GB to activations (estimates). z does not depend
+                                # on the pool's size
+    S-D8: 0.5
   require_tuned_moe: false      # true: fail the readback without the tuned MoE config (else a warning)
 
 keep_traces: false       # true: keep every window's trace files after the reduction (~10 MB per window at d = 8);

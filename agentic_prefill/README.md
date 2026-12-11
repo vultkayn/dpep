@@ -305,7 +305,8 @@ the same.
 What a cell measures (`zgrid/run.py`'s docstring):
 - **Engine.** One engine per layout: E2's flags, separate batching (SGLang's default), and a per-replica chunk budget
   of 4096, so every injection is one chunk. Every c of the grid is a prefill CUDA-graph capture size, so the chunk's
-  rank runs no pad rows.
+  rank runs no pad rows. S-D8 runs at `--mem-fraction-static 0.5`, E2's (`zgrid.yaml`
+  `engine.mem_fraction_static_by_engine`): SGLang's own, 0.351 there, leaves ~5 GB of KV margin on free GPUs.
 - **Cells.** P2's cells driver (`client/inject.py` `run_cells`) runs one cell per (π, c): E2's decode population on
   every replica but replica 0, then profiled injections on replica 0 (a mock prefix of π tokens, c new ones). Replica
   0 holds nothing else, so the chunk is alone in its batch (P2's I-split); the other replicas keep the forwards
