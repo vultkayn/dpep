@@ -234,6 +234,77 @@ Every engine takes `configs/engine.yaml`'s image, plugins, environment and serve
 Tests: `python -m unittest discover -s tests` (the driver against `tests/fake_engine.py`, a CPU stand-in for the
 server and its step log, in `tests/test_agentic_e2.py`).
 
+## E1: chunk cost against cached context
+
+The time Δ a prefill chunk of c new tokens adds to a decode iteration, against the prefill's cached context K
+(PROTOCOL.md "E1", H1 and H1b), on S-D4 with one replica active (user, 2026-12-11; the protocol's schedule, step 2).
+Replica 0 decodes B requests at context K_d and receives the injected prefill. Replicas 1-3 hold no request and run
+IDLE forwards in DP attention's lockstep. `e1/e1.yaml` holds the grids, `e1/plan.py` the engines and runs, `e1/run.py`
+the driver, `e1/summarize.py` the analysis. Each run starts a fresh population of B decodes at K_d on replica 0 (mock
+prefixes) and lets it settle (16 forwards). It then places its events, each held by the forward gate
+(`ivsg/forward_gate.py`) until its forward, with decode-only forwards before the first (≥32, which give T_dec) and
+between them (24):
+- an **injection run** places 2 or 3 append-prefills of P new tokens after K cached ones, ⌈P/c⌉ chunks on
+  consecutive forwards. The context of K is a mock prefix, cached after its first use, as an agent's turns reuse
+  theirs. K = 0 is the protocol's control for a chunk's fixed cost (lost CUDA graphs, launch overhead);
+- a **phantom run** places 1 or 2 phantom decodes: one more decode of context K beside the B (a mock prefix of
+  K − 1 tokens, one new token, 69 output tokens). It is the protocol's control for the reading of cached KV.
+
+Each engine start first runs an unmeasured warm-up at its largest (P, K) (JIT compiles, allocator growth). A run
+fails, and is retried once on a fresh engine, if an event missed its cached context, ran off replica 0 or before its
+forward, if two events overlapped, if a request was retracted or if the population ended before the abort; an event
+that reached its forward late is recorded, not failed. The step log (`ivsg/steplog.py`) times every forward and
+records which forward ran every chunk.
+
+**Engines.** One per (batching, c), since the chunk budget is a launch flag, and for mixed batching one per B too:
+SGLang counts the running decodes against a mixed batch's budget, so a chunk of c needs a budget of c + B per replica
+(`--chunked-prefill-size` 4(c + B)), while a separate engine's is c whatever B. The rest is E2's ("Engine" above).
+The readback fails if replica 0's KV pool cannot hold the population, one event and its context (~184K tokens in
+smoke, ~204K in small).
+
+| Campaign | Grid (B = 8, K_d = 16K) | Size (estimates) |
+|---|---|---|
+| `smoke` | mixed, c = 512, P = 2,000, K ∈ {0, 48K}, phantom K = 48K; 2 injections, 1 phantom per run | 1 engine, 3 measured runs (2 injection, 1 phantom), ~10 min plus ~10 min of JIT compiles at the first start |
+| `small` | mixed and separate, c ∈ {64, 512, 2048} (2048: P = 2,000 in one chunk), P ∈ {2,000, 4,000}, K ∈ {0, 16K, 32K, 64K}, phantom K ∈ {16K, 32K, 64K}; 3 injections, 2 phantoms per run | 6 engines, 51 measured runs (48 injection, 3 phantom), ~0.8 h |
+
+| Command | What it does |
+|---|---|
+| `python3 -m agentic_prefill.e1.plan small` | the plan: engines, runs, KV need, time estimate (CPU only, anywhere) |
+| `bash agentic_prefill/native/e1_run.sh smoke` | **first**: one engine, both kinds of run, detached (`--foreground` keeps it in the terminal) |
+| `bash agentic_prefill/native/e1_summarize.sh smoke` | its summary |
+| `bash agentic_prefill/native/e1_run.sh small` | the small grid, detached; the same command resumes it (finished runs skipped) |
+| `tail -f $IV_DATA/native/results/e1/<campaign>/driver-*.log` | progress: one line per run (events, late ones, step time) |
+| `bash agentic_prefill/native/e1_stop.sh` | stops the driver and its server; the run in progress is rerun on resume |
+| `bash agentic_prefill/native/e1_summarize.sh small` | `chunks.csv`, `injections.csv`, `cells.csv`, `phantoms.csv`, `fits.csv`, `h1.csv`, `summary.txt` |
+
+`e1_run.sh` refuses to start while an E1, E2 or z-grid driver or an SGLang server of the user's runs.
+
+Type back the whole `summary.txt` (`$IV_DATA/native/results/e1/<campaign>/`; the CSVs stay on the node). It holds:
+- per cell (batching, c, K): T_dec, Δ median and max, W = Σ Δ_j per prefill and W / T_dec (in place of PPD's
+  averaged time per output token), TTFT, TBT p99, the largest gap;
+- the cost model Δ = a + γc + δc(K_j + c/2) + ηK_j, fitted per (batching, B, K_d), K_j the chunk's cached prefix.
+  H3's α is this fit's γ;
+- the phantom-decode control: Δ of one more decode of context K, and its fit a_p + η_p K;
+- H1: the minimum TTFT at ε ∈ {0.1, 0.25, 0.5}, measured, predicted (from the W fit; from the chunk fit where a group
+  has fewer cells than the W fit's 4 parameters, as in smoke) and H1's bound, against S_first = 1 s + 0.5 ms·P;
+- H1b: Sarathi-Serve's budget τ* at K = 0 (gap target 5 T_dec) and its violations at K ≥ 32K;
+- the cells not measured and each failure.
+
+### Choices the protocol leaves open (change them in `e1/e1.yaml`)
+
+- **Model**: Qwen3-Coder-30B-A3B-Instruct, E2's, in place of the protocol's Qwen3-30B-A3B-Instruct-2507.
+- **Deployment**: S-D4 with replica 0 active and the others idle, in place of S-1 (one engine, t = e = 4).
+- **Contexts**: synthetic random ids, as the protocol asks, so their lengths are exact; the cached ones are mock
+  prefixes (KV slots without compute), one per K, the same in every run of an engine.
+- **Experts**: `SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1`, as the protocol asks, already set by `configs/engine.yaml`.
+- **Grid**: B = 8 and K_d = 16K only; P ∈ {2,000, 4,000} in small, two values so that the W fit tells γ P from a
+  constant per prefill.
+- **No kernel traces**: the step log times every forward (result to result, and the device timer's GPU time).
+
+Not done yet: the protocol's full grid (B up to 64, K_d = 48K, P from 500 to 4,000; B = 64 at K_d = 48K needs ~3.1M
+KV tokens, above a replica's pool), E1b (propagation to the other replicas), the large models, and PPD's comparison
+of time per output token averaged over whole requests (W / T_dec per cell instead).
+
 ## Z-grid: is the pre-barrier latency bilinear in (context, chunk)?
 
 The pre-barrier latency z of a chunk of c new tokens after π cached ones is a worker's own time before the

@@ -7,7 +7,9 @@ forward's). A new request runs its input past its
 mock prefix as one chunk, or, given a chunk budget, as chunks of at most that many tokens per rank and
 forward, in arrival order; its last chunk emits its first token; a running request decodes one token per
 iteration; a request ends after max_new_tokens tokens, at an abort, or when its streaming client
-disconnects. Pinned requests run on their rank, the others round-robin. A request behind an admission
+disconnects. Given separate batching (SGLang without --enable-mixed-chunk), a rank that runs a chunk in a
+forward runs no decode in it, as SGLang's prefill-only batches: its running requests emit no token there and its
+row counts no decode. Pinned requests run on their rank, the others round-robin. A request behind an admission
 gate waits, as ivsg.admission_gate holds it: its held marker written, it runs from the forward after
 its release file appears; one behind a forward gate waits, as ivsg.forward_gate holds it, until its
 rank builds its release forward; waiting requests alone run no forward, as an idle engine. A profile window
@@ -54,9 +56,10 @@ class FakeRequest:
 
 class FakeEngine:
     def __init__(self, plugin_log_dir: Path, n_ranks: int, iteration_s: float, gate_dir: Path,
-                 chunk_tokens: int | None = None):
+                 chunk_tokens: int | None = None, separate_batching: bool = False):
         self.steplog_dir = plugin_log_dir / "steplog"
         self.chunk_tokens = chunk_tokens     # prefill tokens per rank and forward; None: each input as one chunk
+        self.separate_batching = separate_batching   # a rank's forward with a chunk decodes nothing
         self.n_ranks = n_ranks
         self.iteration_s = iteration_s
         self.forward_ct = 0
@@ -144,8 +147,12 @@ class FakeEngine:
             log_file.write(json.dumps({"record": "hooks", "rank": rank, "targets": []}) + "\n")
         self.iteration_task = asyncio.create_task(self.iterate())
 
+    @staticmethod
+    def prefix_tokens(request: FakeRequest) -> int:
+        return request.body["kv_hints"]["actions"][0]["payload"]["prefix_tokens"]
+
     def meta_info(self, request: FakeRequest) -> dict:
-        prefix_tokens = request.body["kv_hints"]["actions"][0]["payload"]["prefix_tokens"]
+        prefix_tokens = self.prefix_tokens(request)
         return {"id": request.body["rid"], "finish_reason": request.finish_reason,
                 "prompt_tokens": len(request.body["input_ids"]), "completion_tokens": request.output_tokens,
                 "cached_tokens": prefix_tokens, "dp_rank": request.rank, "num_retractions": request.retractions}
@@ -313,14 +320,20 @@ class FakeEngine:
             retracted.prefilled, retracted.retractions = False, retracted.retractions + 1
             retracted.new_tokens_done = 0
         budgets = [self.chunk_tokens] * self.n_ranks
-        for request in list(self.requests):
-            if request.waiting or request.first_forward_ct > self.forward_ct:
-                continue
+        running = [request for request in self.requests
+                   if not request.waiting and request.first_forward_ct <= self.forward_ct]
+        # Separate batching: the ranks with a chunk to run in this forward run it alone.
+        prefill_ranks = {request.rank for request in running if not request.prefilled
+                         and len(request.body["input_ids"]) > self.prefix_tokens(request) + request.new_tokens_done} \
+            if self.separate_batching else set()
+        for request in running:
             row = rows[request.rank]
             if request.prefilled:
+                if request.rank in prefill_ranks:
+                    continue   # waits for the prefill-only forward to end: no token
                 row["decodes"] += 1
             else:
-                prefix_tokens = request.body["kv_hints"]["actions"][0]["payload"]["prefix_tokens"]
+                prefix_tokens = self.prefix_tokens(request)
                 left = len(request.body["input_ids"]) - prefix_tokens - request.new_tokens_done
                 chunk_tokens = left if self.chunk_tokens is None else min(left, budgets[request.rank])
                 if chunk_tokens == 0:

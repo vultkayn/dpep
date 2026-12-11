@@ -1,0 +1,77 @@
+# E1 of agentic_prefill/PROTOCOL.md, step 2 of its schedule: the cost of a prefill chunk against its cached context,
+# small model only, on S-D4 with one replica active (user, 2026-12-11): replica 0 decodes B requests at context K_d and
+# receives one append-prefill of P new tokens after K cached ones at a time, chunked by c; replicas 1-3 hold nothing
+# and run IDLE forwards in DP attention's lockstep. A small grid first (user, 2026-12-11). Read by plan.py (the runs
+# and their order), run.py (the driver) and summarize.py. Units: tokens, iterations (forwards), seconds unless named.
+#
+# Not run here: the protocol's L-1 rows (large models), E1b (propagation to the other replicas), and PPD's
+# averaged-TPOT comparison (summarize.py gives W / T_dec per cell instead).
+
+model_path: Qwen/Qwen3-Coder-30B-A3B-Instruct   # the user's small model, E2's (e2.yaml); configs/engine.yaml's server_env
+                                                # already sets SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1, as the protocol asks
+
+layouts:                 # (d, t, e) = (attention-DP replicas, attention TP per replica, EP): PROTOCOL.md Deployments
+  S-D4: {attn_dp_size: 4, tp_size: 8, ep_size: 8}    # (4, 2, 8)
+
+active_rank: 0           # the replica that decodes and prefills; the others hold no request
+
+campaigns:               # python -m agentic_prefill.e1.run <campaign>; each sets the grid and may override `pacing`
+  smoke:                 # ~10 min (estimate): one engine, every step of the driver, both run kinds, one repeat each
+    layouts: [S-D4]
+    batching: [mixed]
+    chunk_tokens: [512]                  # c
+    decodes: [8]                         # B, on the active replica
+    decode_context_tokens: [16384]       # K_d
+    new_tokens: [2000]                   # P
+    cached_tokens: [0, 49152]            # K
+    phantom_cached_tokens: [49152]       # the phantom decode's context (the control for reading cached KV)
+    injections_per_run: 2
+    pacing: {phantoms_per_run: 1}
+  small:                 # the first grid (user: small first): both batchings, 3 chunk sizes, 4 contexts, 2 P
+    layouts: [S-D4]
+    batching: [mixed, separate]
+    chunk_tokens: [64, 512, 2048]        # c = 2048 runs P = 2000 as one chunk
+    decodes: [8]
+    decode_context_tokens: [16384]
+    new_tokens: [2000, 4000]             # two P: the W fit then tells γ P from a constant per prefill
+    cached_tokens: [0, 16384, 32768, 65536]   # K = 0 is the protocol's control for a chunk's fixed cost
+    phantom_cached_tokens: [16384, 32768, 65536]
+    injections_per_run: 3
+
+pacing:
+  settle_iterations: 16          # decode-only forwards once the population runs, discarded
+  baseline_iterations: 32        # decode-only forwards at least before a run's first event: T_dec
+  gap_iterations: 24             # decode-only forwards between an event's end and the next event's first forward
+  tail_iterations: 16            # forwards after the last event, before the population's abort
+  phantom_settle_iterations: 4   # a phantom's first decode forwards, discarded
+  phantom_iterations: 64         # a phantom's measured decode forwards
+  phantoms_per_run: 2
+  server_warmup_injections: 2    # at each engine start, one run of this many injections at the engine's largest (P, K),
+                                 # discarded: JIT compiles and allocator growth of the first chunk forwards
+  send_lead_s: 0.4               # each event is sent this long before its forward (held by ivsg.forward_gate until
+                                 # then): ~10 ms per 50K-id body through the tokenizer manager (E2's)
+  min_send_lead_iterations: 6    # and at least this many forwards: the step log trails the launches by 1-2
+  step_log_poll_s: 0.002         # how often the client reads the step log while waiting
+  engine_wait_timeout_s: 600     # a wait on the engine fails after this long; covers first-use JIT compiles (estimate)
+  run_attempts: 2                # a failed run is retried once on a fresh engine, then skipped (a rerun of the campaign
+                                 # retries it again)
+
+engine:                  # over configs/engine.yaml (its plugins, server_env and server_flags), as E2's
+  server_flags:
+    max_running_requests: 512    # global: 128 per replica, above B + one injection or phantom
+  mem_fraction_static: null      # SGLang's own if null; run.py fails at the readback if the active replica's KV pool
+                                 # cannot hold its most demanding run (plan.py capacity_tokens)
+  mem_fraction_static_by_engine: {}   # over mem_fraction_static, per engine (plan.py's names)
+  require_tuned_moe: false       # true: fail the readback without node/04_tune_moe.sh's config (else a warning)
+
+estimates:               # plan.py's time estimate only (estimates, not measurements)
+  iteration_s: 0.02      # a decode iteration of B = 8 at 16K on the active replica
+  prefill_token_s: 0.0001   # a chunk's added time per prefilled token, over the grid's contexts
+  engine_start_s: 240    # weights from the page cache, graph capture; the first start adds ~10 min of JIT compiles
+  run_overhead_s: 20     # population admission and settle, sends, abort, records
+
+analysis:                # summarize.py's
+  epsilons: [0.1, 0.25, 0.5]   # tolerated slowdown of a decode iteration (H1)
+  gap_target_factor: 5         # S_gap = 5 T_dec (PROTOCOL.md Metrics; Sarathi-Serve's strict target): H1b's tau*
+  ttft_slo_base_s: 1.0         # S_first(P) = 1 s + 0.5 ms x P (PROTOCOL.md Metrics)
+  ttft_slo_per_token_ms: 0.5
