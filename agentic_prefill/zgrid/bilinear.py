@@ -257,6 +257,11 @@ def summary_lines(result: dict, fit_min: int) -> list[str]:
 # ----------------------------------------------------------------------------------------------- plots
 
 
+def level_markers(levels: list[int]) -> dict[int, str]:
+    """A marker per level, dots and crosses alternating up the levels, so two neighbouring shades differ in shape."""
+    return {level: "o" if index % 2 == 0 else "X" for index, level in enumerate(levels)}
+
+
 def level_colors(levels: list[int], along: str) -> dict[int, str]:
     """A color per level: the blue ramp for iso-π lines (along c), Oranges for iso-c lines (along π), light to dark
     with the level."""
@@ -316,14 +321,16 @@ def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = 
         for row, levels in enumerate((all_levels, zoomed)):
             axes = grid[row][column]
             colors = level_colors(levels, along)   # the row's own ramp, so the zoomed levels stay apart
+            markers = level_markers(levels)
             shown = [pair for pair in pairs if pair["fixed"] in levels]
             if not shown:
                 axes.axis("off")
                 continue
             for level in levels:
                 members = [pair for pair in shown if pair["fixed"] == level]
-                axes.scatter([pair["dz"] for pair in members], [pair["dx"] for pair in members], s=18,
-                             color=colors[level], edgecolors="white", linewidths=0.6, zorder=3)
+                axes.scatter([pair["dz"] for pair in members], [pair["dx"] for pair in members],
+                             s=18 if markers[level] == "o" else 30, marker=markers[level], color=colors[level],
+                             edgecolors="white", linewidths=0.5, zorder=3)
                 for fit, style in ((panel.get("fit"), "-"), (panel.get("reference_fit"), "--")):
                     slope = bilinear_slope(fit, along, level) if fit else 0
                     if slope <= 0:
@@ -351,12 +358,13 @@ def plot_pairs(panels: list[dict], along: str, path, title: str, caption: str = 
             axes.set_xlabel("|z₁ − z₂|, pre-barrier latency shift (ms)", fontsize=9, color=INK)
             axes.set_ylabel(f"|{'c₁ − c₂' if along == 'c' else 'π₁ − π₂'}| "
                             f"({'chunk' if along == 'c' else 'cached context'} tokens)", fontsize=9, color=INK)
-            handles = [Line2D([], [], color=colors[level], marker="o", linestyle="-", markersize=4,
-                              label=f"{level_name} = {tokens_label(level)}") for level in levels]
+            handles = [Line2D([], [], color=colors[level], marker=markers[level], linestyle="-",
+                              markersize=4.5 if markers[level] == "o" else 6, markeredgecolor="white",
+                              markeredgewidth=0.5, label=f"{level_name} = {tokens_label(level)}") for level in levels]
             axes.legend(handles=handles, fontsize=7, frameon=False, loc="lower right",
                         title=f"iso-{level_name} lines", title_fontsize=7)
     style_handles = [Line2D([], [], color=MUTED, marker="o", linestyle="none", markersize=4,
-                            label=f"a pair of grid points at one {level_name}"),
+                            label=f"a pair of grid points at one {level_name} (dots and crosses alternate by level)"),
                      Line2D([], [], color=MUTED, linestyle="-", label="bilinear fit: δ = δz / (∂z/∂x)"),
                      Line2D([], [], color=MUTED, linestyle=":", label="the fit below its π range (extrapolated)")]
     if any(panel.get("reference_fit") for panel in panels):
@@ -384,10 +392,12 @@ def plot_quadratic_share(panels: list[dict], path, title: str, caption: str = ""
         pis = sorted({row["pi"] for row in rows})
         chunks = sorted({row["c"] for row in rows})
         colors = level_colors(chunks, "pi")
+        markers = level_markers(chunks)
         for c in chunks:
             members = sorted((row for row in rows if row["c"] == c), key=lambda row: row["pi"])
             axes.plot([row["pi"] for row in members], [100 * quadratic_share(row) for row in members],
-                      marker="o", markersize=3.5, linewidth=1.6, color=colors[c], label=f"c = {tokens_label(c)}")
+                      marker=markers[c], markersize=4 if markers[c] == "o" else 5.5, markeredgecolor="white",
+                      markeredgewidth=0.5, linewidth=1.6, color=colors[c], label=f"c = {tokens_label(c)}")
         for level in (5, 10):
             axes.axhline(level, color=MUTED, linewidth=0.7, linestyle=":")
         step = 2 ** max(0, math.floor(math.log2(max(pis) / 8))) if pis and max(pis) > 0 else 1
