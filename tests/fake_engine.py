@@ -7,7 +7,9 @@ forward's). A new request runs its input past its
 mock prefix as one chunk, or, given a chunk budget, as chunks of at most that many tokens per rank and
 forward, in arrival order; its last chunk emits its first token; a running request decodes one token per
 iteration; a request ends after max_new_tokens tokens, at an abort, or when its streaming client
-disconnects. Given separate batching (SGLang without --enable-mixed-chunk), a rank that runs a chunk in a
+disconnects. Given a prefix cache (E3's sessions), each rank keeps the input and output ids of every request
+that ended at its length (all but the last output id, whose KV SGLang never computes), and a new request's cached
+tokens are the longest prefix of its input any of them holds, or its mock prefix if longer. Given separate batching (SGLang without --enable-mixed-chunk), a rank that runs a chunk in a
 forward runs no decode in it, as SGLang's prefill-only batches: its running requests emit no token there and its
 row counts no decode. Pinned requests run on their rank, the others round-robin. A request behind an admission
 gate waits, as ivsg.admission_gate holds it: its held marker written, it runs from the forward after
@@ -50,17 +52,20 @@ class FakeRequest:
     release_lag_forwards: int = 0   # runs this many forwards after its admission's
     first_forward_ct: int = 0    # not run before this forward
     retractions: int = 0
+    cached: int | None = None    # its cached tokens at arrival, given a prefix cache
+    output_ids: list = field(default_factory=list)
     output_events: asyncio.Queue = field(default_factory=asyncio.Queue)  # each output token, then None at the end
     transport: asyncio.Transport | None = None   # its /generate connection's
 
 
 class FakeEngine:
     def __init__(self, plugin_log_dir: Path, n_ranks: int, iteration_s: float, gate_dir: Path,
-                 chunk_tokens: int | None = None, separate_batching: bool = False):
+                 chunk_tokens: int | None = None, separate_batching: bool = False, prefix_cache: bool = False):
         self.steplog_dir = plugin_log_dir / "steplog"
         self.chunk_tokens = chunk_tokens     # prefill tokens per rank and forward; None: each input as one chunk
         self.separate_batching = separate_batching   # a rank's forward with a chunk decodes nothing
         self.n_ranks = n_ranks
+        self.prefix_cache = [[] for _ in range(n_ranks)] if prefix_cache else None   # per rank, the cached id lists
         self.iteration_s = iteration_s
         self.forward_ct = 0
         self.requests: list[FakeRequest] = []     # in the system
@@ -147,9 +152,23 @@ class FakeEngine:
             log_file.write(json.dumps({"record": "hooks", "rank": rank, "targets": []}) + "\n")
         self.iteration_task = asyncio.create_task(self.iterate())
 
-    @staticmethod
-    def prefix_tokens(request: FakeRequest) -> int:
+    def prefix_tokens(self, request: FakeRequest) -> int:
+        """Its cached tokens: its mock prefix, or with a prefix cache what the cache held at its arrival."""
+        if request.cached is not None:
+            return request.cached
         return request.body["kv_hints"]["actions"][0]["payload"]["prefix_tokens"]
+
+    def cache_hit(self, rank: int, input_ids: list[int]) -> int:
+        """The longest prefix of input_ids that the rank's prefix cache holds, below its whole length."""
+        best = 0
+        for cached in self.prefix_cache[rank]:
+            length = 0
+            for mine, theirs in zip(input_ids, cached):
+                if mine != theirs:
+                    break
+                length += 1
+            best = max(best, length)
+        return min(best, len(input_ids) - 1)
 
     def meta_info(self, request: FakeRequest) -> dict:
         prefix_tokens = self.prefix_tokens(request)
@@ -171,6 +190,8 @@ class FakeEngine:
 
     def end(self, request: FakeRequest, finish_reason: dict) -> None:
         request.finish_reason = finish_reason
+        if self.prefix_cache is not None and finish_reason.get("type") == "length":
+            self.prefix_cache[request.rank].append(request.body["input_ids"] + request.output_ids[:-1])
         self.requests.remove(request)
         request.output_events.put_nowait(None)
 
@@ -182,6 +203,8 @@ class FakeEngine:
             rank, self.next_unpinned_rank = self.next_unpinned_rank, (self.next_unpinned_rank + 1) % self.n_ranks
         request = FakeRequest(body, rank, transport=http_request.transport)
         prefix_tokens = body["kv_hints"]["actions"][0]["payload"]["prefix_tokens"]
+        if self.prefix_cache is not None:
+            request.cached = max(prefix_tokens, self.cache_hit(rank, body["input_ids"]))
         if body["sampling_params"]["max_new_tokens"] == 1 \
                 and (prefix_tokens, len(body["input_ids"]) - prefix_tokens) == self.die_on_injection:
             self.die()
@@ -347,6 +370,7 @@ class FakeEngine:
                     continue   # not its last chunk: no token yet
                 request.prefilled = True
             request.output_tokens += 1
+            request.output_ids.append(request.output_tokens)
             request.output_events.put_nowait(request.output_tokens)
             max_new_tokens = request.body["sampling_params"]["max_new_tokens"]
             if request.output_tokens == max_new_tokens:

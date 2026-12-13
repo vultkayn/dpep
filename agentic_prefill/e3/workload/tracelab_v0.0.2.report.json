@@ -1,0 +1,179 @@
+{
+ "output": "/home/priou/thunderagent-replay/workloads/sessions/tracelab_v0.0.2.json.gz",
+ "sha256": "7d2478a98d8c569d117bdac17d422cea1a530682e591bff1d6fe839062c24c0b",
+ "flags": {
+  "providers": [
+   "claude",
+   "codex"
+  ],
+  "subagents": "detach",
+  "auto_review": "keep",
+  "split_human_gap": 0.0,
+  "episodes": "first",
+  "split_tool_gap": 300.0,
+  "max_context": 196000,
+  "over_context": "compact",
+  "compact_to": null,
+  "shared_prefix": null
+ },
+ "providers": {
+  "claude": {
+   "counts": {
+    "calls_dropped_no_token_counts": 246,
+    "sessions_dropped_no_token_counts": 16,
+    "sessions_in": 5304,
+    "sessions_kept": 5304,
+    "sessions_kept_subagent": 2326,
+    "sessions_kept_fork": 0,
+    "calls_before_cut": 305199,
+    "tokens_before_cut": 69356978256,
+    "turns_before_context_limit": 89676,
+    "uncached_tokens_before_context_limit": 252622449,
+    "compactions": 102,
+    "uncached_tokens_added_by_compaction": 4406910,
+    "episodes_kept": 5303,
+    "uncached_tokens_without_tool_split": 255998106,
+    "episodes_cut": 44187,
+    "calls_cut": 215523,
+    "tokens_cut": 61664513241,
+    "sessions_cut": 1515,
+    "calls_restarted_tool_split": 349,
+    "uncached_tokens_added_by_tool_split": 26413995,
+    "turns_not_compactable_first_or_reset": 1,
+    "turns_dropped_context": 16,
+    "episodes_dropped_context": 1,
+    "turns_not_compactable_new_tokens": 1,
+    "episodes_truncated_context": 1,
+    "outputs_0_set_to_1": 5,
+    "sessions_out": 5652,
+    "sessions_out_subagent": 2574,
+    "turns_out": 89660
+   },
+   "prefix": {
+    "full": 83345,
+    "restart": 349,
+    "reset": 23,
+    "prompt": 536,
+    "compact": 101,
+    "shrink": 3
+   },
+   "idle_kinds": {
+    "last": 5652,
+    "tool": 84008,
+    "human": 0,
+    "unknown": 0
+   },
+   "session_turns": {
+    "n": 5652,
+    "p10": 1,
+    "p50": 8,
+    "p90": 33,
+    "p99": 116,
+    "max": 1105,
+    "mean": 16.0
+   },
+   "session_idle_min (zero turn latency)": {
+    "n": 5652,
+    "p10": 0.0,
+    "p50": 0.05,
+    "p90": 2.66,
+    "p99": 14.41,
+    "max": 92.41,
+    "mean": 1.01
+   },
+   "session_tokens_computed_with_perfect_cache": {
+    "n": 5652,
+    "p10": 12925,
+    "p50": 46723,
+    "p90": 119607,
+    "p99": 252306,
+    "max": 1038604,
+    "mean": 58586.0
+   },
+   "top5pct_sessions_share_of_those_tokens": 0.178,
+   "max_prompt": 195980,
+   "shared_prefix": 8571,
+   "compact_to": 51776
+  },
+  "codex": {
+   "counts": {
+    "calls_dropped_no_token_counts": 21,
+    "sessions_dropped_no_token_counts": 1,
+    "sessions_in": 2738,
+    "sessions_kept": 2706,
+    "sessions_kept_subagent": 469,
+    "sessions_kept_fork": 0,
+    "calls_before_cut": 346446,
+    "tokens_before_cut": 43320729658,
+    "turns_before_context_limit": 49980,
+    "uncached_tokens_before_context_limit": 157030033,
+    "compactions": 61,
+    "uncached_tokens_added_by_compaction": 1789679,
+    "episodes_kept": 2702,
+    "uncached_tokens_without_tool_split": 150098228,
+    "episodes_cut": 33241,
+    "calls_cut": 296466,
+    "tokens_cut": 39888479902,
+    "sessions_cut": 1520,
+    "calls_restarted_tool_split": 41,
+    "uncached_tokens_added_by_tool_split": 3384942,
+    "turns_not_compactable_first_or_reset": 5,
+    "turns_dropped_context": 1572,
+    "episodes_dropped_context": 4,
+    "episodes_truncated_context": 20,
+    "turns_not_compactable_new_tokens": 19,
+    "sessions_dropped_fork": 32,
+    "calls_dropped_fork": 13541,
+    "outputs_0_set_to_1": 0,
+    "sessions_out": 2743,
+    "sessions_out_subagent": 469,
+    "turns_out": 48408
+   },
+   "prefix": {
+    "full": 45297,
+    "reset": 182,
+    "prompt": 114,
+    "restart": 41,
+    "compact": 61,
+    "shrink": 11
+   },
+   "idle_kinds": {
+    "last": 2743,
+    "tool": 45563,
+    "human": 0,
+    "unknown": 102
+   },
+   "session_turns": {
+    "n": 2743,
+    "p10": 1,
+    "p50": 10,
+    "p90": 39,
+    "p99": 112,
+    "max": 635,
+    "mean": 18.0
+   },
+   "session_idle_min (zero turn latency)": {
+    "n": 2743,
+    "p10": 0.0,
+    "p50": 0.05,
+    "p90": 2.5,
+    "p99": 16.39,
+    "max": 48.81,
+    "mean": 1.05
+   },
+   "session_tokens_computed_with_perfect_cache": {
+    "n": 2743,
+    "p10": 11740,
+    "p50": 51474,
+    "p90": 127685,
+    "p99": 301040,
+    "max": 926300,
+    "mean": 63879.0
+   },
+   "top5pct_sessions_share_of_those_tokens": 0.19,
+   "max_prompt": 195972,
+   "shared_prefix": 3072,
+   "compact_to": 32411
+  }
+ }
+}

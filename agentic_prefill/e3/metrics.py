@@ -1,0 +1,230 @@
+"""E3's metrics on a run's turn records (run.py's turns/<run>.jsonl.gz), shared by run.py (the pilot's λ search, its log
+line) and summarize.py. CPU only; numpy for the bootstrap.
+
+A turn's times are the client's (host monotonic clock): issue, then each output token's arrival (token_us, from the
+issue). Per turn: TTFT = first token - issue; TPOT = (last - first) / (n - 1) for n >= 2 tokens; e2e = last token -
+issue (the protocol's turn latency); normalized latency = e2e / n; its gaps (TBT) between consecutive tokens, their
+99th percentile and maximum. A measured turn (issued in the window) that did not end with all its O tokens is
+censored: it misses every target and adds no latency sample. A turn meets a target (e3.yaml analysis.targets) if it is
+not censored, TTFT <= ttft_base_s + ttft_per_token_ms P (P its planned new tokens) and its gaps' 99th percentile <=
+gap_factor T_dec; attainment is the share of measured turns that meet it. Percentiles are linear between the closest
+ranks (e2/summarize.py percentile).
+"""
+import math
+import statistics
+
+from agentic_prefill.e2.summarize import percentile
+
+US = 1e-6
+PAGE_SLACK_TOKENS = 64   # a turn's context counts as cached when SGLang's hit is within this of K - 1 (the last
+                         # output token has no KV; a page size above 1 rounds the hit down)
+
+
+def turn_gaps_s(turn: dict) -> list[float]:
+    token_us = turn["token_us"]
+    return [(later - earlier) * US for earlier, later in zip(token_us, token_us[1:])]
+
+
+def censored(turn: dict) -> bool:
+    return turn["status"] != "completed" or len(turn["token_us"]) < turn["output_tokens"]
+
+
+def turn_metrics(turn: dict) -> dict:
+    """A turn's TTFT, TPOT, e2e and normalized latency (s), its gaps' 99th percentile and maximum (s); None where it
+    has too few tokens."""
+    token_us, n = turn["token_us"], len(turn["token_us"])
+    gaps = turn_gaps_s(turn)
+    return {"ttft_s": token_us[0] * US if n else None,
+            "tpot_s": (token_us[-1] - token_us[0]) * US / (n - 1) if n >= 2 else None,
+            "e2e_s": token_us[-1] * US if n else None,
+            "norm_s": token_us[-1] * US / n if n else None,
+            "gap_p99_s": percentile(gaps, 99) if gaps else 0.0,
+            "gap_max_s": max(gaps) if gaps else 0.0}
+
+
+def ttft_slo_s(target: dict, new_tokens: int) -> float:
+    return target["ttft_base_s"] + target["ttft_per_token_ms"] * 1e-3 * new_tokens
+
+
+def meets(turn: dict, metrics: dict, target: dict, t_dec_s: float) -> bool:
+    return (not censored(turn) and metrics["ttft_s"] <= ttft_slo_s(target, turn["new_tokens"])
+            and metrics["gap_p99_s"] <= target["gap_factor"] * t_dec_s)
+
+
+def context_hit(turn: dict) -> bool | None:
+    """Whether the engine found the turn's whole context cached (meta_info cached_tokens >= K - 1 - slack); None
+    before any response."""
+    if turn.get("cached_hit") is None:
+        return None
+    return turn["cached_hit"] >= turn["cached_tokens"] - 1 - PAGE_SLACK_TOKENS
+
+
+def five(values: list[float]) -> dict:
+    """mean / p50 / p75 / p99 (the latency format), None if empty."""
+    if not values:
+        return {"mean": None, "p50": None, "p75": None, "p99": None}
+    return {"mean": statistics.fmean(values), "p50": percentile(values, 50), "p75": percentile(values, 75),
+            "p99": percentile(values, 99)}
+
+
+def run_metrics(turns: list[dict], run: dict, targets: list[dict], t_dec_s: float) -> dict:
+    """The run's metrics over its measured turns (module docstring), and its whole-window throughput: output tokens
+    that arrived in the window per second, whatever turn they belong to."""
+    measured = [turn for turn in turns if turn["phase"] == "measured"]
+    rows = [(turn, turn_metrics(turn)) for turn in measured]
+    done = [(turn, metrics) for turn, metrics in rows if not censored(turn)]
+    gaps = [gap for turn, _ in done for gap in turn_gaps_s(turn)]
+    window = (run["warmup_s"] * 1e6, (run["warmup_s"] + run["measured_s"]) * 1e6)
+    tokens_in_window = sum(1 for turn in turns for token in turn["token_us"]
+                           if window[0] <= turn["issue_us"] + token < window[1])
+    later_turns = [turn for turn in measured if turn["turn"] > 0 and context_hit(turn) is not None]
+    queue_ms = [turn["queue_time_s"] * 1e3 for turn in measured if turn.get("queue_time_s") is not None]
+    result = {
+        "turns": len(measured), "sessions": len({turn["session"] for turn in measured}),
+        "censored": len(measured) - len(done),
+        "ttft_s": five([m["ttft_s"] for _, m in done]), "tpot_s": five([m["tpot_s"] for _, m in done
+                                                                         if m["tpot_s"] is not None]),
+        "norm_s": five([m["norm_s"] for _, m in done]), "e2e_s": five([m["e2e_s"] for _, m in done]),
+        "tbt_s": five(gaps),
+        "ttft_p90_s": percentile([m["ttft_s"] for _, m in done], 90),
+        "gap_p99_s": percentile(gaps, 99), "gap_p999_s": percentile(gaps, 99.9),
+        "turn_gap_max_p50_s": percentile([m["gap_max_s"] for _, m in done], 50),
+        "turn_gap_max_p99_s": percentile([m["gap_max_s"] for _, m in done], 99),
+        "attainment": {target["name"]: (sum(meets(turn, m, target, t_dec_s) for turn, m in rows) / len(rows)
+                                        if rows else None) for target in targets},
+        "output_tokens_per_s": tokens_in_window / run["measured_s"],
+        "new_tokens_per_s": sum(turn["new_tokens"] for turn in measured) / run["measured_s"],
+        "hit_share": (sum(context_hit(turn) for turn in later_turns) / len(later_turns)) if later_turns else None,
+        "retractions": sum(turn.get("retractions") or 0 for turn in turns),
+        "queue_ms": five(queue_ms),
+        "t_dec_s": t_dec_s,
+    }
+    return result
+
+
+# ----------------------------------------------------------------------------------------------- the λ search
+
+
+def search_state(history: list[tuple[float, float]], search: dict, attainment: float) -> dict:
+    """The pilot's search after history, [(λ, the strict target's attainment)] in run order (e3.yaml pilot's loads
+    search): next, the next λ to run or None when done; bracket, (lo, hi) once a λ met the attainment and a higher
+    one did not; outcome: running, bracketed, below_min (no λ met it down to min_rate), above_max (every λ met it up
+    to max_rate)."""
+    if not history:
+        return {"next": search["start"], "bracket": None, "outcome": "running"}
+    met = [rate for rate, value in history if value >= attainment]
+    missed = [rate for rate, value in history if value < attainment]
+    if not missed:
+        rate = max(met) * search["factor"]
+        return ({"next": None, "bracket": None, "outcome": "above_max"} if rate > search["max_rate"] * (1 + 1e-9)
+                else {"next": rate, "bracket": None, "outcome": "running"})
+    lowest_missed = min(missed)
+    below = [rate for rate in met if rate < lowest_missed]
+    if not below:
+        rate = lowest_missed / search["factor"]
+        return ({"next": None, "bracket": None, "outcome": "below_min"} if rate < search["min_rate"] * (1 - 1e-9)
+                else {"next": rate, "bracket": None, "outcome": "running"})
+    bracket = (max(below), lowest_missed)
+
+    def bracketed(points: list[tuple[float, float]]) -> bool:
+        misses = [rate for rate, value in points if value < attainment]
+        return bool(misses) and any(value >= attainment and rate < min(misses) for rate, value in points)
+
+    first_bracketed = next(index for index in range(len(history)) if bracketed(history[:index + 1]))
+    bisections = len(history) - 1 - first_bracketed
+    if bisections < search["bisection_steps"]:
+        return {"next": math.sqrt(bracket[0] * bracket[1]), "bracket": bracket, "outcome": "running"}
+    return {"next": None, "bracket": bracket, "outcome": "bracketed"}
+
+
+def crossing_rate(points: list[tuple[float, float]], attainment: float) -> float | None:
+    """Where attainment against λ, points [(λ, attainment)], last crosses `attainment` going up in λ: log-linear
+    between the highest λ that meets it below the lowest that misses it and that one; None without such a pair (all
+    meet: Γ above the range; none: below)."""
+    met = [(rate, value) for rate, value in points if value is not None and value >= attainment]
+    missed = [(rate, value) for rate, value in points if value is not None and value < attainment]
+    if not met or not missed:
+        return None
+    hi_rate, hi_value = min(missed)
+    below = [(rate, value) for rate, value in met if rate < hi_rate]
+    if not below:
+        return None
+    lo_rate, lo_value = max(below)
+    fraction = (lo_value - attainment) / (lo_value - hi_value) if lo_value != hi_value else 0.5
+    return math.exp(math.log(lo_rate) + fraction * (math.log(hi_rate) - math.log(lo_rate)))
+
+
+# ----------------------------------------------------------------------------------------------- paired bootstrap
+
+
+BOOTSTRAP_STATISTICS = ("attainment", "ttft_p90_s", "gap_p99_s")
+
+
+def bootstrap_samples(turns: list[dict], sessions: list[int], target: dict, t_dec_s: float) -> dict:
+    """A run's measured turns as the bootstrap's arrays, each value with its session's index in sessions:
+    attainment (each turn: 1 if it meets target, else 0), ttft_p90_s (each completed turn's TTFT), gap_p99_s (every gap
+    of the completed turns), each sorted by value."""
+    import numpy
+    index = {session: position for position, session in enumerate(sessions)}
+    samples = {name: ([], []) for name in BOOTSTRAP_STATISTICS}
+    for turn in turns:
+        if turn["phase"] != "measured":
+            continue
+        position, metrics = index[turn["session"]], turn_metrics(turn)
+        samples["attainment"][0].append(float(meets(turn, metrics, target, t_dec_s)))
+        samples["attainment"][1].append(position)
+        if not censored(turn):
+            samples["ttft_p90_s"][0].append(metrics["ttft_s"])
+            samples["ttft_p90_s"][1].append(position)
+            gaps = turn_gaps_s(turn)
+            samples["gap_p99_s"][0].extend(gaps)
+            samples["gap_p99_s"][1].extend([position] * len(gaps))
+    arrays = {}
+    for name, (values, owners) in samples.items():
+        values, owners = numpy.asarray(values, dtype=float), numpy.asarray(owners, dtype=int)
+        order = numpy.argsort(values, kind="stable")
+        arrays[name] = (values[order], owners[order])
+    return arrays
+
+
+def weighted_statistic(name: str, values, owners, counts) -> float | None:
+    """The statistic over values whose sessions are drawn counts[session] times: the weighted mean (attainment) or
+    the weighted inverted-CDF percentile (90th for TTFT, 99th for gaps)."""
+    import numpy
+    weights = counts[owners]
+    total = weights.sum()
+    if total == 0:
+        return None
+    if name == "attainment":
+        return float((values * weights).sum() / total)
+    q = 0.90 if name == "ttft_p90_s" else 0.99
+    return float(values[numpy.searchsorted(numpy.cumsum(weights), q * total)])
+
+
+def paired_bootstrap(turns_a: list[dict], turns_b: list[dict], target: dict, t_dec_s: float, resamples: int,
+                     seed: int) -> dict[str, tuple[float, float, float] | None]:
+    """Per statistic of BOOTSTRAP_STATISTICS, (b - a, its 95% interval's low and high) by a paired bootstrap over
+    sessions: the sessions measured in either run (one seed draws the same sessions), resampled with replacement, the
+    same draw for both runs; the percentiles are inverted-CDF ones here. None where a statistic is undefined."""
+    import numpy
+    sessions = sorted({turn["session"] for turn in [*turns_a, *turns_b] if turn["phase"] == "measured"})
+    if not sessions:
+        return {name: None for name in BOOTSTRAP_STATISTICS}
+    a = bootstrap_samples(turns_a, sessions, target, t_dec_s)
+    b = bootstrap_samples(turns_b, sessions, target, t_dec_s)
+    rng = numpy.random.default_rng(seed)
+    draws = [numpy.bincount(rng.integers(0, len(sessions), len(sessions)), minlength=len(sessions))
+             for _ in range(resamples)]
+    ones = numpy.ones(len(sessions), dtype=int)
+    result = {}
+    for name in BOOTSTRAP_STATISTICS:
+        point_a, point_b = weighted_statistic(name, *a[name], ones), weighted_statistic(name, *b[name], ones)
+        if point_a is None or point_b is None:
+            result[name] = None
+            continue
+        differences = [value_b - value_a for counts in draws
+                       if (value_a := weighted_statistic(name, *a[name], counts)) is not None
+                       and (value_b := weighted_statistic(name, *b[name], counts)) is not None]
+        result[name] = ((point_b - point_a, percentile(differences, 2.5), percentile(differences, 97.5))
+                        if differences else None)
+    return result

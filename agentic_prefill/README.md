@@ -305,6 +305,113 @@ Not done yet: the protocol's full grid (B up to 64, K_d = 48K, P from 500 to 4,0
 KV tokens, above a replica's pool), E1b (propagation to the other replicas), the large models, and PPD's comparison
 of time per output token averaged over whole requests (W / T_dec per cell instead).
 
+## E3: alignment policies under agentic load
+
+PROTOCOL.md "E3" (H2, H3), step 3 of its schedule: the small model on S-D4 only, ATOM's port in SGLang rather than
+ATOM itself. The factorial: batching {separate, mixed} × alignment {none, SGLang's PrefillDelayer, the ATOM port}, each
+delayer at the settings a campaign lists. The load is TraceLab coding-agent sessions: they arrive as a Poisson process
+of rate λ (sessions/s), and within a session each turn is issued closed loop, once the previous turn's last token has
+arrived plus its recorded tool time. `e3/e3.yaml` holds the arms, the workload, the campaigns and the targets;
+`e3/sessions.py` the workload; `e3/plan.py` the engines and runs; `e3/run.py` the driver; `e3/metrics.py` and
+`e3/summarize.py` the analysis.
+
+**Workload** (`e3/workload/`: thunderagent-replay's TraceLab v0.0.2 session file, sha256 checked, with its report;
+8,395 sessions):
+- Every session starts from a pre-warmed 32K context (the protocol's "Regime" option). It is a mock prefix at its
+  first turn only, so a context evicted later is computed again. Its first 8,571 (Claude Code) or 3,072 (Codex) tokens
+  are the same for every session of the source: the system prompt and tool schemas.
+- Turn j brings P = min(new tokens, 4,000) and O = min(output, 4,096). Its prompt is the previous prompt, the ids the
+  engine returned, and P new ids, so the radix cache serves the whole previous turn.
+- A session ends before its first turn whose cached context passes 64K.
+- Result (`python3 -m agentic_prefill.e3.sessions`): 9.6 turns per session on average; P median 1,193, mean 1,811
+  (29% at the 4,000 cap, every first turn among them); K median 47K; O median 218, mean 425.
+- Session i of a run is pinned to replica i mod 4.
+- One seed gives the same sessions, arrivals (scaled by 1/λ) and token ids in every arm and at every λ, so comparisons
+  are paired.
+
+**A run**: the cache flushed, 3 min of warm-up, 5 min measured (the turns issued in it), then the replay goes on until
+every measured turn has ended (≤ 3 min; a turn still running then is censored), then everything is aborted. During the
+warm-up, turns follow a reference schedule: the previous turn's reference issue, plus a reference TTFT + (O − 1)
+reference TPOT, plus the tool time, and never before the previous turn has ended. A session's first turn past the
+warm-up waits for both its closed-loop time and its reference time; later turns are closed loop. No turn is issued
+before the window that the reference does not place there, and the sessions that ran ahead do not all start at the
+window's opening. So every arm of a (seed, λ) has issued the same turns when the window opens (the protocol's "same
+requests alive at end of warm-up"). Turns the previous one's end pushes past the warm-up are
+counted (`spilled`) and not measured. The pilot (closed loop from the start) measures the reference times.
+
+**Per engine start**, before its runs, two steps run:
+- the T_dec probe: one request decoding alone after a 32K prefix. S_gap = 5 T_dec, the protocol's default.
+- the engine warm-up: 60 s of sessions, not measured, for JIT compiles.
+
+**Targets** (`analysis.targets`): a turn meets one if its TTFT ≤ S_first(P) = 1 s + 0.5 ms·P and the 99th percentile
+of its own gaps ≤ 5 T_dec. Two looser pairs check that the ranking holds. Γ is the λ where the share of measured turns
+meeting the strict target crosses 0.95, per GPU.
+
+| Campaign | What | Size (estimates) |
+|---|---|---|
+| `smoke` | separate-none and mixed-atom, c = 512, one short run each (λ 0.2, 30 s + 60 s); fails a run if < 90% of later turns find their context cached | 2 engines, ~15 min |
+| `pilot` | separate-none and mixed-none, c = 512: λ doubled from 0.2/s until attainment (strict) drops below 0.95, then 2 bisections (1 + 2 min runs). Writes `pilot.json`: the knee (the lower engine's), T_dec, the reference TTFT and TPOT | 2 engines, ~1 h |
+| `small` | 6 arms (2 batchings × none, sglang-p30, atom-f0.9-t200), c = 512, λ = 0.6, 0.8, 1.0, 1.2 × the knee, seed 0; S_gap from the pilot's T_dec | 6 engines, 24 runs, ~4.2 h |
+| `sweep` | later: c ∈ {64, 512, 4096} × the delayers' sweeps (SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 20/200/400) at the knee | 78 engines, ~18 h |
+
+| Command | What it does |
+|---|---|
+| `python3 -m agentic_prefill.e3.plan <campaign> [--pilot <pilot.json>]` | the plan, flags, time estimate (CPU only) |
+| `bash agentic_prefill/native/e3_run.sh smoke` | **first**, after E1: two engines, every step of the driver, detached (`--foreground` keeps it) |
+| `bash agentic_prefill/native/e3_summarize.sh smoke` | its summary |
+| `bash agentic_prefill/native/e3_run.sh pilot small` | the pilot, then the factorial at its knee, one detached driver; the same command resumes (finished runs and pilot steps are skipped) |
+| `tail -f $IV_DATA/native/results/e3/driver-*.log` | progress: per run, its measured turns, attainment, TTFT p90, TBT p99, hit share |
+| `bash agentic_prefill/native/e3_stop.sh` | stops the driver and its server; the run in progress is rerun on resume |
+| `bash agentic_prefill/native/e3_summarize.sh pilot` (then `small`) | `runs.csv`, `summary.txt` |
+
+`e3_run.sh` refuses to start while an E1, E2, E3 or z-grid driver or an SGLang server of the user's runs (E1's
+scripts refuse while E3 runs, too). Type back the whole `summary.txt`
+(`$IV_DATA/native/results/e3/<campaign>/`). It holds:
+- the pilot: per engine, λ → attainment and the knee;
+- LATENCY: per arm and λ, TTFT, TPOT, normalized latency, e2e and TBT as mean/p50/p75/p99;
+- SLO AND FRONT: attainment for the three targets, TTFT p90 against TBT p99 (the protocol's front), TBT p99.9, a
+  turn's largest gap, censored and spilled turns, context hit share, the delay at admission (meta_info queue time);
+- GOODPUT Γ: per arm and target;
+- MECHANISM, from the step log over every forward of the window:
+  - f and ρ against H2's f_al and f_un, and the share of forwards with k replicas running a chunk;
+  - I_tok and I_work, H3's imbalance, w0 = γ/δ from E1's `results/e1/small/fits.csv`;
+  - padding share, CUDA-graph share, iteration p50/p99, the KV peak;
+- PAIRED BOOTSTRAP: each arm against separate-none (Δ attainment, TTFT p90, TBT p99 with 95% intervals);
+- the runs not measured and each failure.
+
+Every turn is logged in `turns/<run>.jsonl.gz` (arrival, replica, TraceLab session and row, turn, P, K, O, the
+engine's cache hit, every token's time), the protocol's replay log, so a run can be replayed in the simulator later.
+
+### Choices the protocol leaves open (change them in `e3/e3.yaml`)
+
+- **Model and layout**: Qwen3-Coder-30B-A3B-Instruct on S-D4, E1's and E2's. Fake expert routing:
+  `SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1` (configs/engine.yaml).
+- **Chunk budget**: c per replica in both modes (`--chunked-prefill-size` 4c). A mixed batch counts its decodes
+  against it (Sarathi-Serve's token budget, P1's and P2's Sarathi), so its chunk holds c − B_r tokens. At c = 64 a
+  mixed replica with 64 decodes or more has no room for a chunk.
+- **Routing**: sessions pinned round robin, since SGLang's DP controller is not cache-aware.
+- **Knee**: the lower of the two unaligned engines', so that 1.2× the knee loads both.
+- **Turns within a session** replay prefix_valid's full reuse; resets and compactions (1% of the file's turns) are
+  replayed as full reuse with their new tokens capped.
+
+### Not done yet
+
+- The work-aware arm. It is phase 2 of the port (`~/sglang-atom-phase2`, 3153ef0dfb, ATOM's DP cost balancing, its
+  weight w = γ/δ from E1). It needs a build of that commit (step 1 with a new native.yaml pin) and a GPU check.
+  `e3.yaml` lists it as `work_aware`, but no campaign uses it. On that build, the plain atom arm needs
+  `atom_prefill_delayer_disable_cost_balance: true`.
+- ATOM's adaptive policy (phase 3) and its decode interval.
+- Three seeds per load.
+- The S-IND control.
+- The large models.
+- I(t) from compute times (kernel traces); the summary gives the work and token imbalance.
+- Cache-residency variants (host-memory cache, a cap on concurrent sessions). At the knee, the sessions' contexts may
+  pass a replica's KV pool. The hit share and KV peak show whether eviction sets the knee.
+
+Tests: `tests/test_agentic_e3.py`. It runs the driver against `tests/fake_engine.py` with its prefix cache on (each
+turn's prompt the previous prompt and output, found cached, pinned; the same warm-up in both arms; resume; pilot.json
+→ a campaign from the pilot; a failed hit check retried), plus the plans, the workload, the search and the bootstrap.
+
 ## Z-grid: is the pre-barrier latency bilinear in (context, chunk)?
 
 The pre-barrier latency z of a chunk of c new tokens after π cached ones is a worker's own time before the

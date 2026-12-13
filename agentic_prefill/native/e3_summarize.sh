@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# E3's summary of a campaign without Docker (e3/summarize.py): runs.csv and summary.txt in its results directory;
+# summary.txt printed. I_work takes w0 = γ/δ from E1's $IV_RESULTS/e1/small/fits.csv when it exists (--work-weight
+# <tokens> to set it). On a copy of the results elsewhere: python3 -m agentic_prefill.e3.summarize <dir>.
+#     bash agentic_prefill/native/e3_summarize.sh <campaign> [--work-weight <tokens>]
+set -euo pipefail
+source "$(dirname "$0")/env.sh"
+CAMPAIGN=${1:?a campaign: smoke, pilot or small}
+shift
+activate_runtime
+cd "$IV_REPO"
+python -m agentic_prefill.e3.summarize "$IV_RESULTS/e3/$CAMPAIGN" --e1-fits "$IV_RESULTS/e1/small/fits.csv" "$@"
+echo "in $IV_RESULTS/e3/$CAMPAIGN: runs.csv, summary.txt"
+echo "type back the whole of $IV_RESULTS/e3/$CAMPAIGN/summary.txt (printed above)"

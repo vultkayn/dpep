@@ -1,0 +1,157 @@
+# E3 of agentic_prefill/PROTOCOL.md, step 3 of its schedule: alignment policies under agentic load, small model only,
+# S-D4 only, ATOM's port in SGLang rather than ATOM itself (PROTOCOL.md, "Schedule"). The factorial: batching
+# {separate, mixed} x alignment {none, SGLang's delayer, ATOM's ported delayer, work-aware}, each delayer at the settings
+# a campaign lists. The load: TraceLab coding-agent sessions arriving as a Poisson process of rate λ (sessions/s), each
+# session's turns issued closed loop (a turn once the previous one's last token has arrived, plus its recorded tool
+# time). Read by sessions.py (the workload), plan.py (the engines and runs), run.py (the driver) and summarize.py.
+# Units: tokens, seconds, sessions per second (λ) unless named.
+
+model_path: Qwen/Qwen3-Coder-30B-A3B-Instruct   # the user's small model, E1's and E2's; configs/engine.yaml's server_env
+                                                # sets SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1: the protocol's fake routing
+                                                # (perfect balance across experts)
+
+layouts:                 # (d, t, e) = (attention-DP replicas, attention TP per replica, EP): PROTOCOL.md Deployments
+  S-D4: {attn_dp_size: 4, tp_size: 8, ep_size: 8}    # (4, 2, 8)
+
+# The alignment policies: each one's launch flags, and how a setting of the campaign maps onto flags (the setting's
+# key -> launch_server flag with underscores). An engine is named <layout>-<batching>-<alignment label>-c<c>, its label
+# the alignment and its setting's values (sglang-p30, atom-f0.9-t200).
+alignments:
+  none:                  # no delayer: SGLang admits a prefill on its replica as soon as the replica has room
+    flags: {}
+    setting_flags: {}
+  sglang:                # SGLang's own PrefillDelayer (managers/prefill_delayer.py): holds a prefill until every replica
+    flags:               # has one ready, at most max_delay_passes scheduler passes (the protocol's "delay bound ... or the
+      enable_prefill_delayer: true    # matching pass count"; its ms cap applies to the queue trigger only, off here)
+    setting_flags: {max_delay_passes: prefill_delayer_max_delay_passes}
+    label: {max_delay_passes: p}
+  atom:                  # the port of ATOM's delayer, phase 1 (native.yaml's build f434170b9): releases once the pending
+    flags:               # prefill tokens reach target_fill of what the prefillable ranks admit in one step, or after
+      enable_atom_prefill_delayer: true   # ttft_max_ticks passes (the protocol's fill target and tick cap)
+    setting_flags: {target_fill: atom_prefill_delayer_target_fill, ttft_max_ticks: atom_prefill_delayer_ttft_max_ticks}
+    label: {target_fill: f, ttft_max_ticks: t}
+  work_aware:            # phase 2 of the port (branch atom-prefill-delayer-phase2, 3153ef0dfb; not native.yaml's build,
+    flags:               # no campaign below uses it yet): ATOM's DP cost balancing, a chunk's cost k (w + start + k/2),
+      enable_atom_prefill_delayer: true   # w from E1's fit (w = γ/δ in tokens). On that build the plain atom arm needs
+    setting_flags:                        # atom_prefill_delayer_disable_cost_balance: true to stay phase 1
+      target_fill: atom_prefill_delayer_target_fill
+      ttft_max_ticks: atom_prefill_delayer_ttft_max_ticks
+      token_weight: atom_prefill_delayer_balance_token_weight
+    label: {target_fill: f, ttft_max_ticks: t, token_weight: w}
+
+workload:                # sessions.py: TraceLab sessions as E3 replays them
+  sessions_file: agentic_prefill/e3/workload/tracelab_v0.0.2.json.gz
+                         # thunderagent-replay's sessions_from_tracelab.py output (its defaults: Claude Code and Codex,
+                         # sub-agents detached, each session's first episode, split at tool gaps > 300 s, compacted at
+                         # 196K; report beside it), from TraceLab v0.0.2 (github.com/uw-syfi/TraceLab, CC BY 4.0,
+                         # "TraceLab (SyFI Lab, University of Washington)")
+  sessions_sha256: 7d2478a98d8c569d117bdac17d422cea1a530682e591bff1d6fe839062c24c0b
+  sources: [claude, codex]
+  warm_prefix_tokens: 32768    # W: every session starts from a pre-warmed context of 32K (the protocol's "Regime"
+                               # option: repository context plus system prompt), a mock prefix (KV without compute) at
+                               # its first turn only; its first shared_prefix[source] tokens (the file's: 8,571 Claude
+                               # Code, 3,072 Codex) are the same in every session of the source, the system prompt and
+                               # tool schemas
+  max_new_tokens: 4000         # a turn's new tokens P = min(prompt - prefix_valid, this) (the regime's uncached <= 4,000)
+  max_cached_tokens: 65536     # a session ends before its first turn whose cached context K exceeds this (regime 32K-64K)
+  max_output_tokens: 4096      # SGLang reserves at most 4,096 output tokens per request at admission
+                               # (SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION): a longer output could be retracted
+  max_idle_s: 300              # a tool gap's cap (the file splits sessions at longer ones already)
+  routing: round_robin         # session i of a run (arrival order) pinned to replica i mod d, so every turn finds its
+                               # session's context (no cache-aware router here); the same in every run of a (seed, load)
+
+campaigns:               # python -m agentic_prefill.e3.run <campaign> [<campaign> ...]; each sets the grid, its loads, and
+                         # may override `pacing`
+  smoke:                 # ~20 min (estimate): two engines, every step of the driver, one short run each
+    layouts: [S-D4]
+    batching: [separate, mixed]
+    alignments: {none: [{}], atom: [{target_fill: 0.9, ttft_max_ticks: 200}]}
+    arms: [separate-none, mixed-atom]   # of the crossed arms, these only (batching-alignment, alignment without setting)
+    chunk_tokens: [512]
+    seeds: [0]
+    loads: {rates: [0.2]}             # λ, sessions/s: light, no eviction expected (checks.min_hit_share)
+    pacing: {warmup_s: 30, measured_s: 60, drain_s: 60, engine_warmup_s: 20, warmup_mode: reference}
+    checks: {min_hit_share: 0.9}      # a run fails if fewer turns after a session's first find their context cached
+  pilot:                 # ~1 h (estimate): the knee of the unaligned conditions (the protocol's "short pilot"): per
+    layouts: [S-D4]      # engine, λ doubled (halved) from search.start until the strict target's attainment crosses
+    batching: [separate, mixed]       # search.attainment, then bisection_steps geometric bisections; knee = the λ
+    alignments: {none: [{}]}          # where attainment crosses it (log-linear between the bracket). Writes pilot.json:
+    chunk_tokens: [512]               # the knee (the lower engine's), T_dec, the reference timings of the warm-up
+    seeds: [0]
+    loads: {search: {start: 0.2, factor: 2.0, min_rate: 0.0125, max_rate: 12.8, bisection_steps: 2}}
+    pacing: {warmup_s: 60, measured_s: 120, drain_s: 120, warmup_mode: closed}
+  small:                 # ~4.5 h (estimate): the factorial at one chunk size and each delayer's default setting, 4 loads,
+    layouts: [S-D4]      # one seed (start small); 3 min warm-up then 5 min measured, the protocol's
+    batching: [separate, mixed]
+    alignments: {none: [{}], sglang: [{max_delay_passes: 30}], atom: [{target_fill: 0.9, ttft_max_ticks: 200}]}
+    chunk_tokens: [512]
+    seeds: [0]
+    loads: {knee_factors: [0.6, 0.8, 1.0, 1.2], from: pilot}   # λ = factor x pilot.json's knee
+  sweep:                 # later (not for the first day): the protocol's parameter sweeps at the knee, one seed: c x each
+    layouts: [S-D4]      # delayer's settings (SGLang's delay bound ~200 / 1,000 / 5,000 ms at ~33 ms a pass; ATOM's
+    batching: [separate, mixed]       # fill target x tick cap)
+    alignments:
+      none: [{}]
+      sglang: [{max_delay_passes: 6}, {max_delay_passes: 30}, {max_delay_passes: 150}]
+      atom: [{target_fill: 0.3, ttft_max_ticks: 20}, {target_fill: 0.3, ttft_max_ticks: 200},
+             {target_fill: 0.3, ttft_max_ticks: 400}, {target_fill: 0.6, ttft_max_ticks: 20},
+             {target_fill: 0.6, ttft_max_ticks: 200}, {target_fill: 0.6, ttft_max_ticks: 400},
+             {target_fill: 0.9, ttft_max_ticks: 20}, {target_fill: 0.9, ttft_max_ticks: 200},
+             {target_fill: 0.9, ttft_max_ticks: 400}]
+    chunk_tokens: [64, 512, 4096]
+    seeds: [0]
+    loads: {knee_factors: [1.0], from: pilot}
+
+pacing:
+  warmup_s: 180          # the protocol's 3 min warm-up: turns issued before it are not measured
+  measured_s: 300        # then 5 min measured: the turns issued in [warmup_s, warmup_s + measured_s)
+  drain_s: 180           # after the window the replay goes on (arrivals and turns, the same load) until every measured
+                         # turn has ended, at most this long; then every request is aborted. A measured turn still
+                         # running is censored (it misses every target)
+  warmup_mode: reference # reference: during the warm-up each turn is issued on a reference schedule (arrival, then each
+                         # turn reference_ttft_s + (O - 1) reference_tpot_s plus its tool time after the previous one's
+                         # reference issue), once the previous turn has ended; a session's first turn past warmup_s
+                         # goes closed loop but not before its reference (>= warmup_s), then closed loop: the
+                         # turns issued before the window are then the same in every run of a (seed, load), whatever
+                         # the arm (the protocol's "same requests alive at the end of warm-up"); a turn that the
+                         # previous one's end pushes past warmup_s is counted (spilled_warmup_turns). closed: closed
+                         # loop from the start (the pilot)
+  reference_ttft_s: 0.5  # the reference schedule's turn times; a campaign whose loads come from the pilot takes them
+  reference_tpot_s: 0.04 # from pilot.json instead (the knee engine's median TTFT and TPOT near its knee)
+  engine_warmup_s: 60    # per engine start, before its runs: this long of sessions at the campaign's lowest λ, not
+                         # measured (JIT compiles, allocator growth), then aborted and the cache flushed
+  probe_output_tokens: 256    # per engine start: T_dec, one request decoding alone on replica 0 after a mock prefix of
+  probe_context_tokens: 32768 # this many tokens (decode-only iteration time; S_gap = gap_factor T_dec)
+  probe_skip_tokens: 16       # its first gaps, discarded
+  start_lead_s: 1.0      # a run's clock starts this long after its bodies are built
+  poll_s: 0.5            # how often the driver checks the drain
+  engine_wait_timeout_s: 600
+  run_attempts: 2        # a failed run is retried once on a fresh engine, then skipped (a rerun of the campaign retries)
+
+engine:                  # over configs/engine.yaml (its plugins, server_env and server_flags), as E1's and E2's
+  server_flags:
+    max_running_requests: 512    # global: 128 per replica
+  mem_fraction_static: null      # SGLang's own if null
+  mem_fraction_static_by_engine: {}
+  require_tuned_moe: false
+  min_kv_tokens_per_replica: 150000   # the readback fails below: two sessions at their largest (64K + 4K + 4K) and room
+
+analysis:                # metrics.py and summarize.py
+  targets:               # S_first(P) = ttft_base_s + ttft_per_token_ms P; S_gap = gap_factor T_dec. A turn meets a target
+                         # if its TTFT <= S_first(P) and the 99th percentile of its own gaps <= S_gap; attainment = the
+                         # share of measured turns that meet it (censored ones do not). The first is the protocol's
+                         # default and the pilot's (Γ's); the others show whether the ranking holds
+    - {name: strict, ttft_base_s: 1.0, ttft_per_token_ms: 0.5, gap_factor: 5}
+    - {name: relaxed, ttft_base_s: 2.0, ttft_per_token_ms: 1.0, gap_factor: 10}
+    - {name: loose, ttft_base_s: 5.0, ttft_per_token_ms: 2.0, gap_factor: 25}
+  attainment: 0.95       # Γ: the largest λ at which attainment >= this (log-linear between the loads that bracket it)
+  reference_arm: separate-none   # the paired bootstrap's reference (SGLang's default)
+  bootstrap_resamples: 1000
+  bootstrap_seed: 0
+  work_weight_tokens: null       # w0 of a chunk's work c (w0 + K + c/2) (H3's α/δ, E1's γ/δ); null: from E1's fits.csv
+                                 # (results/e1/small/fits.csv beside this campaign's results), else I_work is not given
+
+estimates:               # plan.py's time estimate only (estimates, not measurements)
+  engine_start_s: 240    # weights from the page cache, graph capture; the first start adds ~10 min of JIT compiles
+  run_overhead_s: 60     # flush, bodies, drain beyond the window (a typical turn), records
+  knee_rate: 0.4         # λ assumed for a campaign whose loads come from a pilot not yet run

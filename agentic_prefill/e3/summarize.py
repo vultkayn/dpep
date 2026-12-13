@@ -1,0 +1,335 @@
+"""E3's summary of a campaign (run.py's results): runs.csv and summary.txt in the campaign's directory;
+summary.txt printed. From the repository root (native/e3_summarize.sh on the node):
+    python3 -m agentic_prefill.e3.summarize <results>/e3/<campaign> [--work-weight <tokens>] [--e1-fits <fits.csv>]
+
+Every measured run (steps.jsonl's finished ones, each its latest attempt) is read from its engine start's records and
+turns/<run>.jsonl.gz; its metrics are metrics.run_metrics' over its measured turns, with the T_dec the driver used
+(pilot.json's for a campaign whose loads come from the pilot, else its engine's probe). An arm's row at one λ pools the
+measured turns of its seeds (each seed's sessions apart).
+
+The mechanism, from the step log (ivsg.steplog), over the forwards launched in the measured window [warmup_end_ns,
+measured_end_ns) (every forward of the window, not a sample), d replicas:
+- f, the share of forwards in which at least one replica runs a chunk; ρ, the mean number of replicas running one;
+  H2's references f_al = ρ/d (perfect alignment) and f_un = 1 - (1 - ρ/d)^d (independent replicas); the share of
+  forwards with k replicas running a chunk, k = 0..d;
+- over the forwards with a chunk: I_tok = max_r / mean_r of the replicas' chunk tokens, and I_work = the same of their
+  work w_r = Σ c (w0 + K + c/2) over the replica's chunks (c new tokens after K cached ones), H3's imbalance, w0 = γ/δ
+  of E1's fit (fits.csv, the W fit of the same batching), or --work-weight; mean and p99;
+- the iteration time (rank 0's result to result, consecutive forwards), p50 and p99; the padding share, Σ (padded -
+  local tokens) / Σ padded tokens; the CUDA-graph share of rank 0's forwards; the KV peak, max over the window and
+  replicas of kv_tokens_in_use / the replica's pool (readback.json).
+Goodput Γ per arm and target: metrics.crossing_rate over its λ (attainment pooled over seeds), per GPU. The paired
+bootstrap (metrics.paired_bootstrap): per λ and seed, each arm against analysis.reference_arm (same c), on the strict
+target.
+"""
+import argparse
+import csv
+import gzip
+import json
+import statistics
+from collections import defaultdict
+from pathlib import Path
+
+from agentic_prefill.e2.summarize import format_number, percentile, read_jsonl, write_csv
+from agentic_prefill.e3 import metrics
+from agentic_prefill.e3 import plan as e3_plan
+
+GPUS = 8
+
+
+def read_optional_jsonl(path: Path) -> list[dict]:
+    return read_jsonl(path) if path.exists() else []
+
+
+def read_turns(path: Path) -> list[dict]:
+    with gzip.open(path, "rt") as source:
+        return [json.loads(line) for line in source if line.strip()]
+
+
+def e1_work_weights(path: Path) -> dict[str, float]:
+    """w0 = γ/δ in tokens per batching, from E1's fits.csv (its W fits)."""
+    weights = {}
+    if not path.exists():
+        return weights
+    with path.open() as source:
+        for row in csv.DictReader(source):
+            if row.get("fit") != "W" or row.get("status") != "fitted":
+                continue
+            try:
+                gamma_ns = float(row["gamma_us_per_token"]) * 1e3
+                delta_ns = float(row["delta_ns_per_token_pair"])
+            except (TypeError, ValueError):
+                continue
+            if delta_ns > 0 and gamma_ns > 0:
+                weights.setdefault(row["batching"], gamma_ns / delta_ns)
+    return weights
+
+
+def step_rows(engine_dir: Path, n_ranks: int) -> dict[int, dict[int, dict]]:
+    """forward_ct → rank → its step row."""
+    by_forward: dict[int, dict[int, dict]] = defaultdict(dict)
+    for rank in range(n_ranks):
+        path = engine_dir / "plugin_logs" / "steplog" / f"rank{rank}.jsonl"
+        if not path.exists():
+            continue
+        with path.open() as source:
+            for line in source:
+                if '"record": "step"' not in line:
+                    continue
+                row = json.loads(line)
+                by_forward[row["forward_ct"]][rank] = row
+    return by_forward
+
+
+def mechanism(by_forward: dict[int, dict[int, dict]], run: dict, n_ranks: int, work_weight: float | None,
+              capacities: list[int] | None) -> dict:
+    """The run's mechanism metrics (module docstring) over the forwards launched in its measured window."""
+    window = [(forward, ranks) for forward, ranks in sorted(by_forward.items())
+              if 0 in ranks and run["warmup_end_ns"] <= ranks[0]["launch_ns"] < run["measured_end_ns"]]
+    if not window:
+        return {"forwards": 0}
+    carrying, histogram, imbalance_tokens, imbalance_work = [], [0] * (n_ranks + 1), [], []
+    padded = local = 0
+    graph = graph_known = 0
+    kv_peak = None
+    for _, ranks in window:
+        tokens = [sum(chunk["chunk_tokens"] for chunk in ranks.get(rank, {}).get("chunks", [])) for rank in range(n_ranks)]
+        count = sum(token > 0 for token in tokens)
+        carrying.append(count)
+        histogram[count] += 1
+        if count:
+            imbalance_tokens.append(max(tokens) / statistics.fmean(tokens))
+            if work_weight is not None:
+                work = [sum(chunk["chunk_tokens"] * (work_weight + chunk["prefix_tokens"] + chunk["chunk_tokens"] / 2)
+                            for chunk in ranks.get(rank, {}).get("chunks", [])) for rank in range(n_ranks)]
+                imbalance_work.append(max(work) / statistics.fmean(work))
+        for rank, row in ranks.items():
+            if row.get("padded_tokens") is not None and row.get("local_tokens") is not None:
+                padded += row["padded_tokens"]
+                local += row["local_tokens"]
+            if capacities and row.get("kv_tokens_in_use") is not None and rank < len(capacities):
+                share = row["kv_tokens_in_use"] / capacities[rank]
+                kv_peak = share if kv_peak is None else max(kv_peak, share)
+        if ranks[0].get("graph_mode") is not None:
+            graph_known += 1
+            graph += ranks[0]["graph_mode"] != "eager"
+    intervals = [(later[1][0]["result_ns"] - earlier[1][0]["result_ns"]) / 1e6
+                 for earlier, later in zip(window, window[1:]) if later[0] == earlier[0] + 1]
+    rho = statistics.fmean(carrying)
+    return {"forwards": len(window), "f": sum(c > 0 for c in carrying) / len(window), "rho": rho,
+            "f_al": rho / n_ranks, "f_un": 1 - (1 - rho / n_ranks) ** n_ranks,
+            "carrying_share": [count / len(window) for count in histogram],
+            "I_tok_mean": statistics.fmean(imbalance_tokens) if imbalance_tokens else None,
+            "I_tok_p99": percentile(imbalance_tokens, 99),
+            "I_work_mean": statistics.fmean(imbalance_work) if imbalance_work else None,
+            "I_work_p99": percentile(imbalance_work, 99),
+            "iteration_p50_ms": percentile(intervals, 50), "iteration_p99_ms": percentile(intervals, 99),
+            "padding_share": (padded - local) / padded if padded else None,
+            "graph_share": graph / graph_known if graph_known else None, "kv_peak_share": kv_peak}
+
+
+def latest_runs(campaign_dir: Path) -> dict[tuple[str, str], dict]:
+    """(engine, run) → the run record of its latest finished attempt, with engine_dir."""
+    finished = {}
+    for step in read_optional_jsonl(campaign_dir / "steps.jsonl"):
+        if step["status"] == "finished":
+            finished[(step["engine"], step["run"])] = step["engine_dir"]
+    runs = {}
+    for (engine_name, run_name), engine_dir in finished.items():
+        directory = Path(engine_dir)
+        if not directory.exists():   # results copied elsewhere: the start's directory name under the campaign
+            directory = campaign_dir / directory.name
+        records = [record for record in read_optional_jsonl(directory / "records.jsonl")
+                   if record["record"] == "run" and record["name"] == run_name]
+        if records:
+            runs[(engine_name, run_name)] = {**records[-1], "engine_dir": directory}
+    return runs
+
+
+def five_text(values: dict, scale: float = 1.0) -> str:
+    return "/".join(format_number(None if values[key] is None else values[key] * scale)
+                    for key in ("mean", "p50", "p75", "p99"))
+
+
+def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_fits: Path | None = None) -> str:
+    plan_data = json.loads((campaign_dir / "plan.json").read_text())
+    config = e3_plan.read_config(campaign_dir / "e3.yaml")
+    campaign = campaign_dir.name
+    analysis = config["analysis"]
+    targets = analysis["targets"]
+    engines = {spec["name"]: spec for spec in plan_data["engines"]}
+    weights = e1_work_weights(e1_fits or campaign_dir.parent.parent / "e1" / "small" / "fits.csv")
+    configured = work_weight if work_weight is not None else analysis.get("work_weight_tokens")
+    runs = latest_runs(campaign_dir)
+    rows, turns_by_run, step_cache = [], {}, {}
+    for (engine_name, run_name), record in sorted(runs.items()):
+        spec = engines[engine_name]
+        turns = read_turns(record["engine_dir"] / "turns" / f"{run_name}.jsonl.gz")
+        turns_by_run[(engine_name, run_name)] = turns
+        result = metrics.run_metrics(turns, record, targets, record["t_dec_s"])
+        if record["engine_dir"] not in step_cache:
+            step_cache[record["engine_dir"]] = step_rows(record["engine_dir"], spec["attn_dp_size"])
+        readback = record["engine_dir"] / "readback.json"
+        capacities = json.loads(readback.read_text()).get("kv_capacity_tokens") if readback.exists() else None
+        weight = configured if configured is not None else weights.get(spec["batching"])
+        mech = mechanism(step_cache[record["engine_dir"]], record, spec["attn_dp_size"], weight, capacities)
+        arm = engine_name[len(spec["layout"]) + 1:]
+        rows.append({"engine": engine_name, "arm": arm, "batching": spec["batching"], "alignment": spec["alignment"],
+                     "c": spec["chunk_tokens"], "run": run_name, "rate": record["rate"], "seed": record["seed"],
+                     "load_factor": record.get("load_factor"), "t_dec_ms": record["t_dec_s"] * 1e3,
+                     "sessions": record["sessions"], "spilled": record["spilled_warmup_turns"],
+                     "work_weight": weight, **{f"m_{key}": value for key, value in result.items()},
+                     **{f"s_{key}": value for key, value in mech.items()}, "_metrics": result, "_mech": mech})
+    csv_rows = [{key: (json.dumps(value) if isinstance(value, (dict, list)) else value)
+                 for key, value in row.items() if not key.startswith("_")} for row in rows]
+    if csv_rows:
+        write_csv(campaign_dir / "runs.csv", csv_rows)
+
+    lines = [f"E3 summary: campaign {campaign}, {campaign_dir}",
+             f"checkout {(campaign_dir / 'checkout.txt').read_text().strip() if (campaign_dir / 'checkout.txt').exists() else '?'}; "
+             f"{len(rows)} measured runs; targets: " + "; ".join(
+                 f"{t['name']} S_first = {t['ttft_base_s']:g} s + {t['ttft_per_token_ms']:g} ms·P, S_gap = "
+                 f"{t['gap_factor']:g} T_dec" for t in targets)]
+    pilot = plan_data.get("pilot")
+    if pilot:
+        lines.append(f"pilot: knee {format_number(pilot.get('knee_rate'))} sessions/s ({pilot.get('knee_engine')}), "
+                     f"T_dec {format_number((pilot.get('t_dec_s') or 0) * 1e3)} ms, reference TTFT "
+                     f"{format_number(pilot.get('reference_ttft_s'))} s, TPOT "
+                     f"{format_number((pilot.get('reference_tpot_s') or 0) * 1e3)} ms")
+    if (campaign_dir / e3_plan.PILOT_FILE).exists():
+        own = json.loads((campaign_dir / e3_plan.PILOT_FILE).read_text())
+        lines += ["", f"PILOT: knee {format_number(own['knee_rate'])} sessions/s ({own['knee_engine']}), T_dec "
+                      f"{format_number((own['t_dec_s'] or 0) * 1e3)} ms (median of the probes), reference TTFT "
+                      f"{format_number(own['reference_ttft_s'])} s, TPOT "
+                      f"{format_number((own['reference_tpot_s'] or 0) * 1e3)} ms"]
+        for name, entry in own["engines"].items():
+            lines.append(f"  {name}: {entry['outcome']}, knee {format_number(entry['knee_rate'])}; λ → strict "
+                         "attainment: " + ", ".join(f"{rate:.4g} → {value:.3f}" for rate, value in entry["history"]))
+
+    def group_key(row: dict) -> tuple:
+        return row["arm"], row["rate"]
+
+    groups = defaultdict(list)
+    for row in rows:
+        groups[group_key(row)].append(row)
+    pooled = {}
+    for key, members in sorted(groups.items()):
+        turns = []
+        for row in members:
+            turns += [{**turn, "session": (row["seed"], turn["session"])}
+                      for turn in turns_by_run[(row["engine"], row["run"])]]
+        first = members[0]
+        result = metrics.run_metrics(turns, runs[(first["engine"], first["run"])], targets, first["t_dec_ms"] / 1e3)
+        for rate_key in ("output_tokens_per_s", "new_tokens_per_s"):   # every seed's window counted once
+            result[rate_key] /= len(members)
+        pooled[key] = (result, members)
+
+    lines += ["", "LATENCY: measured turns, pooled over seeds; mean/p50/p75/p99. TTFT s, TPOT ms, normalized latency "
+                  "ms/token, e2e s, TBT ms (every gap of the completed turns)",
+              f"{'arm':<32} {'λ':>7} {'n':>5} {'TTFT':<24} {'TPOT':<24} {'norm':<24} {'e2e':<24} {'TBT':<24}"]
+    for (arm, rate), (result, members) in pooled.items():
+        lines.append(f"{arm:<32} {rate:>7.4g} {result['turns']:>5} {five_text(result['ttft_s']):<24} "
+                     f"{five_text(result['tpot_s'], 1e3):<24} {five_text(result['norm_s'], 1e3):<24} "
+                     f"{five_text(result['e2e_s']):<24} {five_text(result['tbt_s'], 1e3):<24}")
+
+    lines += ["", "SLO AND FRONT: attainment per target (" + " / ".join(t["name"] for t in targets) + "); TTFT p90 s; "
+                  "TBT p99, p99.9 ms; a turn's largest gap p99 ms; censored; spilled warm-up turns; sessions; "
+                  "output tokens/s; context hit share (turns after a session's first); queue ms mean/p99 (meta_info)"]
+    for (arm, rate), (result, members) in pooled.items():
+        lines.append(f"{arm:<32} {rate:>7.4g} " + " / ".join(format_number(result["attainment"][t["name"]])
+                                                            for t in targets)
+                     + f"  TTFT90 {format_number(result['ttft_p90_s'])}  TBT99 "
+                       f"{format_number((result['gap_p99_s'] or 0) * 1e3)} {format_number((result['gap_p999_s'] or 0) * 1e3)}"
+                       f"  max99 {format_number((result['turn_gap_max_p99_s'] or 0) * 1e3)}  cens {result['censored']}"
+                       f"  spill {sum(row['spilled'] for row in members)}  sess {result['sessions']}"
+                       f"  tok/s {result['output_tokens_per_s']:.0f}  hit {format_number(result['hit_share'])}"
+                       f"  queue {format_number(result['queue_ms']['mean'])}/{format_number(result['queue_ms']['p99'])}")
+
+    lines += ["", f"GOODPUT Γ: sessions/s per GPU ({GPUS} GPUs) where attainment crosses {analysis['attainment']} "
+                  "(log-linear between the loads; '-' if no load pair brackets it)"]
+    arms = sorted({arm for arm, _ in pooled})
+    for arm in arms:
+        points = {t["name"]: [(rate, result["attainment"][t["name"]]) for (a, rate), (result, _) in pooled.items()
+                              if a == arm] for t in targets}
+        lines.append(f"{arm:<32} " + "  ".join(
+            f"{name} {format_number(None if (gamma := metrics.crossing_rate(values, analysis['attainment'])) is None else gamma / GPUS)}"
+            for name, values in points.items()))
+
+    lines += ["", "MECHANISM (step log, every forward of the measured window): forwards; iteration p50/p99 ms; f; ρ; "
+                  "f_al / f_un; replicas with a chunk 0..d (% of forwards); I_tok mean/p99; I_work mean/p99 (w0); "
+                  "padding share; graph share; KV peak"]
+    for row in rows:
+        mech = row["_mech"]
+        if not mech.get("forwards"):
+            lines.append(f"{row['arm']:<32} {row['rate']:>7.4g} s{row['seed']}: no forwards in the window")
+            continue
+        lines.append(f"{row['arm']:<32} {row['rate']:>7.4g} s{row['seed']}: {mech['forwards']} fw, "
+                     f"{format_number(mech['iteration_p50_ms'])}/{format_number(mech['iteration_p99_ms'])} ms, "
+                     f"f {format_number(mech['f'])}, ρ {format_number(mech['rho'])}, "
+                     f"{format_number(mech['f_al'])}/{format_number(mech['f_un'])}, "
+                     + "/".join(f"{share * 100:.0f}" for share in mech["carrying_share"])
+                     + f", I_tok {format_number(mech['I_tok_mean'])}/{format_number(mech['I_tok_p99'])}, I_work "
+                       f"{format_number(mech['I_work_mean'])}/{format_number(mech['I_work_p99'])} "
+                       f"(w0 {format_number(row['work_weight'])}), pad {format_number(mech['padding_share'])}, "
+                       f"graph {format_number(mech['graph_share'])}, KV {format_number(mech['kv_peak_share'])}")
+
+    reference = analysis["reference_arm"]
+    comparisons = []
+    for row in rows:
+        reference_arm = f"{reference}-c{row['c']}"
+        if row["arm"] == reference_arm:
+            continue
+        partner = next((other for other in rows if other["arm"] == reference_arm and other["rate"] == row["rate"]
+                        and other["seed"] == row["seed"]), None)
+        if partner is None:
+            continue
+        result = metrics.paired_bootstrap(turns_by_run[(partner["engine"], partner["run"])],
+                                          turns_by_run[(row["engine"], row["run"])], targets[0],
+                                          row["t_dec_ms"] / 1e3, analysis["bootstrap_resamples"],
+                                          analysis["bootstrap_seed"])
+        comparisons.append((row, result))
+    if comparisons:
+        lines += ["", f"PAIRED BOOTSTRAP vs {reference} (same c, λ, seed; {analysis['bootstrap_resamples']} resamples "
+                      f"of sessions; {targets[0]['name']} target): Δ = arm - reference [95% interval]: attainment, TTFT "
+                      "p90 s, TBT p99 ms"]
+
+        def interval(value, scale=1.0):
+            return "-" if value is None else (f"{value[0] * scale:+.3g} [{value[1] * scale:+.3g}, "
+                                              f"{value[2] * scale:+.3g}]")
+
+        for row, result in comparisons:
+            lines.append(f"{row['arm']:<32} {row['rate']:>7.4g} s{row['seed']}: {interval(result['attainment'])}; "
+                         f"{interval(result['ttft_p90_s'])}; {interval(result['gap_p99_s'], 1e3)}")
+
+    lines += ["", *standing_lines(campaign_dir, plan_data, runs)]
+    text = "\n".join(lines) + "\n"
+    (campaign_dir / "summary.txt").write_text(text)
+    return text
+
+
+def standing_lines(campaign_dir: Path, plan_data: dict, runs: dict) -> list[str]:
+    """The planned runs not measured, and the failures (the campaign's whole history), with server.log's lines."""
+    lines = []
+    missing = [f"{engine_name} {run['name']}" for engine_name, planned in plan_data["runs"].items() for run in planned
+               if (engine_name, run["name"]) not in runs]
+    lines.append("NOT MEASURED: " + (", ".join(missing) if missing else "none"))
+    failures = read_optional_jsonl(campaign_dir / "failures.jsonl")
+    lines.append(f"FAILURES: {len(failures)}")
+    for failure in failures:
+        resolved = failure.get("run") and (failure["engine"], failure["run"]) in runs
+        last = failure["traceback"].strip().splitlines()[-1] if failure.get("traceback") else ""
+        lines.append(f"  {failure['engine']} attempt {failure['attempt']}: {failure['status']}"
+                     + (f" at {failure['run']}" if failure.get("run") else "")
+                     + (" (measured since)" if resolved else "") + f": {last}")
+        if not resolved:
+            lines += [f"    server.log: {line}" for line in failure.get("server_log") or []]
+    return lines
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("campaign_dir", type=Path)
+    parser.add_argument("--work-weight", type=float, help="w0 in tokens, in place of E1's fit")
+    parser.add_argument("--e1-fits", type=Path, help="E1's fits.csv, in place of <results>/e1/small/fits.csv")
+    arguments = parser.parse_args()
+    print(summarize_campaign(arguments.campaign_dir, arguments.work_weight, arguments.e1_fits), end="")
