@@ -1,0 +1,84 @@
+# E1b of agentic_prefill/PROTOCOL.md (propagation, after E1): one append-prefill at a time injected into one replica
+# (active_rank) while every replica decodes, on S-D2, S-D4 and S-D8: the other replicas' iteration times during its
+# chunks, and their barrier time split into waiting for compute, lost CUDA graphs and padding (README "E1b"). Small
+# model only; the protocol's L-D2 and L-D4 rows are later work. Read by plan.py (the runs and their order), run.py (the
+# driver) and summarize.py. Units: tokens, iterations (forwards), seconds unless named.
+
+model_path: Qwen/Qwen3-Coder-30B-A3B-Instruct   # E1's and E2's; configs/engine.yaml's server_env already sets
+                                                # SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1, as the protocol asks
+
+layouts:                 # (d, t, e) = (attention-DP replicas, attention TP per replica, EP): PROTOCOL.md Deployments
+  S-D2: {attn_dp_size: 2, tp_size: 8, ep_size: 8}    # (2, 4, 8)
+  S-D4: {attn_dp_size: 4, tp_size: 8, ep_size: 8}    # (4, 2, 8)
+  S-D8: {attn_dp_size: 8, tp_size: 8, ep_size: 8}    # (8, 1, 8)
+
+active_rank: 0           # the replica that receives the prefills; every replica decodes
+
+population:              # on every replica, E2's and the z-grid's: the same load per GPU at every d (H2's condition)
+  decodes_per_gpu: 8     # B_r = 8 x t decodes per replica: 32, 16, 8 at d = 2, 4, 8
+  context_tokens: 16384  # K_d
+
+campaigns:               # python -m agentic_prefill.e1b.run <campaign>; each sets the grid and may override `pacing`
+  smoke:                 # ~25 min (estimate): every layout's engine, readback and trace split, at the largest K
+    layouts: [S-D2, S-D4, S-D8]
+    batching: [mixed]
+    chunk_tokens: [512]                  # c
+    new_tokens: [2000]                   # P
+    cached_tokens: [0, 65536]            # K
+    injections_per_run: 2                # the last one traced
+  small:                 # the first grid (start small): 3 c x 3 K per layout, one P, mixed batching (E2's)
+    layouts: [S-D2, S-D4, S-D8]
+    batching: [mixed]                    # [mixed, separate] adds SGLang's prefill-only batches: one more engine per c
+    chunk_tokens: [64, 512, 2048]        # c = 2048 runs P = 2000 as one chunk
+    new_tokens: [2000]
+    cached_tokens: [0, 32768, 65536]     # K = 0: the chunk's fixed cost (lost CUDA graphs, padding) without attention
+                                         # over a cached context
+    injections_per_run: 3                # 2 untraced (the step log's statistics), the last traced (the barrier split)
+
+pacing:                  # E1's, with the trace window
+  settle_iterations: 16          # decode-only forwards once the population runs, discarded
+  baseline_iterations: 32        # decode-only forwards at least before a run's first event: T_dec
+  gap_iterations: 24             # decode-only forwards between an event's end and the next event's first forward
+  tail_iterations: 16            # forwards after the last event (and the trace's write), before the population's abort
+  server_warmup_injections: 2    # at each engine start, one run of this many injections at the engine's largest (P, K),
+                                 # discarded: JIT compiles and allocator growth of the first chunk forwards; not traced
+  send_lead_s: 0.4               # each event is sent this long before its forward (held by ivsg.forward_gate until
+                                 # then): ~10 ms per 50K-id body through the tokenizer manager (E2's)
+  min_send_lead_iterations: 6    # and at least this many forwards: the step log trails the launches by 1-2
+  step_log_poll_s: 0.002         # how often the client reads the step log while waiting
+  engine_wait_timeout_s: 600     # a wait on the engine fails after this long; covers first-use JIT compiles (estimate)
+  run_attempts: 2                # a failed run is retried once on a fresh engine, then skipped (a rerun of the campaign
+                                 # retries it again)
+  trace: true                    # trace every rank around each measured run's last injection (false: no traces, no
+                                 # barrier split)
+  trace_lead_iterations: 6       # decode-only forwards traced before the traced injection's target forward: the
+                                 # split's baseline (the window's first forward left out: its trace lacks the LM head
+                                 # and sampling of the forward before it, analysis/traces.py)
+  trace_tail_iterations: 4       # forwards traced after its last planned chunk: room for a late release
+  trace_settle_iterations: 3     # forwards after a window left out of T_dec: the trace is written in the forward after
+                                 # the window, before it runs (client/engine.py start_profile), a slow forward
+
+engine:                  # over configs/engine.yaml (its plugins, server_env and server_flags), as E1's and E2's
+  server_flags:
+    max_running_requests: 512    # global: 512 / d per replica, above B_r + one injection
+  mem_fraction_static: null      # SGLang's own if null; run.py fails at the readback if the active replica's KV pool
+                                 # cannot hold its most demanding run (e1/plan.py capacity_tokens). Need (estimates):
+                                 # ~605K tokens at S-D2, ~335K at S-D4, ~201K at S-D8; e2.yaml's S-D8 note: SGLang's
+                                 # own fraction left 190,731 tokens per replica at a global --chunked-prefill-size of
+                                 # 8 x 4,104, ~370K are expected at 8 x 2,056 (c = 2048); 0.5 gave ~320K at 8 x 4,104
+  mem_fraction_static_by_engine: {}   # over mem_fraction_static, per engine (plan.py's names), e.g.
+                                      # S-D8-mixed-c2048-B8: 0.5 if its readback fails
+  require_tuned_moe: false       # true: fail the readback without node/04_tune_moe.sh's config (else a warning)
+
+keep_traces: false       # true: keep every window's trace files once reduced (~0.15 MB per forward and GPU); a window
+                         # whose reduction fails keeps them anyway, for analysis/kernel_census.py
+
+estimates:               # plan.py's time estimate only (estimates, not measurements)
+  iteration_s: 0.03      # a decode iteration of 8 decodes per GPU at 16K
+  prefill_token_s: 0.0001   # a chunk's added time per prefilled token, over the grid's contexts
+  engine_start_s: 240    # weights from the page cache, graph capture; the first start adds ~10 min of JIT compiles
+  run_overhead_s: 20     # population admission and settle, sends, abort, records
+  reduce_forward_rank_s: 0.03   # reducing one traced forward of one rank's trace (z-grid: ~0.5 s per 16 forwards)
+
+analysis:                # summarize.py's
+  gap_target_factor: 5   # S_gap = 5 T_dec (PROTOCOL.md Metrics): the other replicas' gaps over it, per cell

@@ -302,8 +302,86 @@ Type back the whole `summary.txt` (`$IV_DATA/native/results/e1/<campaign>/`; the
 - **No kernel traces**: the step log times every forward (result to result, and the device timer's GPU time).
 
 Not done yet: the protocol's full grid (B up to 64, K_d = 48K, P from 500 to 4,000; B = 64 at K_d = 48K needs ~3.1M
-KV tokens, above a replica's pool), E1b (propagation to the other replicas), the large models, and PPD's comparison
-of time per output token averaged over whole requests (W / T_dec per cell instead).
+KV tokens, above a replica's pool), the large models, and PPD's comparison of time per output token averaged over
+whole requests (W / T_dec per cell instead). E1b, below, measures the propagation to the other replicas.
+
+## E1b: propagation to the other replicas
+
+How much of a prefill chunk's cost Δ reaches the replicas that do not run it, and why (PROTOCOL.md "E1b", the
+bridge to H2): E1's injections repeated on S-D2, S-D4 and S-D8, the small model only (the protocol's L-D2 and L-D4 are
+later work). Every replica decodes B_r = 8 requests per GPU at K_d = 16K (B_r = 32, 16, 8: E2's population, H2's
+equal load per GPU), each pinned to its replica. Replica 0 alone receives the append-prefills of P new tokens after K
+cached ones, ⌈P/c⌉ chunks on consecutive forwards, paced as in E1 (settle 16 forwards, ≥32 decode-only ones for
+T_dec, 24 between injections, each held by the forward gate until its forward). `e1b/e1b.yaml` holds the grids,
+`e1b/plan.py` the engines and runs, `e1b/run.py` the driver, `e1b/windows.py` the trace reduction, `e1b/summarize.py`
+the analysis.
+
+**What it measures.** The step log (`ivsg/steplog.py`) times every forward on every replica: Δ_r = interval − T_dec,r
+on each chunk forward, for the active replica and for the others (their mean and max), their ratio, W = Σ Δ_j per
+prefill, TTFT, and the TBT of the other replicas' decodes during an injection. It also records each rank's graph mode
+(decode graph, prefill graph, eager) and padded rows. In this SGLang build a chunk on one replica takes the decode
+graph from every replica: the decodes run as 1-token extends in the prefill graph (or eager), MAX_LEN-padded to the
+chunk's rows, which is where the lost graphs and the padding come from.
+
+**The barrier split.** The last injection of each run is traced (GPU kernels, every rank): a profile window of 6
+forwards before its first chunk, its chunks and 4 after. When the engine stops, the driver reduces each window to
+per-rank, per-forward costs (`analysis/traces.py`, E2's split) in `trace_costs.jsonl`. It then deletes the traces, but
+keeps those of a window that failed to reduce (`keep_traces: true` keeps them all). For each chunk forward and other
+replica, against that replica's decode-only forwards in the window:
+- **wait**: the change in its time at the MoE gather and combine, waiting for the slowest rank's compute;
+- **graph**: the change in its own pre-barrier work for the same decodes, without its decode graph (lost CUDA
+  graphs, with the padded rows' own work in MAX_LEN);
+- **padding**: the padded rows' share of the expert phase and its transfer, an upper bound (linear in rows), at most
+  the change in that phase;
+- **expert**: the rest of that phase's change, the chunk's tokens on this GPU's experts (a lower bound);
+- **other**: the remainder of Δ (host time, LM head, sampling).
+
+It also gives the active replica's pre-barrier latency (own work) and the imbalance max / mean of the ranks' own work.
+The profiler's overhead on Δ is reported per cell; the untraced injections give the step-log statistics and the fits.
+
+**Engines.** One per (layout, batching, c): a mixed chunk needs a budget of c + B_r per replica
+(`--chunked-prefill-size` d(c + B_r)). The rest is E2's ("Engine" above). The readback fails if replica 0's KV pool
+cannot hold its population, one injection and its context (~600K tokens on S-D2, ~334K on S-D4, ~201K on S-D8), or
+another replica's its population. Each engine start first runs an unmeasured warm-up at the largest K (JIT
+compiles, allocator growth).
+
+| Campaign | Grid (8 decodes per GPU, K_d = 16K, mixed, P = 2,000) | Size (estimates) |
+|---|---|---|
+| `smoke` | S-D2, S-D4, S-D8; c = 512; K ∈ {0, 64K}; 2 injections per run | 3 engines, 6 measured runs (6 traced), ~0.3 h plus ~10 min of JIT compiles at the first start |
+| `small` | S-D2, S-D4, S-D8; c ∈ {64, 512, 2048}; K ∈ {0, 32K, 64K}; 3 injections per run | 9 engines, 27 measured runs (27 traced), ~0.9 h |
+
+| Command | What it does |
+|---|---|
+| `python3 -m agentic_prefill.e1b.plan small` | the plan: engines, runs, trace windows, KV need, time estimate (CPU only, anywhere) |
+| `bash agentic_prefill/native/e1b_run.sh smoke` | **first**: the three layouts, detached (`--foreground` keeps it in the terminal) |
+| `bash agentic_prefill/native/e1b_summarize.sh smoke` | its summary (reduces any window the driver left) |
+| `bash agentic_prefill/native/e1b_run.sh small` | the small grid, detached; the same command resumes it (finished runs skipped) |
+| `tail -f $IV_DATA/native/results/e1b/<campaign>/driver-*.log` | progress: one line per run, one per engine's trace reduction |
+| `bash agentic_prefill/native/e1b_stop.sh` | stops the driver and its server; the run in progress is rerun on resume |
+| `bash agentic_prefill/native/e1b_summarize.sh small` | `chunks.csv`, `injections.csv`, `cells.csv`, `barrier.csv`, `fits.csv`, `summary.txt` |
+
+`e1b_run.sh` refuses to start while an E1, E1b, E2, E3 or z-grid driver or an SGLang server of the user's runs.
+
+Type back the whole `summary.txt` (`$IV_DATA/native/results/e1b/<campaign>/`; the CSVs stay on the node). It holds:
+- propagation per cell (layout, c, K): T_dec, Δ of the active replica and of the others (median, max), their ratio,
+  W and W / T_dec on the others, the gaps over the gap target 5 T_dec;
+- latency per cell: TTFT, and the TBT of the other replicas' and of the active replica's decodes, mean / p50 / p75 /
+  p99 / max;
+- the graph and padding modes of the chunk forwards, and the padded share of their gathered rows;
+- the barrier split per cell (sampled: the traced injections), with the active replica's pre-barrier latency, the
+  imbalance and the profiler's overhead;
+- E1's cost model Δ = a + γc + δc(K_j + c/2) + ηK_j, fitted per layout for Δ_active and for Δ_other;
+- the runs not measured, each failure, and the trace windows that did not reduce (with their errors).
+
+### Choices the protocol leaves open (change them in `e1b/e1b.yaml`)
+
+- **Model and layouts**: Qwen3-Coder-30B-A3B-Instruct on S-D2, S-D4 and S-D8; the large model's L-D2 and L-D4 later.
+- **Load**: every replica decodes 8 per GPU at K_d = 16K, so that only the injection differs between replicas.
+- **Grid**: mixed batching only (`batching: [mixed, separate]` adds SGLang's prefill-only batches), P = 2,000.
+- **Traces**: one injection per run, so that the profiler does not touch the others; GPU activity only.
+- **Padding**: bounded, not measured: a kernel's cost on its padded rows is not in the traces.
+
+Not done yet: the large models, the separate batching, and a fit of the split's parts against (c, K).
 
 ## E3: alignment policies under agentic load
 
