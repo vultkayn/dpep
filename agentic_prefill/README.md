@@ -276,6 +276,7 @@ smoke, ~204K in small).
 | `tail -f $IV_DATA/native/results/e1/<campaign>/driver-*.log` | progress: one line per run (events, late ones, step time) |
 | `bash agentic_prefill/native/e1_stop.sh` | stops the driver and its server; the run in progress is rerun on resume |
 | `bash agentic_prefill/native/e1_summarize.sh small` | `chunks.csv`, `injections.csv`, `cells.csv`, `phantoms.csv`, `fits.csv`, `h1.csv`, `summary.txt` |
+| `bash agentic_prefill/native/e1_token_weight.sh small` | phase 2's `w` (`--atom-prefill-delayer-balance-token-weight`, E3's `token_weight`) = γ/δ per (batching, B, K_d), a bootstrap interval, ATOM's form fitted alone: `token_weight.csv`, `token_weight.txt` |
 
 `e1_run.sh` refuses to start while an E1, E2 or z-grid driver or an SGLang server of the user's runs.
 

@@ -32,9 +32,9 @@ alignments:
     label: {target_fill: f, ttft_max_ticks: t}
   work_aware:            # phase 2 of the port (branch atom-prefill-delayer-phase2, 3153ef0dfb; not native.yaml's build,
     flags:               # no campaign below uses it yet): ATOM's DP cost balancing, a chunk's cost k (w + start + k/2),
-      enable_atom_prefill_delayer: true   # w from E1's fit (w = γ/δ in tokens). On that build the plain atom arm needs
-    setting_flags:                        # atom_prefill_delayer_disable_cost_balance: true to stay phase 1
-      target_fill: atom_prefill_delayer_target_fill
+      enable_atom_prefill_delayer: true   # w from E1's fit (w = γ/δ in tokens, e1/token_weight.py). On that build
+    setting_flags:                        # the plain atom arm needs atom_prefill_delayer_disable_cost_balance: true
+      target_fill: atom_prefill_delayer_target_fill   # to stay phase 1
       ttft_max_ticks: atom_prefill_delayer_ttft_max_ticks
       token_weight: atom_prefill_delayer_balance_token_weight
     label: {target_fill: f, ttft_max_ticks: t, token_weight: w}

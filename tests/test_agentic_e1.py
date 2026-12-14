@@ -1,8 +1,8 @@
-"""agentic_prefill/e1 (plan.py, run.py, summarize.py): the plans of e1.yaml's campaigns; a small campaign against
+"""agentic_prefill/e1 (plan.py, run.py, summarize.py, token_weight.py): the plans of e1.yaml's campaigns; a small campaign against
 tests/fake_engine.py on one layout of 2 replicas, replica 0 active, both batchings (the fake's separate batching for
 the separate engines), every event placed at its forward by the forward gate, a rerun that starts no engine, and its
 summary end to end; the summary on a synthetic campaign whose step rows follow a known cost model, which the fits,
-H1 and H1b must recover. CPU only; needs aiohttp and yaml; from the repository root:
+H1, H1b and the token weight w = γ/δ must recover. CPU only; needs aiohttp and yaml; from the repository root:
     python3 -m pytest -q tests/test_agentic_e1.py
 """
 import contextlib
@@ -23,6 +23,7 @@ from fake_engine import FakeEngine  # noqa: E402
 from agentic_prefill.e1 import plan as e1_plan  # noqa: E402
 from agentic_prefill.e1 import run as e1_run  # noqa: E402
 from agentic_prefill.e1 import summarize  # noqa: E402
+from agentic_prefill.e1 import token_weight  # noqa: E402
 from agentic_prefill.e2 import run as e2_run  # noqa: E402
 from client import engine  # noqa: E402
 
@@ -600,6 +601,85 @@ class E1SummarizeTest(unittest.TestCase):
                             ("fits.csv", 5), ("h1.csv", 18 + 2)):
             lines = (self.campaign_dir / name).read_text().splitlines()
             self.assertEqual(len(lines), count + 1, name)
+
+
+class E1TokenWeightTest(unittest.TestCase):
+    """token_weight.py on the synthetic campaign: TRUE and SEPARATE share γ = 40 µs/token and δ = 2 ns/token pair, so
+    w = γ/δ = 20,000 tokens in both groups, whatever their a and η."""
+    W = TRUE["gamma"] / TRUE["delta"]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.campaign_dir, _ = write_synthetic_campaign(Path(cls.directory.name))
+        cls.summary = summarize.summarize_campaign(cls.campaign_dir)
+        cls.rows = token_weight.weight_rows(cls.summary, resamples=200, seed=1)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    def row(self, batching: str, kind: str) -> dict:
+        return next(row for row in self.rows if (row["batching"], row["fit"]) == (batching, kind))
+
+    def test_w_is_gamma_over_delta(self):
+        self.assertEqual(self.W, 20000.0)
+        self.assertEqual([(row["batching"], row["fit"]) for row in self.rows],
+                         [("mixed", "W"), ("mixed", "chunk"), ("separate", "W"), ("separate", "chunk")])
+        for row in self.rows:
+            self.assertEqual(row["status"], "w", row)
+            self.assertLessEqual(abs(row["w_tokens"] - self.W), 1e-3 * self.W, row)
+            self.assertLessEqual(abs(row["gamma_us_per_token"] - 40.0), 0.04, row)
+            self.assertLessEqual(abs(row["delta_ns_per_token_pair"] - 2.0), 2e-3, row)
+
+    def test_bootstrap_of_exact_points(self):
+        # Every resample's fit is exact, so the interval collapses on w; a singular resample has no w.
+        for batching in ("mixed", "separate"):
+            row = self.row(batching, "W")
+            self.assertEqual(row["bootstrap_resamples"], 200)
+            self.assertLess(row["bootstrap_without_w"], 200)
+            for key in ("w_low_tokens", "w_high_tokens"):
+                self.assertLessEqual(abs(row[key] - self.W), 1e-3 * self.W, (batching, key, row[key]))
+            self.assertNotIn("bootstrap_resamples", self.row(batching, "chunk"))
+
+    def test_atom_form_absorbs_a_and_eta(self):
+        # a > 0 and η > 0 leave ATOM's form short: its fit is worse than the full one and its w' is not γ/δ.
+        for batching in ("mixed", "separate"):
+            row = self.row(batching, "W")
+            self.assertLess(row["atom_R2"], row["R2"])
+            self.assertGreater(abs(row["atom_w_tokens"] - self.W), 0.01 * self.W, row["atom_w_tokens"])
+        # On points with no a and no η, ATOM's form is the model: w' = γ/δ.
+        gamma, delta, features, targets = 0.05, 5e-6, [], []
+        for size, prefix in ((64, 0), (512, 0), (512, 32768), (2048, 65536), (128, 16384)):
+            features.append(summarize.chunk_features(size, prefix))
+            targets.append(gamma * size + delta * size * (prefix + size / 2))
+        fit = token_weight.atom_form_fit(features, targets)
+        self.assertLessEqual(abs(token_weight.token_weight(fit["coefficients"])[0] - gamma / delta), 1e-6 * gamma / delta)
+
+    def test_no_w(self):
+        self.assertIn("balance by tokens", token_weight.token_weight({"gamma": 0.04, "delta": 0.0})[1])
+        self.assertIn("< 0", token_weight.token_weight({"gamma": -0.01, "delta": 2e-6})[1])
+        self.assertEqual(token_weight.token_weight({"gamma": 0.0, "delta": 2e-6}), (0.0, None))
+
+    def test_recommendation_falls_back_to_the_chunk_fit(self):
+        rows = [{"batching": "mixed", "B": 8, "K_d": 16384, "fit": "W", "status": "skipped", "reason": "few"},
+                {"batching": "mixed", "B": 8, "K_d": 16384, "fit": "chunk", "status": "w", "w_tokens": 5000.0},
+                {"batching": "separate", "B": 8, "K_d": 16384, "fit": "W", "status": "no w", "w_tokens": None},
+                {"batching": "separate", "B": 8, "K_d": 16384, "fit": "chunk", "status": "skipped"}]
+        self.assertEqual([(label, row and row["fit"]) for label, row in token_weight.recommendations(rows)],
+                         [("mixed B8 Kd16384", "chunk"), ("separate B8 Kd16384", None)])
+
+    def test_main_writes_and_prints(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            token_weight.main([str(self.campaign_dir), "--resamples", "50"])
+        text = output.getvalue()
+        self.assertEqual(text, (self.campaign_dir / "token_weight.txt").read_text())
+        self.assertEqual(len((self.campaign_dir / "token_weight.csv").read_text().splitlines()), 4 + 1)
+        for batching in ("mixed", "separate"):
+            self.assertIn(f"  {batching} B8 Kd16384: --atom-prefill-delayer-balance-token-weight 20000   (e3.yaml "
+                          "work_aware setting token_weight: 20000; from the W fit, 95% 20000-20000)", text)
+        self.assertIn("50 bootstrap resamples", text)
 
 
 if __name__ == "__main__":
