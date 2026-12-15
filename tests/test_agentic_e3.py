@@ -1,13 +1,15 @@
 """agentic_prefill/e3 (sessions.py, plan.py, metrics.py, run.py, summarize.py): the plans of e3.yaml's campaigns; the
 workload's transform and draws; the λ search and Γ; a campaign of two arms against tests/fake_engine.py (2 replicas,
 its prefix cache on): every turn's prompt the previous prompt, its output and new ids, found cached, pinned, the
-reference warm-up the same in both arms, a rerun that starts no engine, and the summary end to end; a pilot whose
+reference warm-up the same in both arms, a rerun that starts no engine, and the summary end to end, its agentic
+metrics' CSVs against the turn log; those metrics (trajectories.py) on turns of known times; a pilot whose
 pilot.json a campaign from the pilot then reads; a run that fails its hit check, retried on a fresh engine. CPU only;
 needs aiohttp, numpy and yaml; from the repository root:
     python3 -m pytest -q tests/test_agentic_e3.py
 """
 import contextlib
 import copy
+import csv
 import gzip
 import io
 import json
@@ -27,6 +29,7 @@ from agentic_prefill.e3 import plan as e3_plan  # noqa: E402
 from agentic_prefill.e3 import run as e3_run  # noqa: E402
 from agentic_prefill.e3 import sessions as e3_sessions  # noqa: E402
 from agentic_prefill.e3 import summarize  # noqa: E402
+from agentic_prefill.e3 import trajectories  # noqa: E402
 from client import engine  # noqa: E402
 
 ITERATION_S = 0.004
@@ -192,6 +195,163 @@ class E3MetricsTest(unittest.TestCase):
         self.assertEqual(result["ttft_p90_s"][0], 0.0)
 
 
+FIT = {"a": 5.0, "gamma": 0.1, "delta": 2e-6, "eta": 1e-5}   # ms per unit: E1's Δ = a + γc + δc(K + c/2) + ηK
+
+
+def write_fits(path: Path, batching: str = "separate", **changes) -> None:
+    """E1's fits.csv with FIT as its W fit of `batching`, and a chunk fit and a mixed W fit that must not be read."""
+    units = {"a_ms": 1.0, "gamma_us_per_token": 1e3, "delta_ns_per_token_pair": 1e6, "eta_ns_per_cached_token": 1e6}
+    rows = []
+    for kind, mode, factor in (("chunk", batching, 3.0), ("W", "mixed" if batching == "separate" else "other", 7.0),
+                               ("W", batching, 1.0)):
+        rows.append({"batching": mode, "B": 8, "K_d": 16384, "fit": kind, "points": 24, "status": "fitted",
+                     "reason": "", "R2": 0.999, "rel_error_median": 0.01, "rel_error_max": 0.03,
+                     **{column: value * scale * factor for (column, scale), value
+                        in zip(units.items(), {**FIT, **changes}.values())}})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="") as output:
+        writer = csv.DictWriter(output, list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def lone_prefill(new: int, cached: int, chunk: int) -> float:
+    """f in closed form: the chunks' Σ c = P, Σ c (K_j + c/2) = K P + P²/2, Σ K_j = n K + chunk n (n - 1) / 2."""
+    n = -(-new // chunk)
+    return (FIT["a"] * n + FIT["gamma"] * new + FIT["delta"] * (cached * new + new * new / 2)
+            + FIT["eta"] * (n * cached + chunk * n * (n - 1) / 2))
+
+
+def make_session(session: int, arrival_s: float, sizes: list[tuple[int, int]], slowdown: float, mu_ms: float,
+                 idle_s: float = 2.0, cut: int | None = None, context: int = 32768) -> list[dict]:
+    """A session's turn records, each (P, O) of sizes served in slowdown x (f + μ (O - 1)), its first token after
+    slowdown x f; the turn at position `cut` cancelled by the run's stop."""
+    turns, issue = [], arrival_s * 1e3
+    for index, (new, output) in enumerate(sizes):
+        last = index == len(sizes) - 1
+        f = lone_prefill(new, context, 512)
+        token_ms = [slowdown * (f + mu_ms * step) for step in range(output)]
+        cancelled = index == cut
+        turns.append({"rid": f"s{session}-t{index}", "session": session, "turn": index, "source": "claude",
+                      "pool_index": session, "phase": "measured", "arrival_s": arrival_s, "new_tokens": new,
+                      "cached_tokens": context, "output_tokens": output, "idle_s": 0.0 if last else idle_s,
+                      "issue_us": round(issue * 1e3), "status": "cancelled" if cancelled else "completed",
+                      "token_us": [] if cancelled else [round(value * 1e3) for value in token_ms]})
+        if cancelled:
+            break
+        issue += token_ms[-1] + idle_s * 1e3
+        context += new + output
+    return turns
+
+
+class E3TrajectoriesTest(unittest.TestCase):
+    MU_MS = 20.0
+    SIZES = [(4000, 50), (60, 200), (512, 1), (1300, 30)]
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.fits = Path(directory.name) / "fits.csv"
+        write_fits(self.fits)
+
+    def effort(self) -> trajectories.BestEffort:
+        effort, fit = trajectories.prepare({"prefill_chunk_tokens": 512}, self.fits, [0.02], [])
+        self.assertEqual((effort.mu_ms, fit["label"], fit["points"]), (20.0, "separate B8 Kd16384", 24))
+        return effort
+
+    def run_of(self, arm: str, turns: list[dict], by_forward: dict | None = None, seed: int = 0) -> trajectories.Run:
+        record = {"rate": 0.4, "seed": seed, "warmup_s": 10.0, "measured_s": 100.0, "warmup_end_ns": 0,
+                  "measured_end_ns": 10 ** 12}
+        return trajectories.read_run(arm, 512, record, turns, by_forward or {},
+                                     {session: len(self.SIZES) for session in range(20)}, self.effort())
+
+    def test_lone_prefill_from_e1_fit(self):
+        effort = self.effort()
+        for new, cached in ((1, 32768), (512, 32768), (513, 40000), (4000, 65536)):
+            self.assertAlmostEqual(effort.prefill_ms(new, cached), lone_prefill(new, cached, 512), places=9)
+        write_fits(self.fits, batching="mixed")
+        effort, fit = trajectories.prepare({}, self.fits, [0.02], [])
+        self.assertIsNone(effort.coefficients)
+        self.assertIn("no fitted W fit of the separate batching", fit["reason"])
+        write_fits(self.fits, a=-50.0)   # a fit that gives a short prefill a negative time is not used
+        effort, fit = trajectories.prepare({}, self.fits, [0.02], [[{"new_tokens": 10, "cached_tokens": 32768}]])
+        self.assertIsNone(effort.prefill_ms(10, 32768))
+        self.assertIn("10 new tokens after 32768 cached", fit["reason"])
+
+    def test_a_trajectory(self):
+        run = self.run_of("arm-c512", make_session(3, 12.0, self.SIZES, 2.0, self.MU_MS))
+        thoughts = run.trajectories[3]["thoughts"]
+        self.assertEqual((len(thoughts), run.trajectories[3]["planned"]), (4, 4))
+        span = llm = best = 0.0
+        for row, (new, output) in zip(thoughts, self.SIZES):
+            p_star = lone_prefill(new, row["h"], 512) + self.MU_MS * (output - 1)
+            for name, expected in (("P", llm), ("C", span), ("P_star", best), ("p", 2 * p_star), ("p_star", p_star),
+                                   ("ttft", 2 * lone_prefill(new, row["h"], 512))):
+                self.assertAlmostEqual(row[name], expected, delta=0.01, msg=(row["j"], name))
+            llm, best, span = llm + 2 * p_star, best + p_star, span + 2 * p_star + row["a"]
+        self.assertAlmostEqual(thoughts[0]["a"], 2000.0, delta=0.01)
+        self.assertAlmostEqual(thoughts[3]["C_star"] - thoughts[3]["P_star"], 3 * 2000.0, delta=0.05)
+        end = trajectories.cut_ends(thoughts, 4)
+        self.assertAlmostEqual(end["P"] / end["P_star"], 2.0, places=4)
+        self.assertAlmostEqual(end["C"] - end["P"], 3 * 2000.0, delta=0.05)   # the actions, the last thought's none
+        self.assertAlmostEqual(end["C_star"] - end["P_star"], 3 * 2000.0, delta=0.05)
+        ratios = trajectories.thought_statistics(run.thoughts)
+        self.assertEqual([len(ratios[name]) for name in ("whole", "prefill", "decode")], [4, 4, 3])   # o = 1: no decode
+        for name in ("whole", "prefill", "decode"):
+            for value in ratios[name]:
+                self.assertAlmostEqual(value, 2.0, places=3)
+        self.assertEqual(ratios["whole_run"], [])   # no step log: no μ_run
+
+    def test_samples_and_cuts(self):
+        early = make_session(1, 5.0, self.SIZES, 1.0, self.MU_MS)       # arrived in the warm-up: thoughts only
+        for turn in early[:2]:
+            turn["phase"] = "warmup"
+        fast = self.run_of("fast-c512", [*early, *make_session(2, 12.0, self.SIZES, 1.0, self.MU_MS),
+                                         *make_session(3, 13.0, self.SIZES, 1.0, self.MU_MS, cut=3),
+                                         *make_session(4, 14.0, self.SIZES, 1.0, self.MU_MS)])
+        slow = self.run_of("none-c512", [*make_session(2, 12.0, self.SIZES, 1.5, self.MU_MS, cut=2),
+                                         *make_session(3, 13.0, self.SIZES, 3.0, self.MU_MS),
+                                         *make_session(4, 14.0, self.SIZES, 1.5, self.MU_MS, cut=0)])
+        self.assertEqual(sorted(fast.trajectories), [2, 3, 4])
+        self.assertEqual(len(fast.thoughts), 2 + 4 + 3 + 4)
+        self.assertEqual([row["P"] for row in fast.rows if row["session"] == 1 and "P" in row], [])
+        self.assertEqual(trajectories.common_cuts([fast, slow]), {2: 2, 3: 3})   # 4: cut before its first thought ends
+        result = trajectories.arm_trajectories([slow], {0: {2: 2, 3: 3}})
+        self.assertEqual((result["started"], result["complete"], result["cut"], result["cut_thoughts"]), (3, 1, 2, 5))
+        for value, expected in zip(result["P_ratio"], (1.5, 3.0)):
+            self.assertAlmostEqual(value, expected, places=3)
+        pair = trajectories.paired([(fast, slow)], 100, 0)
+        self.assertEqual((pair["trajectories"], pair["trajectory_thoughts"], pair["thoughts"]), (2, 5, 5))
+        self.assertAlmostEqual(pair["P"][0], (1 / 1.5 / 3.0) ** 0.5, places=4)
+        self.assertTrue(pair["P"][1] <= pair["P"][0] <= pair["P"][2])
+        self.assertEqual(pair["faster_share"], 1.0)
+        self.assertTrue(pair["P"][0] < pair["C"] < 1)   # the same actions in both: diluted
+        self.assertAlmostEqual(pair["ttft"][0], (1 / 1.5 / 3.0) ** 0.5, places=3)   # its two 60-token turns
+        text = "\n".join(trajectories.summary_lines([fast, slow], self.effort(), trajectories.read_prefill_fit(
+            self.fits), "none", 100, 0))
+        self.assertIn("3 started, 66.7% complete; cut 2, 5; P/P* 1/1;", text)
+        self.assertIn("P 0.471 [0.333, 0.667], faster 100% of 2 (5 thoughts)", text)
+        self.assertIn("separate B8 Kd16384 (24 cells, R² 0.999, relative error median 0.01, max 0.03), chunks of 512",
+                      text)
+
+    def test_decode_only_pace(self):
+        def forward(result_ms: float, decodes: list[int], chunk: bool = False) -> dict[int, dict]:
+            return {rank: {"launch_ns": result_ms * 1e6 - 1, "result_ns": result_ms * 1e6, "decodes": count,
+                           "chunks": [{"chunk_tokens": 8}] if chunk and rank == 1 else []}
+                    for rank, count in enumerate(decodes)}
+        by_forward = {1: forward(10, [1, 1]), 2: forward(30, [1, 1]), 3: forward(90, [4, 0], chunk=True),
+                      4: forward(120, [5, 1]), 5: forward(500, [1, 1])}
+        window = {"warmup_end_ns": 15e6, "measured_end_ns": 400e6}
+        mu_run, share = trajectories.decode_only_pace(by_forward, window)
+        self.assertAlmostEqual(mu_run, (20 * 2 + 30 * 6) / 8)
+        self.assertAlmostEqual(share, 8 / 12)
+        run = self.run_of("arm-c512", make_session(3, 12.0, self.SIZES, 1.0, 27.5),
+                          {key: value for key, value in by_forward.items() if key < 5})
+        self.assertAlmostEqual(run.mu_run_ms, 27.5)
+        for value in trajectories.thought_statistics(run.thoughts)["whole_run"]:
+            self.assertAlmostEqual(value, 1.0, places=3)
+
+
 class E3RunTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -278,13 +438,52 @@ class E3RunTest(unittest.TestCase):
         starts = len(self.launcher.fakes)
         self.assertEqual(self.run_campaign("test")["not_finished"], [])
         self.assertEqual(len(self.launcher.fakes), starts)
+        write_fits(self.root / "e1" / "small" / "fits.csv")   # <results>/../e1/small, as on the node
         text = summarize.summarize_campaign(campaign_dir, work_weight=100.0)
         for section in ("LATENCY", "SLO AND FRONT", "GOODPUT", "MECHANISM", "PAIRED BOOTSTRAP", "NOT MEASURED: none",
-                        "FAILURES: 0"):
+                        "FAILURES: 0", "f from E1's W fit", "TRAJECTORIES: ", "best-effort LLM share", "THOUGHTS: ",
+                        "PAIRED TRAJECTORIES vs separate-none"):
             self.assertIn(section, text)
+        self.check_trajectory_tables(campaign_dir, {"separate-none-c8": separate, "mixed-atom-f0.9-t200-c8": mixed})
         self.assertIn("separate-none-c8", text)
         self.assertTrue((campaign_dir / "runs.csv").exists())
         self.assertNotIn("no forwards in the window", text)
+
+    def check_trajectory_tables(self, campaign_dir: Path, turns_by_arm: dict[str, list[dict]]) -> None:
+        """The agentic metrics' CSVs against the turn logs: every measured turn a thought, the trajectories those
+        arriving in the window, their spans the turns' issues and last tokens."""
+        with (campaign_dir / "thoughts.csv").open() as source:
+            thoughts = list(csv.DictReader(source))
+        with (campaign_dir / "trajectories.csv").open() as source:
+            ends = list(csv.DictReader(source))
+        start, stop = PACING["warmup_s"], PACING["warmup_s"] + PACING["measured_s"]
+        planned = {session.pool_index: len(session.turns) for session in e3_sessions.load_pool(WORKLOAD)}
+        for arm, turns in turns_by_arm.items():
+            by_key = {(turn["session"], turn["turn"]): turn for turn in turns}
+            rows = {(int(row["session"]), int(row["j"])): row for row in thoughts if row["arm"] == arm}
+            measured = {key for key, turn in by_key.items() if turn["phase"] == "measured"}
+            self.assertTrue(measured <= set(rows), measured - set(rows))
+            started = {turn["session"] for turn in turns if start <= turn["arrival_s"] < stop}
+            members = [row for row in ends if row["arm"] == arm]
+            self.assertEqual({int(row["session"]) for row in members}, started)
+            self.assertTrue(any(int(row["completed"]) == int(row["n"]) for row in members))
+            for row in members:
+                session, count = int(row["session"]), int(row["completed"])
+                self.assertEqual(int(row["n"]), planned[by_key[(session, 0)]["pool_index"]])
+                self.assertLessEqual(int(row["common"]), count)
+                if not count:
+                    continue
+                last = by_key[(session, count - 1)]
+                self.assertAlmostEqual(float(row["C_end"]), (last["issue_us"] + last["token_us"][-1]
+                                                             - by_key[(session, 0)]["issue_us"]) / 1e3, places=6)
+                self.assertAlmostEqual(float(row["P_end"]), sum(by_key[(session, j)]["token_us"][-1]
+                                                                for j in range(count)) / 1e3, places=6)
+            for (session, j), row in rows.items():
+                turn = by_key[(session, j)]
+                self.assertEqual((int(row["h"]), int(row["iota"]), int(row["o"])),
+                                 (turn["cached_tokens"], turn["new_tokens"], turn["output_tokens"]))
+                self.assertAlmostEqual(float(row["f"]), lone_prefill(turn["new_tokens"], turn["cached_tokens"], 512))
+                self.assertEqual(row["P"] != "", session in started)
 
     def test_a_pilot_then_a_campaign_from_it(self):
         outcome = self.run_campaign("pilot")
@@ -329,6 +528,8 @@ class E3RunTest(unittest.TestCase):
         self.assertIn("found their context cached", failures[0]["traceback"])
         text = summarize.summarize_campaign(campaign_dir)
         self.assertIn("(measured since)", text)
+        self.assertIn("fits.csv not found), so no p*", text)   # no E1 results: the sections without p*
+        self.assertIn("THOUGHTS: ", text)
 
 
 if __name__ == "__main__":

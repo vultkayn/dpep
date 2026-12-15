@@ -390,8 +390,8 @@ ATOM itself. The factorial: batching {separate, mixed} × alignment {none, SGLan
 delayer at the settings a campaign lists. The load is TraceLab coding-agent sessions: they arrive as a Poisson process
 of rate λ (sessions/s), and within a session each turn is issued closed loop, once the previous turn's last token has
 arrived plus its recorded tool time. `e3/e3.yaml` holds the arms, the workload, the campaigns and the targets;
-`e3/sessions.py` the workload; `e3/plan.py` the engines and runs; `e3/run.py` the driver; `e3/metrics.py` and
-`e3/summarize.py` the analysis.
+`e3/sessions.py` the workload; `e3/plan.py` the engines and runs; `e3/run.py` the driver; `e3/metrics.py`,
+`e3/trajectories.py` and `e3/summarize.py` the analysis.
 
 **Workload** (`e3/workload/`: thunderagent-replay's TraceLab v0.0.2 session file, sha256 checked, with its report;
 8,395 sessions):
@@ -440,7 +440,7 @@ meeting the strict target crosses 0.95, per GPU.
 | `bash agentic_prefill/native/e3_run.sh pilot small` | the pilot, then the factorial at its knee, one detached driver; the same command resumes (finished runs and pilot steps are skipped) |
 | `tail -f $IV_DATA/native/results/e3/driver-*.log` | progress: per run, its measured turns, attainment, TTFT p90, TBT p99, hit share |
 | `bash agentic_prefill/native/e3_stop.sh` | stops the driver and its server; the run in progress is rerun on resume |
-| `bash agentic_prefill/native/e3_summarize.sh pilot` (then `small`) | `runs.csv`, `summary.txt` |
+| `bash agentic_prefill/native/e3_summarize.sh pilot` (then `small`) | `summary.txt`, `runs.csv`, and the agentic metrics' `thoughts.csv`, `trajectories.csv`, `thought_bins.csv` |
 
 `e3_run.sh` refuses to start while an E1, E2, E3 or z-grid driver or an SGLang server of the user's runs (E1's
 scripts refuse while E3 runs, too). Type back the whole `summary.txt`
@@ -455,10 +455,38 @@ scripts refuse while E3 runs, too). Type back the whole `summary.txt`
   - I_tok and I_work, H3's imbalance, w0 = γ/δ from E1's `results/e1/small/fits.csv`;
   - padding share, CUDA-graph share, iteration p50/p99, the KV peak;
 - PAIRED BOOTSTRAP: each arm against separate-none (Δ attainment, TTFT p90, TBT p99 with 95% intervals);
+- TRAJECTORIES, THOUGHTS, PAIRED TRAJECTORIES: the agentic metrics (below);
 - the runs not measured and each failure.
 
 Every turn is logged in `turns/<run>.jsonl.gz` (arrival, replica, TraceLab session and row, turn, P, K, O, the
 engine's cache hit, every token's time), the protocol's replay log, so a run can be replayed in the simulator later.
+
+### Agentic metrics (`e3/trajectories.py`)
+
+They are the metrics of thunderagent-replay's trajectory views (its `TRAJECTORY_REPLAY.md`, "Trajectory payload
+views"), from the turn log alone, so they need no new run. A trajectory is a session; a thought is one of its turns
+(h cached, ι new, o output tokens), followed by an action (its tool time).
+
+- **Per thought:** p is its time in the run. p\* = f(h, ι) + μ (o − 1) is its time served alone, the same in every arm:
+  - f is E1's chunk cost summed over the prefill's chunks of 512 (`analysis.prefill_chunk_tokens`). It comes from the W
+    fit of E1 `small`'s **separate** runs, where a chunk's forward holds the chunk alone. Without that `fits.csv`, the
+    summary gives no p\*; the paired ratios do not need it.
+  - μ is T_dec, the probe's lone decode.
+  - E1 times the engine and E3 the client: f leaves out the request's way to the scheduler (~10 ms per 50K-token
+    body). TTFT/f is a little high under ~100 new tokens, equally in every arm.
+- **Per trajectory:** P is its LLM time, C its span (LLM plus tool time), P\* and C\* their best efforts.
+- **Samples:** the thoughts are the measured turns. The trajectories are the sessions that arrive in the window.
+- **Sessions cut off:** the drain waits for the measured turns, not for the sessions, so many trajectories end
+  unfinished, the long ones most. The arms are therefore compared over the thoughts that every arm of the same (λ, seed)
+  completed, and each arm against separate-none over the thoughts both completed. The share of complete ones is printed.
+- **THOUGHTS** also gives TTFT and TTFT/f by new tokens (< 100, 100-1K, ≥ 1K): where a delayer holds small prefills.
+  It gives p/p\* with μ_run as well, the run's own decode-only pace, which leaves the average decode batching out of
+  the slowdown but differs between arms.
+- **PAIRED TRAJECTORIES:** P, C, p and TTFT against separate-none on the same sessions and turns, with neither f nor μ.
+- The CSVs use the simulator's column names (`trajectory_table`), times in ms. `a` is the action as it happened for a
+  thought of a trajectory, the planned tool time for the others.
+- The simulator's tables are on other sessions (no cap on new tokens, up to 196K of context): compare the two only
+  after simulating E3's workload.
 
 ### Choices the protocol leaves open (change them in `e3/e3.yaml`)
 
