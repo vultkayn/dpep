@@ -1,7 +1,7 @@
-"""The summary of agentic_prefill/native/p1_check.sh, the GPU check of phase 1 of the ATOM PrefillDelayer port, before
-phase 2 builds on it. Standard library only:
-    python3 -m agentic_prefill.p1_check <results>/p1_check
-Writes summary.txt into that directory and prints it: the lines to type back, from "P1 CHECK" to "VERDICT".
+"""The summary of agentic_prefill/native/p1_check.sh, the GPU check of phase 1 of the ATOM PrefillDelayer port, and of
+p2_check.sh, phase 2's (DP prefill cost balancing). Standard library only:
+    python3 -m agentic_prefill.p1_check <results>/p1_check      (or p2_check)
+Writes summary.txt into that directory and prints it: the lines to type back, from "P1 CHECK" (P2) to "VERDICT".
 
 Every arm is one engine, its directory holding arm.env, status.txt (one line per step), server.log,
 bench_<client>.jsonl (sglang.benchmark.serving's result) and gsm8k.log. Samples: each client's statistics are
@@ -24,11 +24,22 @@ FAIL, per arm (then the verdict):
     ranks unless the decisions diverged);
   - with a decode interval under separate batching, hold_decode_interval still 0 at the last total (the prefill's
     execution notice did not arm the interval);
-- with the delayer not built, any "initialized" line.
-WARN: tracebacks in server.log; no stats line at all; ranks whose last totals differ (the last line of one rank may
-be lost at the stop); gsm8k not run, or its accuracy more than the tolerance below the reference arm's (the first
-arm without a delayer that ran gsm8k): GSM8K_TOLERANCE at GSM8K_QUESTIONS questions, times sqrt(GSM8K_QUESTIONS / n)
-at n, the fewer of the two arms' (a standard error scales as 1/sqrt(n)); gsm8k run on another number of questions
+- with the delayer not built, any "initialized" line;
+- cost balancing (arm.env's BALANCE: the token weight, or off):
+  - off: any "[ATOMPrefillDelayer balance]" line;
+  - on: a TP rank without one; two ranks whose mean cost target differs at the same balanced step (every rank takes it
+    from the same reduced costs); two TP ranks of one replica whose whole lines differ (they admit the same batch); no
+    rank ever above the target (balancing never cut a chunk);
+  - on, under p2's skewed client (p2_skew.py; server.log between skew_window.txt's offsets): the replica with the
+    longest context never above the target. The counters are cumulative and logged every 50 balanced steps, so a
+    window's are its last line less the last one before it;
+- p2's skewed client: not run, failed, a turn on another replica, or a turn that found less than 90% of its context
+  cached (there was then no skew to balance).
+WARN: under the skewed client, another replica above the target more often than the longest context's, or no balance
+line in its window; tracebacks in server.log; no stats line at all; ranks whose last totals differ (the last line of
+one rank may be lost at the stop); gsm8k not run, or its accuracy more than the tolerance below the reference arm's
+(the first arm without a delayer that ran gsm8k; without one, the first whose balancing is off): GSM8K_TOLERANCE at
+GSM8K_QUESTIONS questions, times sqrt(GSM8K_QUESTIONS / n) at n, the fewer of the two arms' (a standard error scales as 1/sqrt(n)); gsm8k run on another number of questions
 than the reference arm's (a resumed run with another P1_GSM8K_QUESTIONS: not the same questions).
 """
 import json
@@ -43,6 +54,9 @@ GSM8K_QUESTIONS = 200    # p1_check.sh's default (P1_GSM8K_QUESTIONS)
 INIT = re.compile(r"ATOMPrefillDelayer initialized: dp_size=(\d+) dp_rank=(\d+) is_leader=(True|False)")
 STATS = re.compile(r"\[ATOMPrefillDelayer stats\] (total=(\d+)\b.*?)\s*$")
 TP_RANK = re.compile(r"\bTP(\d+)\b")
+BALANCE = re.compile(r"\[ATOMPrefillDelayer balance\] (steps=(\d+) mean_tokens=(\d+) own/target cost=\S+ "
+                     r"shrunk=(\d+) mean_target=(\S+) .*?)\s*$")
+MIN_CACHED_SHARE = 0.9   # of a skewed turn's context
 HOLD_INTERVAL = re.compile(r"\bhold_decode_interval=(\d+)")
 ACCURACY = re.compile(r"^Accuracy: ([0-9.]+)", re.MULTILINE)
 ALL_REDUCE_FAILED = "ATOMPrefillDelayer all_reduce failed"
@@ -167,6 +181,107 @@ def delayer_checks(log: str, env: dict) -> tuple[list[str], list[str], list[str]
     return [f"delayer: {init_text}; all_reduce failed {all_reduce_failed}; {stats_text}"] + lines, failures, warnings
 
 
+def balance_lines(log: str) -> dict[int, dict[int, re.Match]]:
+    """The cost balancing's stats lines: {tp rank: {balanced steps: the line's match}}."""
+    lines = {}
+    for line in log.splitlines():
+        match = BALANCE.search(line)
+        if match:
+            lines.setdefault(tp_rank(line, match.start()), {})[int(match.group(2))] = match
+    return lines
+
+
+def balance_counts(by_steps: dict[int, re.Match]) -> tuple[int, float, int]:
+    """(balanced steps, prefill tokens, steps above the target) at a rank's last line; zeros without one."""
+    if not by_steps:
+        return 0, 0.0, 0
+    last = by_steps[max(by_steps)]
+    return int(last.group(2)), int(last.group(2)) * int(last.group(3)), int(last.group(4))
+
+
+def balance_checks(log: str, env: dict, window: tuple[str, str] | None, contexts: list[int]
+                   ) -> tuple[list[str], list[str], list[str]]:
+    """The cost balancing's checks on server.log: (lines to print, failures, warnings). window: the log before the
+    skewed client and during it; contexts: its replicas' contexts."""
+    ranks = balance_lines(log)
+    if env.get("BALANCE", "off") == "off":
+        return [], ([f"balance: lines on {len(ranks)} ranks, but balancing is off"] if ranks else []), []
+    lines, failures, warnings = [], [], []
+    tp_size, dp_size = int(env.get("TP_SIZE", 8)), int(env.get("ATTN_DP_SIZE", 1))
+    ranks_per_dp = tp_size // dp_size
+    silent = sorted(set(range(tp_size)) - set(ranks))
+    if silent:
+        failures.append(f"balance: no '[ATOMPrefillDelayer balance]' line from TP{','.join(map(str, silent))}")
+    if not ranks:
+        return lines, failures, warnings
+    common = sorted(set.intersection(*(set(by_steps) for by_steps in ranks.values())))
+    for steps in common:
+        targets = {}
+        for tp in sorted(ranks):
+            targets.setdefault(ranks[tp][steps].group(5), []).append(tp)
+        if len(targets) > 1:
+            split = " | ".join(f"TP{','.join(map(str, tps))}: {target}" for target, tps in targets.items())
+            failures.append(f"balance lockstep: mean_target differs at step {steps}: {split}")
+            break
+    for steps in common:
+        split = [tp for tp in sorted(ranks) if (leader := tp - tp % ranks_per_dp) in ranks
+                 and ranks[tp][steps].group(1) != ranks[leader][steps].group(1)]
+        if split:
+            failures.append(f"balance lockstep: TP{','.join(map(str, split))} differ from their replica's first TP "
+                            f"rank at step {steps}")
+            break
+    above = sum(balance_counts(ranks[tp])[2] for tp in ranks if tp % ranks_per_dp == 0)
+    if above == 0:
+        failures.append("balance: no rank was ever above the target: no chunk was cut")
+    lines.append(f"balance: {len(ranks)}/{tp_size} ranks, {len(common)} common steps lines, above the target "
+                 + "/".join(str(balance_counts(ranks.get(dp * ranks_per_dp, {}))[2]) for dp in range(dp_size))
+                 + f" times by replica (last line, at {max(common) if common else '-'} steps)")
+    if window is None:
+        return lines, failures, warnings
+    before, during = balance_lines(window[0]), balance_lines(window[1])
+    shares, texts = [], []
+    for dp in range(dp_size):
+        tp = dp * ranks_per_dp
+        if not during.get(tp):
+            continue
+        start, end = balance_counts(before.get(tp, {})), balance_counts(during[tp])
+        steps, tokens, cut = (last - first for first, last in zip(start, end))
+        shares.append(cut / steps)
+        texts.append(f"{contexts[dp] // 1024 if dp < len(contexts) else '?'}K {cut}/{steps} {tokens / steps:.0f}")
+    if len(shares) < dp_size:
+        warnings.append("balance: no line during the skewed client on some replicas (fewer than 50 balanced steps?)")
+        return lines, failures, warnings
+    lines.append("skew, by context: steps above the target/balanced steps, prefill tokens per step: "
+                 + "; ".join(texts))
+    longest = max(range(dp_size), key=lambda dp: contexts[dp])
+    if shares[longest] == 0:
+        failures.append(f"balance: the {contexts[longest] // 1024}K replica was never above the target under the "
+                        "skewed client: its chunks were not cut")
+    elif shares[longest] < max(shares):
+        warnings.append("balance: under the skewed client another replica was above the target more often than the "
+                        f"{contexts[longest] // 1024}K one")
+    return lines, failures, warnings
+
+
+def skew_checks(directory: Path, step: dict | None) -> tuple[list[dict], list[str]]:
+    """p2's skewed client: (its replicas' results, failures)."""
+    if step is None:
+        return [], ["skew: not run"]
+    if step.get("rc") != "0":
+        return [], [f"skew: client exit {step.get('rc')} (skew.log; 124: still running at its timeout, a hang?)"]
+    replicas = (last_json(directory / "skew.json") or {}).get("replicas", [])
+    failures = [] if replicas else ["skew: no result (skew.json)"]
+    for replica in replicas:
+        label = f"skew: the {replica['context'] // 1024}K replica"
+        if not replica["turns"]:
+            failures.append(f"{label} finished no turn")
+        elif replica["cached_share"] < MIN_CACHED_SHARE:
+            failures.append(f"{label} found as little as {replica['cached_share']:.0%} of its context cached")
+        if replica["wrong_rank"]:
+            failures.append(f"{label}: {replica['wrong_rank']} turns ran on another replica")
+    return replicas, failures
+
+
 def gsm8k_tolerance(questions: int) -> float:
     """The accuracy drop that warns, at this many questions: GSM8K_TOLERANCE scaled as a standard error."""
     return round(GSM8K_TOLERANCE * math.sqrt(GSM8K_QUESTIONS / max(questions, 1)), 3)
@@ -180,7 +295,7 @@ def summarize_arm(directory: Path) -> dict:
     """One arm: its table rows, delayer lines, gsm8k accuracy, failures and warnings."""
     env = read_env(directory / "arm.env")
     steps, alive = read_status(directory / "status.txt")
-    arm = {"name": directory.name, "env": env, "rows": [], "lines": [], "failures": [], "warnings": [],
+    arm = {"name": directory.name, "env": env, "rows": [], "lines": [], "failures": [], "warnings": [], "skew": [],
            "accuracy": None, "questions": None, "abort": "-"}
     failures, warnings = arm["failures"], arm["warnings"]
     start = steps.get("server_start")
@@ -231,7 +346,11 @@ def summarize_arm(directory: Path) -> dict:
 
     if alive is False:
         failures.append("the engine no longer ran after its clients (server.log)")
-    server_log = (directory / "server.log").read_text(errors="replace") if (directory / "server.log").exists() else ""
+    log_bytes = (directory / "server.log").read_bytes() if (directory / "server.log").exists() else b""
+    server_log = log_bytes.decode(errors="replace")
+    if env.get("CHECK") == "p2":
+        arm["skew"], skew_failures = skew_checks(directory, steps.get("skew"))
+        failures += skew_failures
     tracebacks = server_log.count(TRACEBACK)
     if tracebacks:
         warnings.append(f"{tracebacks} tracebacks in server.log")
@@ -240,6 +359,15 @@ def summarize_arm(directory: Path) -> dict:
         arm["lines"] += lines
         failures += delayer_failures
         warnings += delayer_warnings
+        window = None
+        if arm["skew"] and (directory / "skew_window.txt").exists():
+            start, end = map(int, (directory / "skew_window.txt").read_text().split())
+            window = (log_bytes[:start].decode(errors="replace"), log_bytes[start:end].decode(errors="replace"))
+        lines, balance_failures, balance_warnings = balance_checks(
+            server_log, env, window, [replica["context"] for replica in arm["skew"]])
+        arm["lines"] += lines
+        failures += balance_failures
+        warnings += balance_warnings
     return arm
 
 
@@ -249,14 +377,23 @@ def summarize(results: Path) -> str:
     directories = sorted((directory for directory in results.iterdir() if (directory / "arm.env").is_file()),
                          key=lambda directory: (directory / "arm.env").stat().st_mtime)
     arms = [summarize_arm(directory) for directory in directories]
-    out = [f"P1 CHECK  SGLang {meta.get('SGLANG_VERSION', '?')}  {meta.get('MODEL', '?')}  "
-           f"checkout {meta.get('CHECKOUT', '?')}  ({len(arms)} arms)"]
+    out = [f"{meta.get('CHECK', 'p1').upper()} CHECK  SGLang {meta.get('SGLANG_VERSION', '?')}  "
+           f"{meta.get('MODEL', '?')}  checkout {meta.get('CHECKOUT', '?')}  ({len(arms)} arms)"]
     width = max([len(arm["name"]) for arm in arms] + [3])
     out.append(f"{'arm':<{width}}  client done      req/s  out_tok/s  TTFT_ms p50/p99  ITL_ms p50/p99")
     for arm in arms:
         for client, done, rate, tokens, ttft, itl in arm["rows"]:
             out.append(f"{arm['name']:<{width}}  {client:<6} {done:<9} {rate:>5}  {tokens:>9}  {ttft:>15}  {itl:>14}")
-    reference = next((arm for arm in arms if arm["env"].get("DELAYER") == "none" and arm["accuracy"] is not None), None)
+    if any(arm["skew"] for arm in arms):
+        out.append(f"{'arm':<{width}}  skewed client, per replica: context turns, TTFT_ms p50/p99, ITL_ms p50/p99")
+    for arm in arms:
+        for replica in arm["skew"]:
+            ttft, itl = ("/".join(number(value, 0) for value in replica[key]) for key in ("ttft_ms", "itl_ms"))
+            out.append(f"{arm['name']:<{width}}  {replica['context'] // 1024:>3}K {replica['turns']:>5}  {ttft:>13}  "
+                       f"{itl:>11}")
+    measured = [arm for arm in arms if arm["accuracy"] is not None]
+    reference = next((arm for arm in measured if arm["env"].get("DELAYER") == "none"),
+                     next((arm for arm in measured if arm["env"].get("BALANCE", "off") == "off"), None))
     out.append(f"{'arm':<{width}}  abort  gsm8k/n    checks")
     for arm in arms:
         accuracy = arm["accuracy"]

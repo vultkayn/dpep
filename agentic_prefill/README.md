@@ -43,10 +43,11 @@ left out unless `--with-traces`).
 
 Docker is not needed: the driver starts SGLang as `<its own python> -m sglang.launch_server`, so any Python holding
 SGLang and the `ivsg` plugins runs E2. `native/` runs the steps above on the host, as its user, with the user's
-SGLang in place of the image: branch `atom-prefill-delayer` (upstream main 352956dc34 of 2026-11-30, and one commit,
-`--enable-atom-prefill-delayer`, a port of ATOM's PrefillDelayer, Python only), pinned by its commit in
-`native/native.yaml`. SGLang is installed from a wheel of that commit into a uv virtual environment of Python 3.12
-(the image's); every dependency is a prebuilt wheel from PyPI. No published wheel holds the port (the newest
+SGLang in place of the image: branch `atom-prefill-delayer-phase2` (upstream main 352956dc34 of 2026-11-30, and two
+commits, Python only: `--enable-atom-prefill-delayer`, a port of ATOM's PrefillDelayer, and its DP prefill cost
+balancing, on by default with that flag), pinned by its commit in `native/native.yaml` (until 2026-12-16 the first
+commit alone, f434170b93, branch `atom-prefill-delayer`). SGLang is installed from a wheel of that commit into a uv
+virtual environment of Python 3.12 (the image's); every dependency is a prebuilt wheel from PyPI. No published wheel holds the port (the newest
 release is v0.5.22, and SGLang publishes no wheel per commit), so step 1 builds the wheel once from a checkout of
 the branch (`IV_SGLANG_SRC`, default `~/sglang-atom-prefill-delayer`), or takes one built elsewhere. The wheel
 carries SGLang's Rust extensions (radix tree, server), compiled for CPython 3.12 and linked against the build host's
@@ -100,6 +101,16 @@ git -C ~/sglang-atom-prefill-delayer fetch ~/atom.bundle atom-prefill-delayer:at
 git -C ~/sglang-atom-prefill-delayer checkout atom-prefill-delayer
 ```
 
+A node whose checkout is at the pin before (f434170b93) needs the second commit and a new wheel (~10-20 min,
+estimate). Installing it replaces SGLang in the one venv every experiment uses: not while a driver runs. A checkout of
+this repository still pinned to f434170b93 then refuses to start its engines.
+
+```
+git -C ~/sglang-atom-prefill-delayer fetch https://github.com/<you>/<fork>.git atom-prefill-delayer-phase2
+git -C ~/sglang-atom-prefill-delayer checkout 3153ef0dfb98d697d210004b25f11a7240c0ba06
+bash agentic_prefill/native/01_install_sglang.sh
+```
+
 The clone needs SGLang's full history and its v* tags (a plain clone has both): the wheel's version, such as
 0.5.23.dev3675+gf434170b9, counts from the highest tag, and its `+g<hash>` names the commit. Step 1 and every E2
 start check it against `native.yaml`; a new commit of the branch is a new pin there, then step 1 again.
@@ -151,7 +162,30 @@ tolerance, 0.04 at 200 questions (~2 standard errors), scales as 1/√n. The tes
 | `bash agentic_prefill/native/p1_check.sh summary` | the summary again (the run ends with it) |
 | `bash agentic_prefill/native/p1_check.sh commands` | each arm's server and client commands, running nothing |
 
-Type back `$IV_DATA/native/results/p1_check/summary.txt`, from `P1 CHECK` to `VERDICT`.
+Type back `$IV_DATA/native/results/p1_check/summary.txt`, from `P1 CHECK` to `VERDICT`. It passed on the node
+(2026-12-10, f434170b93, six arms). On the pinned build its ATOM arms turn phase 2's balancing off.
+
+### Phase 2 check: DP prefill cost balancing
+
+Before E3 runs its work-aware arm, `native/p2_check.sh` checks phase 2 on S-D4, 512 tokens per replica, with phase 1's
+driver and clients: ATOM's delayer with balancing off, then on at token weight w = 5235 (the z-grid's fit:
+`e3/e3.yaml`, `work_aware`), under separate and mixed batching. One more client, `agentic_prefill/p2_skew.py`, makes the
+replicas prefill the same 4K new tokens after 2K, 16K, 32K and 64K cached ones. Beside phase 1's checks:
+- no balancing line where it is off, one on every TP rank where it is on;
+- the same cost target on every rank at the same step, the same counters on a replica's TP ranks;
+- the 64K replica above the target under the skewed client: its chunks are cut;
+- the skewed contexts found cached;
+- accuracy against balancing off.
+
+It also prints the skewed client's TTFT and ITL per replica, balancing off against on: the effect to expect, not a
+check. ~70 min (estimate).
+
+| Command | What it does |
+|---|---|
+| `bash agentic_prefill/native/p2_check.sh run` | the four arms, detached; the same command resumes (finished arms skipped) |
+| `bash agentic_prefill/native/p2_check.sh stop`, `summary`, `commands` | as `p1_check.sh`'s |
+
+Type back `$IV_DATA/native/results/p2_check/summary.txt`, from `P2 CHECK` to `VERDICT`.
 
 ## E2: controlled misalignment
 
@@ -387,8 +421,8 @@ Not done yet: the large models, the separate batching, and a fit of the split's 
 ## E3: alignment policies under agentic load
 
 PROTOCOL.md "E3" (H2, H3), step 3 of its schedule: the small model on S-D4 only, ATOM's port in SGLang rather than
-ATOM itself. The factorial: batching {separate, mixed} × alignment {none, SGLang's PrefillDelayer, the ATOM port}, each
-delayer at the settings a campaign lists. The load is TraceLab coding-agent sessions: they arrive as a Poisson process
+ATOM itself. The factorial: batching {separate, mixed} × alignment {none, SGLang's PrefillDelayer, the ATOM port, the
+ATOM port with its DP prefill cost balancing}, each delayer at the settings a campaign lists. The load is TraceLab coding-agent sessions: they arrive as a Poisson process
 of rate λ (sessions/s), and within a session each turn is issued closed loop, once the previous turn's last token has
 arrived plus its recorded tool time. `e3/e3.yaml` holds the arms, the workload, the campaigns and the targets;
 `e3/sessions.py` the workload; `e3/plan.py` the engines and runs; `e3/run.py` the driver; `e3/metrics.py` and
@@ -431,7 +465,8 @@ meeting the strict target crosses 0.95, per GPU.
 |---|---|---|
 | `smoke` | separate-none and mixed-atom, c = 512, one short run each (λ 0.2, 30 s + 60 s); fails a run if < 90% of later turns find their context cached | 2 engines, ~15 min |
 | `pilot` | separate-none and mixed-none, c = 512: λ doubled from 0.2/s until attainment (strict) drops below 0.95, then 2 bisections (1 + 2 min runs). Writes `pilot.json`: the knee (the lower engine's), T_dec, the reference TTFT and TPOT | 2 engines, ~1 h |
-| `small` | 6 arms (2 batchings × none, sglang-p30, atom-f0.9-t200), c = 512, λ = 0.6, 0.8, 1.0, 1.2 × the knee, seed 0; S_gap from the pilot's T_dec | 6 engines, 24 runs, ~4.2 h |
+| `smoke_work_aware` | smoke's short runs on separate- and mixed-workaware, after `native/p2_check.sh`, before `small` | 2 engines, ~15 min |
+| `small` | 8 arms (2 batchings × none, sglang-p30, atom-f0.9-t200, workaware-f0.9-t200-w5235), c = 512, λ = 0.6, 0.8, 1.0, 1.2 × the knee, seed 0; S_gap from the pilot's T_dec | 8 engines, 32 runs, ~5.6 h |
 | `sweep` | later: c ∈ {64, 512, 4096} × the delayers' sweeps (SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 20/200/400) at the knee | 78 engines, ~18 h |
 
 | Command | What it does |
@@ -454,7 +489,7 @@ scripts refuse while E3 runs, too). Type back the whole `summary.txt`
 - GOODPUT Γ: per arm and target;
 - MECHANISM, from the step log over every forward of the window:
   - f and ρ against H2's f_al and f_un, and the share of forwards with k replicas running a chunk;
-  - I_tok and I_work, H3's imbalance, w0 = γ/δ from E1's `results/e1/small/fits.csv`;
+  - I_tok and I_work, H3's imbalance, w0 = the work-aware arm's token weight (`analysis.work_weight_tokens`);
   - padding share, CUDA-graph share, iteration p50/p99, the KV peak;
 - PAIRED BOOTSTRAP: each arm against separate-none (Δ attainment, TTFT p90, TBT p99 with 95% intervals);
 - the runs not measured and each failure.
@@ -473,16 +508,16 @@ engine's cache hit, every token's time), the protocol's replay log, so a run can
 - **Knee**: the lower of the two unaligned engines', so that 1.2× the knee loads both.
 - **Context cap**: 100K (user, 2026-12-16), past the protocol's 32K-64K regime. It was 64K before: results from
   before the change are another workload, and a campaign resumes by engine and run name only, so move its old results
-  directory away first. E1 measured up to K = 64K: past it, its fit (w0 in I_work) extrapolates.
+  directory away first. E1 measured up to K = 64K: past it, its fit extrapolates. The z-grid, whose fit gives w0
+  (I_work) and the work-aware arm's token weight, goes to 128K.
+- **One build per campaign**: a campaign refuses to resume beside finished runs of another SGLang build (the version
+  in each engine's readback.json), unless given `--accept-other-build`.
 - **Turns within a session** replay prefix_valid's full reuse; resets and compactions (1% of the file's turns) are
   replayed as full reuse with their new tokens capped.
 
 ### Not done yet
 
-- The work-aware arm. It is phase 2 of the port (`~/sglang-atom-phase2`, 3153ef0dfb, ATOM's DP cost balancing, its
-  weight w = γ/δ from E1). It needs a build of that commit (step 1 with a new native.yaml pin) and a GPU check.
-  `e3.yaml` lists it as `work_aware`, but no campaign uses it. On that build, the plain atom arm needs
-  `atom_prefill_delayer_disable_cost_balance: true`.
+- The GPU check of the work-aware arm's build (`native/p2_check.sh`, above).
 - ATOM's adaptive policy (phase 3) and its decode interval.
 - Three seeds per load.
 - The S-IND control.

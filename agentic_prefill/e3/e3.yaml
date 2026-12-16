@@ -25,15 +25,22 @@ alignments:
       enable_prefill_delayer: true    # matching pass count"; its ms cap applies to the queue trigger only, off here)
     setting_flags: {max_delay_passes: prefill_delayer_max_delay_passes}
     label: {max_delay_passes: p}
-  atom:                  # the port of ATOM's delayer, phase 1 (native.yaml's build f434170b9): releases once the pending
-    flags:               # prefill tokens reach target_fill of what the prefillable ranks admit in one step, or after
-      enable_atom_prefill_delayer: true   # ttft_max_ticks passes (the protocol's fill target and tick cap)
+  atom:                  # the port of ATOM's delayer, phase 1: releases once the pending prefill tokens reach target_fill
+    flags:               # of what the prefillable ranks admit in one step, or after ttft_max_ticks passes (the
+      enable_atom_prefill_delayer: true   # protocol's fill target and tick cap); without phase 2's cost balancing,
+      atom_prefill_delayer_disable_cost_balance: true   # which native.yaml's build turns on by default
     setting_flags: {target_fill: atom_prefill_delayer_target_fill, ttft_max_ticks: atom_prefill_delayer_ttft_max_ticks}
     label: {target_fill: f, ttft_max_ticks: t}
-  work_aware:            # phase 2 of the port (branch atom-prefill-delayer-phase2, 3153ef0dfb; not native.yaml's build,
-    flags:               # no campaign below uses it yet): ATOM's DP cost balancing, a chunk's cost k (w + start + k/2),
-      enable_atom_prefill_delayer: true   # w from E1's fit (w = γ/δ in tokens). On that build the plain atom arm needs
-    setting_flags:                        # atom_prefill_delayer_disable_cost_balance: true to stay phase 1
+  # work_aware: phase 2 of the port (native.yaml's build): the same delayer, and ATOM's DP prefill cost balancing: a
+  # replica cuts its chunk if it costs more than the common target, the cost of k new tokens after start cached ones
+  # being k (w + start + k/2). token_weight: w, the context at which a new token's attention costs as much as its
+  # per-token work. 5235 = b/f of the z-grid's measured pre-barrier latency (zgrid/, S-D4, π >= 32K, 42 cells,
+  # 2026-12-11: b 0.0122668 ms, f 2.3433e-6 ms). Its other fits give 3,945 to 7,257: estimated with those fits over this
+  # workload's full chunks, the costliest replica then takes 77.7-78.6 ms before the barrier, against 92.6 uncut. Not
+  # E1's γ/δ (15,874 separate; none mixed, γ < 0): E1 times the whole forward, with the MoE after the replicas meet.
+  work_aware:
+    flags: {enable_atom_prefill_delayer: true}
+    setting_flags:
       target_fill: atom_prefill_delayer_target_fill
       ttft_max_ticks: atom_prefill_delayer_ttft_max_ticks
       token_weight: atom_prefill_delayer_balance_token_weight
@@ -81,10 +88,23 @@ campaigns:               # python -m agentic_prefill.e3.run <campaign> [<campaig
     seeds: [0]
     loads: {search: {start: 0.2, factor: 2.0, min_rate: 0.0125, max_rate: 12.8, bisection_steps: 2}}
     pacing: {warmup_s: 60, measured_s: 120, drain_s: 120, warmup_mode: closed}
-  small:                 # ~4.5 h (estimate): the factorial at one chunk size and each delayer's default setting, 4 loads,
+  smoke_work_aware:      # ~20 min (estimate): smoke's short runs on the work-aware arm, both batchings, before small:
+    layouts: [S-D4]      # cost balancing beside the ivsg plugins (its dry run of add_one_req meets ivsg.mock_prefix's
+    batching: [separate, mixed]       # hook), which native/p2_check.sh runs without
+    alignments: {work_aware: [{target_fill: 0.9, ttft_max_ticks: 200, token_weight: 5235}]}
+    chunk_tokens: [512]
+    seeds: [0]
+    loads: {rates: [0.2]}
+    pacing: {warmup_s: 30, measured_s: 60, drain_s: 60, engine_warmup_s: 20, warmup_mode: reference}
+    checks: {min_hit_share: 0.9}
+  small:                 # ~6 h (estimate): the factorial at one chunk size and each delayer's default setting, 4 loads,
     layouts: [S-D4]      # one seed (start small); 3 min warm-up then 5 min measured, the protocol's
     batching: [separate, mixed]
-    alignments: {none: [{}], sglang: [{max_delay_passes: 30}], atom: [{target_fill: 0.9, ttft_max_ticks: 200}]}
+    alignments:
+      none: [{}]
+      sglang: [{max_delay_passes: 30}]
+      atom: [{target_fill: 0.9, ttft_max_ticks: 200}]
+      work_aware: [{target_fill: 0.9, ttft_max_ticks: 200, token_weight: 5235}]
     chunk_tokens: [512]
     seeds: [0]
     loads: {knee_factors: [0.6, 0.8, 1.0, 1.2], from: pilot}   # λ = factor x pilot.json's knee
@@ -149,8 +169,9 @@ analysis:                # metrics.py and summarize.py
   reference_arm: separate-none   # the paired bootstrap's reference (SGLang's default)
   bootstrap_resamples: 1000
   bootstrap_seed: 0
-  work_weight_tokens: null       # w0 of a chunk's work c (w0 + K + c/2) (H3's α/δ, E1's γ/δ); null: from E1's fits.csv
-                                 # (results/e1/small/fits.csv beside this campaign's results), else I_work is not given
+  work_weight_tokens: 5235       # w0 of a chunk's work c (w0 + K + c/2) (H3's α/δ): work_aware's token_weight, one for
+                                 # every arm. null: E1's γ/δ per batching (results/e1/small/fits.csv beside this
+                                 # campaign's results), which gives the mixed arms no I_work (γ < 0)
 
 estimates:               # plan.py's time estimate only (estimates, not measurements)
   engine_start_s: 240    # weights from the page cache, graph capture; the first start adds ~10 min of JIT compiles
