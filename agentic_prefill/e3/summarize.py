@@ -27,6 +27,7 @@ import csv
 import gzip
 import json
 import statistics
+import time
 from collections import defaultdict
 from pathlib import Path
 
@@ -308,19 +309,34 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
 
 
 def standing_lines(campaign_dir: Path, plan_data: dict, runs: dict) -> list[str]:
-    """The planned runs not measured, and the failures (the campaign's whole history), with server.log's lines."""
+    """The planned runs not measured, and the failures of every launch of the campaign, each with its time and, unless it was
+    made good since, server.log's lines. Made good: its run was measured; or, for an engine that did not start or failed
+    its probes, the engine finished a run later."""
     lines = []
     missing = [f"{engine_name} {run['name']}" for engine_name, planned in plan_data["runs"].items() for run in planned
                if (engine_name, run["name"]) not in runs]
     lines.append("NOT MEASURED: " + (", ".join(missing) if missing else "none"))
     failures = read_optional_jsonl(campaign_dir / "failures.jsonl")
-    lines.append(f"FAILURES: {len(failures)}")
-    for failure in failures:
-        resolved = failure.get("run") and (failure["engine"], failure["run"]) in runs
+    steps = read_optional_jsonl(campaign_dir / "steps.jsonl")   # a failed run has one; a failed start or probe has none
+    failed_runs = {(step["engine"], step["run"]) for step in steps if step["status"] == "failed"}
+
+    def made_good(failure: dict) -> str:
+        key = failure["engine"], failure.get("run")
+        if key in runs:
+            return "(measured since)"
+        later = any(step["engine"] == failure["engine"] and step["status"] == "finished" and step["time"] > failure["time"]
+                    for step in steps)
+        return "(started since)" if later and key not in failed_runs else ""
+
+    since = [made_good(failure) for failure in failures]
+    lines.append(f"FAILURES: {len(failures)}"
+                 + (f" over every launch of the campaign, {since.count('')} not made good since" if failures else ""))
+    for failure, resolved in zip(failures, since):
         last = failure["traceback"].strip().splitlines()[-1] if failure.get("traceback") else ""
-        lines.append(f"  {failure['engine']} attempt {failure['attempt']}: {failure['status']}"
+        lines.append(f"  {time.strftime('%m-%d %H:%M', time.localtime(failure['time']))} {failure['engine']} attempt "
+                     f"{failure['attempt']}: {failure['status']}"
                      + (f" at {failure['run']}" if failure.get("run") else "")
-                     + (" (measured since)" if resolved else "") + f": {last}")
+                     + (f" {resolved}" if resolved else "") + f": {last}")
         if not resolved:
             lines += [f"    server.log: {line}" for line in failure.get("server_log") or []]
     return lines

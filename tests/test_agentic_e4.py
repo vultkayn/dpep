@@ -172,6 +172,9 @@ class FakeLauncher:
     def wait_ready(self, handle, engine_config) -> None:
         if self.fail_starts:
             self.fail_starts -= 1
+            (handle.run_dir / "server.log").write_text(
+                "Traceback (most recent call last):\n  File \"bootstrap.py\", line 482, in check\n"
+                "RuntimeError: The memory capacity is unbalanced.\nReceived sigquit from a child process.\n")
             raise AssertionError("server exited before it was ready")
 
     def readback(self, handle, engine_config, platform_config, config, server) -> dict:
@@ -526,6 +529,33 @@ class E4RunTest(unittest.TestCase):
         self.assertEqual(len(outcome["not_finished"]), 3)
         self.assertEqual([failure["status"] for failure in self.failures("test")], ["start_failed"])
         self.assertTrue(all(not fake.thread.is_alive() for _, fake, *_ in self.launcher.starts))
+        text = summarize.summarize_campaigns([self.results / "test"])
+        self.assertIn("FAILURES: 1 over every launch of the campaign, 1 not made good since", text)
+        self.assertIn("server.log: P0: RuntimeError: The memory capacity is unbalanced.", text)
+        # The next launch runs them: the failure stays listed, as past, without its log.
+        self.assertEqual(self.run_campaign("test")["not_finished"], [], self.output)
+        text = summarize.summarize_campaigns([self.results / "test"])
+        self.assertIn("NOT MEASURED: none\nFAILURES: 1 over every launch of the campaign, 0 not made good since", text)
+        self.assertIn("attempt 1: start_failed (started since)", text)
+        self.assertNotIn("server.log", text)
+
+    def test_a_missing_runs_failure_is_not_made_good_by_another_run(self):
+        campaign_dir = self.results / "lost"
+        campaign_dir.mkdir(parents=True)
+        step = {"engine": "2P2D", "run": "a", "status": "failed", "time": 1.0}
+        (campaign_dir / "steps.jsonl").write_text(
+            json.dumps(step) + "\n" + json.dumps({**step, "run": "b", "status": "finished", "time": 3.0}) + "\n")
+        failure = {"engine": "2P2D", "attempt": 1, "status": "failed", "run": "a", "traceback": "E: x", "server_log": ["why"],
+                   "time": 1.0}
+        (campaign_dir / "failures.jsonl").write_text(
+            json.dumps(failure) + "\n" + json.dumps({**failure, "run": "probes or warm-up", "time": 2.0}) + "\n")
+        lines = summarize.standing_lines(campaign_dir, {"runs": {"2P2D": [{"name": "a"}, {"name": "b"}]}}, {("2P2D", "b"): ""})
+        self.assertEqual(lines[:2], ["NOT MEASURED: 2P2D a",
+                                     "FAILURES: 2 over every launch of the campaign, 1 not made good since"])
+        self.assertTrue(lines[2].endswith("failed at a: E: x"))
+        self.assertEqual(lines[3], "    server.log: why")
+        self.assertTrue(lines[4].endswith("failed at probes or warm-up (started since): E: x"))
+        self.assertEqual(len(lines), 5)
 
     def test_a_failed_check_is_retried_on_a_fresh_cluster(self):
         config = copy.deepcopy(CONFIG)
