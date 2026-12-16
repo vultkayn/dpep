@@ -111,6 +111,7 @@ class E3PlanTest(unittest.TestCase):
         atom = smoke.engines[1]
         self.assertEqual(atom.load_flags(), {"chunked_prefill_size": 2048, "enable_mixed_chunk": True,
                                              "enable_atom_prefill_delayer": True,
+                                             "atom_prefill_delayer_disable_cost_balance": True,
                                              "atom_prefill_delayer_target_fill": 0.9,
                                              "atom_prefill_delayer_ttft_max_ticks": 200})
         self.assertEqual(atom.arm, "mixed-atom-f0.9-t200")
@@ -119,8 +120,14 @@ class E3PlanTest(unittest.TestCase):
         self.assertEqual([spec.name for spec in pilot.engines], ["S-D4-separate-none-c512", "S-D4-mixed-none-c512"])
         small = e3_plan.plan(REAL, "small")
         self.assertEqual([spec.arm for spec in small.engines],
-                         ["separate-none", "separate-sglang-p30", "separate-atom-f0.9-t200", "mixed-none",
-                          "mixed-sglang-p30", "mixed-atom-f0.9-t200"])
+                         [f"{batching}-{alignment}" for batching in ("separate", "mixed")
+                          for alignment in ("none", "sglang-p30", "atom-f0.9-t200", "workaware-f0.9-t200-w5235")])
+        work_aware = {"enable_atom_prefill_delayer": True, "atom_prefill_delayer_target_fill": 0.9,
+                      "atom_prefill_delayer_ttft_max_ticks": 200, "atom_prefill_delayer_balance_token_weight": 5235}
+        self.assertEqual(small.engines[7].load_flags(), {"chunked_prefill_size": 2048, "enable_mixed_chunk": True,
+                                                         **work_aware})
+        self.assertEqual([spec.arm for spec in e3_plan.plan(REAL, "smoke_work_aware").engines],
+                         ["separate-workaware-f0.9-t200-w5235", "mixed-workaware-f0.9-t200-w5235"])
         self.assertEqual(small.engines[1].load_flags(), {"chunked_prefill_size": 2048, "enable_mixed_chunk": False,
                                                          "enable_prefill_delayer": True,
                                                          "prefill_delayer_max_delay_passes": 30})
@@ -130,7 +137,7 @@ class E3PlanTest(unittest.TestCase):
         self.assertEqual([run.rate for run in small.runs["S-D4-mixed-none-c512"]], [0.3, 0.4, 0.5, 0.6])
         self.assertEqual((small.config["pacing"]["reference_ttft_s"], small.config["pacing"]["reference_tpot_s"]),
                          (0.7, 0.03))
-        self.assertIn("24 runs", e3_plan.describe(small))
+        self.assertIn("32 runs", e3_plan.describe(small))
         self.assertEqual(len(e3_plan.plan(REAL, "sweep").engines), 3 * 2 * 13)
 
 
@@ -277,6 +284,32 @@ class E3TrajectoriesTest(unittest.TestCase):
         effort, fit = trajectories.prepare({}, self.fits, [0.02], [[{"new_tokens": 10, "cached_tokens": 32768}]])
         self.assertIsNone(effort.prefill_ms(10, 32768))
         self.assertIn("10 new tokens after 32768 cached", fit["reason"])
+
+    def test_turns_past_e1_contexts(self):
+        e1 = yaml.safe_load((e2_run.REPOSITORY / "agentic_prefill" / "e1" / "e1.yaml").read_text())
+        self.assertEqual(trajectories.FIT_MAX_CACHED_TOKENS, max(e1["campaigns"]["small"]["cached_tokens"]))
+        for contexts, expected in (((32768, 65536), None), ((32768, 65536, 65537, 100000), "50% of the turns have more "
+                                                            "than 64K cached, where f extrapolates E1's fit; μ")):
+            effort, fit = trajectories.prepare({}, self.fits, [0.02], [[{"new_tokens": 10, "cached_tokens": cached}
+                                                                        for cached in contexts]])
+            line, = trajectories.effort_lines(effort, fit)
+            if expected is None:
+                self.assertNotIn("extrapolates", line)
+            else:
+                self.assertIn(expected, line)
+
+    def test_work_aware_arm_against_the_reference(self):
+        """e3.yaml's small arms, one run each, the work-aware ones the fastest: one row per arm, its columns aligned."""
+        arms = [spec.arm for spec in e3_plan.plan(REAL, "small").engines]
+        runs = [self.run_of(f"{arm}-c512", make_session(2, 12.0, self.SIZES, 1.5 if "workaware" in arm else 2.0,
+                                                        self.MU_MS)) for arm in arms]
+        fit = trajectories.read_prefill_fit(self.fits)
+        lines = trajectories.summary_lines(runs, self.effort(), fit, "separate-none", 100, 0)
+        rows = [line for line in lines if line.startswith(("separate-", "mixed-"))]
+        self.assertEqual(len(rows), 8 + 8 + 7)   # TRAJECTORIES, THOUGHTS, PAIRED (all but the reference)
+        self.assertEqual({row.index("    0.4  ") for row in rows}, {41})
+        for arm in ("separate-workaware-f0.9-t200-w5235-c512", "mixed-workaware-f0.9-t200-w5235-c512"):
+            self.assertTrue(any(row.startswith(arm) and "P 0.750 [0.750, 0.750]" in row for row in rows), rows)
 
     def test_a_trajectory(self):
         run = self.run_of("arm-c512", make_session(3, 12.0, self.SIZES, 2.0, self.MU_MS))
@@ -530,6 +563,29 @@ class E3RunTest(unittest.TestCase):
         self.assertIn("(measured since)", text)
         self.assertIn("fits.csv not found), so no p*", text)   # no E1 results: the sections without p*
         self.assertIn("THOUGHTS: ", text)
+
+    def test_a_rerun_on_another_build_is_refused(self):
+        campaign_dir = self.results / "test"
+        engine_dir = campaign_dir / "T-D2-separate-none-c8-1"
+        engine_dir.mkdir(parents=True)
+        (engine_dir / "readback.json").write_text(json.dumps({"server_info": {"version": "1.0.1.dev1+gf434170b9"}}))
+        e2_run.append_line(campaign_dir / "steps.jsonl", {
+            "engine": "T-D2-separate-none-c8", "run": "r12-s0", "status": "finished",
+            "engine_dir": f"/elsewhere/{engine_dir.name}"})   # results moved since
+        e3_run.check_build(campaign_dir, "1.0.1.dev1+gf434170b9")
+        e3_run.check_build(campaign_dir, None)
+        e3_run.check_build(self.results / "never-run", "1.0.1.dev2+g3153ef0df")
+        node = {**NODE, "sglang_version": "1.0.1.dev2+g3153ef0df"}
+        with self.assertRaisesRegex(AssertionError, r"gf434170b9: T-D2-separate-none-c8 r12-s0\. Move .* or pass "
+                                                    r"--accept-other-build"):
+            e3_run.run_campaign("test", self.config_path, self.results, self.launcher.launcher(), node)
+        self.assertEqual(self.launcher.fakes, [])                        # no engine started,
+        self.assertFalse((campaign_dir / "e3.yaml").exists())            # nothing of the campaign overwritten
+        with contextlib.redirect_stdout(io.StringIO()):
+            outcome = e3_run.run_campaign("test", self.config_path, self.results, self.launcher.launcher(), node,
+                                          accept_other_build=True)
+        self.assertEqual(outcome["not_finished"], [])
+        self.assertEqual([name for name, _ in self.launcher.fakes], ["T-D2-mixed-atom-f0.9-t200-c8"])
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
-"""A CPU stand-in for the SGLang commands agentic_prefill/native/p1_check.sh runs, for tests/test_p1_check.py:
-    fake_p1_sglang.py server <launch_server flags>       /ready, /generate, /flush_cache, and the ATOM delayer's
-                                                          log lines of every TP rank (init, two stats lines)
+"""A CPU stand-in for the SGLang commands agentic_prefill/native/p1_check.sh (and p2_check.sh) runs, for
+tests/test_p1_check.py:
+    fake_p1_sglang.py server <launch_server flags>       /ready, /generate (streamed or not), /flush_cache, and the
+                                                          ATOM delayer's log lines of every TP rank (init, two stats
+                                                          lines; balance lines at each streamed request, balancing on)
     fake_p1_sglang.py bench <benchmark.serving flags>    one /generate, then a result line; the abort client sleeps
     fake_p1_sglang.py gsm8k <few_shot_gsm8k flags>       an accuracy line
 FAKE_P1_DESYNC_TP (server): a TP rank whose stats lines differ from the others' (a lockstep break).
@@ -11,6 +13,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,7 +52,25 @@ def delayer_lines(tp_size: int, attn_dp: int, interval: int, desync_tp: int | No
     return lines
 
 
+def balance_lines(steps: int, cut: tuple[int, ...], tp_size: int = 8, other_target_tp: int | None = None,
+                  other_tokens_tp: int | None = None) -> list[str]:
+    """The cost balancing's line on every TP rank at `steps` balanced steps, as the port logs it; cut: how often each
+    replica was above the target."""
+    ranks_per_dp, lines = tp_size // len(cut), []
+    for tp in range(tp_size):
+        dp = tp // ranks_per_dp
+        tokens = 500 - 100 * cut[dp] // steps + (1 if tp == other_tokens_tp else 0)
+        target = "2.9e+07" if tp == other_target_tp else "3.1e+07"
+        lines.append(log_line(tp, len(cut), f"[ATOMPrefillDelayer balance] steps={steps} mean_tokens={tokens} own/target "
+                                            f"cost=0.912 shrunk={cut[dp]} mean_target={target} (cap 512 tokens)"))
+    return lines
+
+
 class Handler(BaseHTTPRequestHandler):
+    balancing = None         # the server's attention-DP size, with cost balancing on
+    balanced_steps = 0
+    lock = threading.Lock()
+
     def reply(self, body: dict) -> None:
         data = json.dumps(body).encode()
         self.send_response(200)
@@ -61,8 +82,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.reply({"status": "ok"})
 
+    def stream(self, request: dict) -> None:
+        """request's output tokens as server-sent events, its context cached up to its last 4096 ids; balance lines
+        in which the last replica alone is above the target."""
+        with Handler.lock:
+            if self.balancing:
+                Handler.balanced_steps += 50
+                cut = (0,) * (self.balancing - 1) + (Handler.balanced_steps // 2,)
+                for line in balance_lines(Handler.balanced_steps, cut):
+                    print(line, flush=True)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for token in range(1, request["sampling_params"]["max_new_tokens"] + 1):
+            event = {"text": "", "meta_info": {"completion_tokens": token, "dp_rank": request["routed_dp_rank"],
+                                               "cached_tokens": max(0, len(request["input_ids"]) - 4096)}}
+            self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+        self.wfile.write(b"data: [DONE]\n\n")
+
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path == "/generate" and json.loads(body or b"{}").get("stream"):
+            self.stream(json.loads(body))
+            return
         self.reply({"text": " Paris.", "meta_info": {}} if self.path == "/generate" else {"status": "ok"})
 
     def log_message(self, *_):
@@ -76,8 +118,11 @@ def server(argv: list[str]) -> None:
     parser.add_argument("--attn-dp-size", type=int, default=1)
     parser.add_argument("--enable-atom-prefill-delayer", action="store_true")
     parser.add_argument("--atom-prefill-delayer-decode-interval", type=int, default=0)
+    parser.add_argument("--atom-prefill-delayer-disable-cost-balance", action="store_true")
     args, _ = parser.parse_known_args(argv)
     if args.enable_atom_prefill_delayer:
+        if args.attn_dp_size > 1 and not args.atom_prefill_delayer_disable_cost_balance:
+            Handler.balancing = args.attn_dp_size
         desync = os.environ.get("FAKE_P1_DESYNC_TP")
         for line in delayer_lines(args.tp_size, args.attn_dp_size, args.atom_prefill_delayer_decode_interval,
                                   int(desync) if desync else None):

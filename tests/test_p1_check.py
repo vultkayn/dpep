@@ -1,7 +1,8 @@
 """agentic_prefill/p1_check.py (the summary of native/p1_check.sh) on synthetic arms: a passing run, and each failure it
 must catch (lockstep break, wrong leader, failed all-reduce, hang, short client, unarmed decode interval); and
 native/p1_check.sh itself, run in the foreground against tests/fake_p1_sglang.py behind a fake venv python: engines
-started and stopped per arm, the clients, the abort, gsm8k, the summary, and a resumed run that skips the arms done."""
+started and stopped per arm, the clients, the abort, gsm8k, the summary, and a resumed run that skips the arms done.
+The same for phase 2's p2_check.sh: the cost balancing's checks and the skewed client (p2_skew.py)."""
 import json
 import os
 import re
@@ -14,13 +15,16 @@ import time
 import unittest
 from pathlib import Path
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fake_p1_sglang import delayer_lines, log_line  # noqa: E402
+from fake_p1_sglang import balance_lines, delayer_lines, log_line  # noqa: E402
 
 from agentic_prefill import p1_check  # noqa: E402
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 SCRIPT = REPOSITORY / "agentic_prefill" / "native" / "p1_check.sh"
+P2_SCRIPT = SCRIPT.with_name("p2_check.sh")
 FAKE = Path(__file__).resolve().parent / "fake_p1_sglang.py"
 CLIENT_PROMPTS = {"c2": 32, "c32": 192, "c128": 512}
 RESULT = {"request_throughput": 1.5, "output_throughput": 321.0, "median_ttft_ms": 110.0, "p99_ttft_ms": 520.0,
@@ -153,6 +157,96 @@ class SummaryTest(unittest.TestCase):
                       "questions", text)
 
 
+SKEW_CONTEXTS = (2048, 16384, 32768, 65536)
+
+
+def write_p2_arm(root: Path, name: str, balance: str = "5235", before: list[str] | None = None,
+                 during: list[str] | None = None, cached_share: float = 1.0, skew_rc: int | None = 0,
+                 accuracy: float = 0.925) -> Path:
+    """write_arm's for p2_check.sh: before, during: server.log's balance lines before the skewed client and in it."""
+    if before is None:
+        before = balance_lines(50, (5, 6, 5, 6)) if balance != "off" else []
+    if during is None:
+        during = (balance_lines(100, (5, 6, 10, 40)) + balance_lines(150, (5, 6, 15, 76))) if balance != "off" else []
+    directory = write_arm(root, name, batching="sep", accuracy=accuracy, log=[])
+    with (directory / "arm.env").open("a") as env:
+        env.write(f"BALANCE={balance}\nCHECK=p2\n")
+    head = "\n".join(delayer_lines(8, 4, 0) + before) + "\n"
+    window = "".join(line + "\n" for line in during)
+    (directory / "server.log").write_text(head + window + "the end\n")
+    (directory / "skew_window.txt").write_text(f"{len(head.encode())} {len((head + window).encode())}\n")
+    if skew_rc is not None:
+        with (directory / "status.txt").open("a") as status:
+            status.write(f"step skew rc={skew_rc} s=100 prompts=0\n")
+    (directory / "skew.json").write_text(json.dumps({"replicas": [
+        {"replica": rank, "context": context, "turns": 20 - rank, "ttft_ms": [800.0 + rank, 1500.0],
+         "itl_ms": [10.0, 95.0], "cached_share": cached_share if rank == 3 else 1.0, "wrong_rank": 0}
+        for rank, context in enumerate(SKEW_CONTEXTS)]}) + "\n")
+    return directory
+
+
+class P2SummaryTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        (self.root / "meta.env").write_text("CHECK=p2\nSGLANG_VERSION=1.0.1.dev8968+g3153ef0df\nMODEL=test/model\n")
+
+    def summary(self) -> str:
+        return p1_check.summarize(self.root)
+
+    def test_passing_arms(self):
+        write_p2_arm(self.root, "d4-sep-atom", balance="off")
+        write_p2_arm(self.root, "d4-sep-atom-w5235")
+        text = self.summary()
+        self.assertIn("P2 CHECK  SGLang 1.0.1.dev8968+g3153ef0df", text)
+        self.assertIn("VERDICT: PASSED (2 arms)", text)
+        self.assertIn("balance: 8/8 ranks, 3 common steps lines, above the target 5/6/15/76 times by replica "
+                      "(last line, at 150 steps)", text)
+        # The window's share: the last line less the one before the client, 100 steps.
+        self.assertIn("steps: 2K 0/100 ", text.replace("per step", "steps"))
+        self.assertRegex(text, r"64K 70/100 \d+")
+        self.assertRegex(text, r"d4-sep-atom-w5235 +64K +17 +803/1500 +10/95")
+
+    def test_balancing_off_must_log_nothing(self):
+        write_p2_arm(self.root, "d4-sep-atom", balance="off", before=balance_lines(50, (1, 1, 1, 1)))
+        self.assertIn("FAIL d4-sep-atom: balance: lines on 8 ranks, but balancing is off", self.summary())
+
+    def test_lockstep(self):
+        write_p2_arm(self.root, "d4-sep-atom-w1", before=balance_lines(50, (5, 6, 5, 6), other_target_tp=4))
+        write_p2_arm(self.root, "d4-sep-atom-w2", before=balance_lines(50, (5, 6, 5, 6), other_tokens_tp=3))
+        text = self.summary()
+        self.assertIn("FAIL d4-sep-atom-w1: balance lockstep: mean_target differs at step 50: TP0,1,2,3,5,6,7: 3.1e+07 "
+                      "| TP4: 2.9e+07", text)
+        self.assertIn("FAIL d4-sep-atom-w2: balance lockstep: TP3 differ from their replica's first TP rank at step 50",
+                      text)
+
+    def test_no_line_and_no_cut(self):
+        write_p2_arm(self.root, "d4-sep-atom-w1", before=[], during=[])
+        never = [balance_lines(steps, (0, 0, 0, 0)) for steps in (50, 100)]
+        write_p2_arm(self.root, "d4-sep-atom-w2", before=never[0], during=never[1])
+        other = balance_lines(100, (5, 46, 10, 6))   # in the window the 16K replica, never the 64K one
+        write_p2_arm(self.root, "d4-sep-atom-w3", during=other)
+        text = self.summary()
+        self.assertIn("FAIL d4-sep-atom-w1: balance: no '[ATOMPrefillDelayer balance]' line from TP0,1,2,3,4,5,6,7", text)
+        self.assertIn("FAIL d4-sep-atom-w2: balance: no rank was ever above the target", text)
+        self.assertIn("FAIL d4-sep-atom-w3: balance: the 64K replica was never above the target under the skewed "
+                      "client", text)
+
+    def test_skew_client(self):
+        write_p2_arm(self.root, "d4-sep-atom-w1", cached_share=0.5)
+        write_p2_arm(self.root, "d4-sep-atom-w2", skew_rc=124)
+        write_p2_arm(self.root, "d4-sep-atom-w3", skew_rc=None)
+        text = self.summary()
+        self.assertIn("FAIL d4-sep-atom-w1: skew: the 64K replica found as little as 50% of its context cached", text)
+        self.assertIn("FAIL d4-sep-atom-w2: skew: client exit 124", text)
+        self.assertIn("FAIL d4-sep-atom-w3: skew: not run", text)
+
+    def test_gsm8k_reference_is_the_arm_without_balancing(self):
+        write_p2_arm(self.root, "d4-sep-atom", balance="off", accuracy=0.93)
+        write_p2_arm(self.root, "d4-sep-atom-w5235", accuracy=0.85)
+        self.assertIn("WARN d4-sep-atom-w5235: gsm8k 0.850 < d4-sep-atom's 0.930 - 0.04", self.summary())
+
+
 def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -196,8 +290,8 @@ exec "{sys.executable}" "$@"
                             "P1_CLIENT_TIMEOUT_S": "30", "USER": os.environ.get("USER") or "test"}
         self.results = self.root / "data" / "native" / "results" / "p1_check"
 
-    def run_script(self, *arguments: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["bash", str(SCRIPT), *arguments], env=self.environment, capture_output=True,
+    def run_script(self, *arguments: str, script: Path = SCRIPT) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", str(script), *arguments], env=self.environment, capture_output=True,
                               text=True, timeout=240)
 
     def test_run_resume_and_summary(self):
@@ -234,6 +328,35 @@ exec "{sys.executable}" "$@"
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertEqual(again.stdout.count("finished before, skipped"), 3)
         self.assertIn("VERDICT: PASSED (3 arms)", again.stdout)
+
+    def test_phase_2(self):
+        self.environment["P2_SKEW_S"] = "1"
+        arms = ("d4-sep-atom", "d4-mixed-atom-w5235")
+        done = self.run_script("run", "--foreground", *arms, script=P2_SCRIPT)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("VERDICT: PASSED (2 arms)", done.stdout)
+        self.assertFalse(self.results.exists())   # p1_check's
+        results = self.results.parent / "p2_check"
+        self.assertTrue((results / "summary.txt").read_text().startswith("P2 CHECK"))
+        self.assertRegex((results / "summary.txt").read_text(), r"d4-mixed-atom-w5235 +skew, by context: .*; 64K \d+/\d+")
+        off, on = ((results / arm / "server_command.txt").read_text() for arm in arms)
+        self.assertIn("--enable-atom-prefill-delayer --atom-prefill-delayer-disable-cost-balance", off)
+        self.assertNotIn("token-weight", off)
+        self.assertIn("--enable-atom-prefill-delayer --atom-prefill-delayer-balance-token-weight 5235", on)
+        self.assertNotIn("disable-cost-balance", on)
+
+    def test_phase_2_commands(self):
+        listed = self.run_script("commands", script=P2_SCRIPT)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual([line for line in listed.stdout.splitlines() if line.startswith("# d4")],
+                         ["# d4-sep-atom", "# d4-sep-atom-w5235", "# d4-mixed-atom", "# d4-mixed-atom-w5235"])
+        self.assertIn("-m agentic_prefill.p2_skew --url", listed.stdout)
+        # The weight the check runs is the one E3 runs.
+        weight = yaml.safe_load((REPOSITORY / "agentic_prefill" / "e3" / "e3.yaml").read_text())[
+            "campaigns"]["small"]["alignments"]["work_aware"][0]["token_weight"]
+        self.assertIn(f"--atom-prefill-delayer-balance-token-weight {weight} ", listed.stdout)
+        refused = self.run_script("run", "tp8-sep-atom-w5235", script=P2_SCRIPT)   # no attention DP to balance
+        self.assertEqual(refused.returncode, 2)
 
     def test_desync_fails_and_unknown_arm(self):
         self.environment["FAKE_P1_DESYNC_TP"] = "3"

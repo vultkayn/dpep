@@ -2,6 +2,7 @@
 up, its runs run, then stopped. In SGLang's Python, from the checkout (native/e3_run.sh passes the last two options):
     python -m agentic_prefill.e3.run <campaign> [<campaign> ...] [--plan] [--config agentic_prefill/e3/e3.yaml]
         [--results-dir /workspace/results/e3] [--moe-config-dir <dir>] [--sglang-version <version>]
+        [--accept-other-build]
 Several campaigns run one after the other (pilot small: the small campaign's loads come from the pilot's knee).
 
 Per engine start, before its runs:
@@ -37,6 +38,7 @@ Under <results_dir>/<campaign>/:
   (the pilot);
 - steps.jsonl: one line per measured run attempt: engine, run, status (finished, failed), engine_dir, rate, seed,
   attainment (the strict target's), time. A rerun of the campaign skips the finished runs and retries the others;
+  it refuses if a finished run was measured on another SGLang build (check_build; --accept-other-build);
 - failures.jsonl: each failed run or engine start (e1/run.py's fields);
 - <engine>-<attempt>/: one engine start: server_command.json, server.log, readback.json, plugin_logs/ (the step log,
   mock_prefix), records.jsonl and turns/:
@@ -428,6 +430,23 @@ def finished_steps(campaign_dir: Path) -> dict[tuple[str, str], dict]:
             if step["status"] == "finished"}
 
 
+def check_build(campaign_dir: Path, version: str | None) -> None:
+    """Fails if a finished run of the campaign, which a rerun skips, was measured on another SGLang than version (its
+    engine's readback.json): the arms would be compared across builds, and an engine's name does not tell them apart."""
+    others = {}
+    for (engine_name, run_name), step in finished_steps(campaign_dir).items():
+        readback = campaign_dir / Path(step["engine_dir"]).name / "readback.json"
+        if version is None or not readback.exists():
+            continue
+        measured = json.loads(readback.read_text())["server_info"]["version"]
+        if measured != version:
+            others.setdefault(measured, []).append(f"{engine_name} {run_name}")
+    assert not others, (
+        f"{campaign_dir} holds runs of another SGLang build than {version}: "
+        + "; ".join(f"{measured}: {', '.join(runs)}" for measured, runs in others.items())
+        + f". Move {campaign_dir} away, or pass --accept-other-build to keep them beside this build's")
+
+
 def search_history(campaign_dir: Path, engine_name: str) -> list[tuple[float, float]]:
     """The engine's finished pilot runs, [(λ, attainment)], in the order they finished."""
     return [(step["rate"], step["attainment"]) for step in e2_run.read_steps(campaign_dir)
@@ -527,7 +546,7 @@ def write_pilot(campaign_plan: e3_plan.Plan, campaign_dir: Path) -> dict:
 
 
 def run_campaign(campaign: str, config_path: Path, results_dir: Path, launcher: e2_run.Launcher = SGLANG,
-                 node: dict | None = None) -> dict:
+                 node: dict | None = None, accept_other_build: bool = False) -> dict:
     """Every engine of the campaign with runs left (module docstring), restarted after a failed run while a run has
     attempts left; an engine that fails to start or to read back is skipped. Returns {finished, not_finished}."""
     from agentic_prefill.zgrid.run import server_error_lines
@@ -543,6 +562,8 @@ def run_campaign(campaign: str, config_path: Path, results_dir: Path, launcher: 
     resolved = campaign_plan.config
     node = node or yaml.safe_load(e2_run.NODE_CONFIG.read_text())
     campaign_dir = results_dir / campaign
+    if not accept_other_build:
+        check_build(campaign_dir, node.get("sglang_version"))
     campaign_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(config_path, campaign_dir / "e3.yaml")
     shutil.copyfile(e2_run.REPOSITORY / "configs" / "engine.yaml", campaign_dir / "engine.yaml")
@@ -628,6 +649,8 @@ if __name__ == "__main__":
                                                  "in place of node.yaml's container path")
     parser.add_argument("--sglang-version", help="the SGLang version the readback requires, in place of "
                                                  "configs/engine.yaml's (the image's)")
+    parser.add_argument("--accept-other-build", action="store_true",
+                        help="resume a campaign whose finished runs were measured on another SGLang build")
     arguments = parser.parse_args()
     if arguments.plan:
         for name in arguments.campaigns:
@@ -643,7 +666,8 @@ if __name__ == "__main__":
     node_config["sglang_version"] = arguments.sglang_version
     status = 0
     for name in arguments.campaigns:
-        outcome = run_campaign(name, arguments.config.resolve(), arguments.results_dir, node=node_config)
+        outcome = run_campaign(name, arguments.config.resolve(), arguments.results_dir, node=node_config,
+                               accept_other_build=arguments.accept_other_build)
         if outcome["not_finished"]:
             status = 1
             if name == "pilot":

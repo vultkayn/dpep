@@ -33,6 +33,7 @@ IV_SGLANG_COMMIT=$(_native_value sglang_commit)
 IV_PYTHON_VERSION=$(_native_value python_version)
 IV_CUDA_VERSION=$(_native_value cuda_version)
 IV_FLASHINFER_CUBIN_INDEX=$(_native_value flashinfer_cubin_index)
+IV_MOONCAKE_VERSION=$(_native_value mooncake_version)
 IV_CUDA_HOME=${IV_CUDA_HOME:-${CUDA_HOME:-/usr/local/cuda-$IV_CUDA_VERSION}}
 IV_CUDA_COMPAT_DIR=${IV_CUDA_COMPAT_DIR:-/usr/local/cuda-$IV_CUDA_VERSION/compat}
 
@@ -116,6 +117,16 @@ require_pinned_sglang() {
              "bash agentic_prefill/native/01_install_sglang.sh" >&2
         return 1
     fi
+}
+
+# Fails (with the step to run) unless the venv holds native.yaml's Mooncake, which E4's servers send KV with.
+require_mooncake() {
+    local version
+    version=$("$IV_PYTHON" -c 'import importlib.metadata as m; print(m.version("mooncake-transfer-engine-cuda13"))' \
+              2>/dev/null) || true
+    [ "$version" = "$IV_MOONCAKE_VERSION" ] \
+        || { echo "Mooncake ${version:-is not installed} in $IV_VENV, not native.yaml's $IV_MOONCAKE_VERSION:" \
+                  "bash agentic_prefill/native/05_install_mooncake.sh" >&2; return 1; }
 }
 
 # Fails unless the SGLang checkout is at native.yaml's commit, with no change to a tracked file.

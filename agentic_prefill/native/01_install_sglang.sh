@@ -120,7 +120,7 @@ print(f"Python {platform.python_version()} ({sys.base_prefix}): headers for Trit
 assert "ivsg" in [entry.name for entry in entry_points(group="sglang.srt.plugins")], "ivsg plugin not registered"
 
 # Every SGLang attribute the plugins hook, by its dotted path: they were written against SGLang v0.5.22's internals.
-from ivsg import dispatch_log, forward_gate, mock_prefix, steplog  # noqa: F401
+from ivsg import dispatch_log, forward_gate, mock_prefix, pd_log, steplog  # noqa: F401
 
 
 def resolve(target: str) -> object:
@@ -137,7 +137,8 @@ def resolve(target: str) -> object:
     raise ModuleNotFoundError(target)
 
 
-targets = sorted({mock_prefix.ADD_ONE_REQ_TARGET, dispatch_log.TOTAL_TOKENS_SCHEDULER_TARGET, *steplog.HOOK_TARGETS})
+targets = sorted({mock_prefix.ADD_ONE_REQ_TARGET, dispatch_log.TOTAL_TOKENS_SCHEDULER_TARGET, *steplog.HOOK_TARGETS,
+                  *pd_log.HOOK_TARGETS})
 missing = []
 for target in targets:
     try:

@@ -9,7 +9,9 @@ output tokens (O), then an action of a ms (the tool time). Per completed thought
   in every arm, so p / p* ranks the arms as p does (the simulator's --payload-mu alone):
   - f: E1's cost model of a chunk (its W fit, fits.csv) summed over the prefill's chunks of prefill_chunk_tokens. The
     separate batching's fit: there a chunk's forward runs the chunk alone, the decodes waiting and the other replicas
-    idle (a mixed one's is the time the chunk adds to a decode iteration). E1 times the engine, not the client, so
+    idle (a mixed one's is the time the chunk adds to a decode iteration). The work-aware arm's chunks are whole too
+    when served alone: its cost target is a mean over the replicas that prefill. Past FIT_MAX_CACHED_TOKENS cached
+    tokens, f extrapolates the fit. E1 times the engine, not the client, so
     f leaves out the request's way to the scheduler (~10 ms per 50K-token body: a visible share of f below ~100 new
     tokens only), the same for every arm. The engine computes one token more after a session's first turn (the last
     output token has no KV);
@@ -44,6 +46,7 @@ from agentic_prefill.e2.summarize import format_number, percentile
 from agentic_prefill.e3 import metrics
 
 DEFAULT_CHUNK_TOKENS = 512   # for a campaign whose e3.yaml has no analysis.prefill_chunk_tokens
+FIT_MAX_CACHED_TOKENS = 65536   # the largest context K of E1's small campaign (e1.yaml): f extrapolates its fit past it
 NEW_TOKEN_CLASSES = (("<100", 0, 100), ("100-1K", 100, 1000), (">=1K", 1000, math.inf))   # summary.txt's, by iota
 BINS_PER_DECADE = {"iota": 3, "h": 6, "o": 3}   # thought_bins.csv's log bins, the simulator's (trajectory_thoughts)
 STEPS = (1, 2, 4, 8)         # summary.txt's P / P* after this many thoughts
@@ -317,7 +320,7 @@ def paired(runs: list[tuple[Run, Run]], resamples: int, seed: int) -> dict:
 
 def prepare(analysis: dict, fits_path: Path, t_dec_s: list[float], turns: list[list[dict]]) -> tuple[BestEffort, dict]:
     """The campaign's best effort and E1's fit (read_prefill_fit), from the runs' T_dec and turns. A fit whose f is not
-    above 0 on every measured turn is not used."""
+    above 0 on every turn is not used; else the fit gains beyond_share, the turns past the contexts E1 measured."""
     fit = read_prefill_fit(fits_path)
     effort = BestEffort(fit.get("coefficients"), analysis.get("prefill_chunk_tokens", DEFAULT_CHUNK_TOKENS),
                         statistics.median(t_dec_s) * 1e3)
@@ -328,6 +331,9 @@ def prepare(analysis: dict, fits_path: Path, t_dec_s: list[float], turns: list[l
             fit = {"reason": f"E1's fit gives f = {worst[0]:.3g} ms for {worst[1]} new tokens after {worst[2]} cached "
                              f"({fits_path})"}
             effort.coefficients = None
+        elif worst is not None:
+            cached = [turn["cached_tokens"] for run in turns for turn in run]
+            fit["beyond_share"] = sum(tokens > FIT_MAX_CACHED_TOKENS for tokens in cached) / len(cached)
     return effort, fit
 
 
@@ -344,10 +350,13 @@ def effort_lines(effort: BestEffort, fit: dict) -> list[str]:
     if effort.coefficients is None:
         return [f"best effort p* = f + μ (o - 1): no f ({fit['reason']}), so no p*; {mu}. The paired ratios need neither"]
     examples = ", ".join(f"{new} → {effort.prefill_ms(new, 49152):.3g}" for new in (50, 500, 4000))
+    beyond = fit.get("beyond_share")
+    extrapolated = "" if not beyond else (f"; {beyond * 100:.3g}% of the turns have more than "
+                                          f"{FIT_MAX_CACHED_TOKENS // 1024}K cached, where f extrapolates E1's fit")
     return [f"best effort p* = f + μ (o - 1): f from E1's W fit, {fit['label']} ({fit['points']} cells, R² "
             f"{format_number(fit['R2'])}, relative error median {format_number(fit['rel_error_median'])}, max "
             f"{format_number(fit['rel_error_max'])}), chunks of {effort.chunk_tokens}; f after 48K cached, ms: "
-            f"{examples}; {mu}"]
+            f"{examples}{extrapolated}; {mu}"]
 
 
 def load_cuts(runs: list[Run]) -> dict[tuple[float, int], dict[int, int]]:
@@ -399,7 +408,7 @@ def summary_lines(runs: list[Run], effort: BestEffort, fit: dict, reference_arm:
         result = arm_trajectories(members, {run.seed: cuts[(rate, run.seed)] for run in members})
         complete = result["complete"] / result["started"] * 100 if result["started"] else None
         steps = slashed(percentile(result["step_P_ratio"][step], 50) for step in STEPS)
-        lines.append(f"{arm:<32} {rate:>7.4g}  {result['started']} started, {format_number(complete)}% complete; cut "
+        lines.append(f"{arm:<40} {rate:>7.4g}  {result['started']} started, {format_number(complete)}% complete; cut "
                      f"{result['cut']}, {result['cut_thoughts']}; P/P* {percentiles(result['P_ratio'], 50, 90)}; C/C* "
                      f"{percentiles(result['C_ratio'], 50, 90)}; by step {steps}")
         if result["llm_share"]:
@@ -418,7 +427,7 @@ def summary_lines(runs: list[Run], effort: BestEffort, fit: dict, reference_arm:
         prefill = [thought_statistics(part)["prefill"] for part in parts]
         mean = statistics.fmean(whole["whole"]) if whole["whole"] else None
         lines.append(
-            f"{arm:<32} {rate:>7.4g}  p/p* {percentiles(whole['whole'], 50, 90)}/{format_number(mean)}; decode "
+            f"{arm:<40} {rate:>7.4g}  p/p* {percentiles(whole['whole'], 50, 90)}/{format_number(mean)}; decode "
             f"{percentiles(whole['decode'], 50, 90)}; n {slashed(len(part) for part in parts)}, TTFT "
             f"{slashed(percentile([row['ttft'] for row in part], 50) for part in parts)}, TTFT/f "
             f"{slashed(percentile(values, 50) for values in prefill)}, "
@@ -443,7 +452,7 @@ def summary_lines(runs: list[Run], effort: BestEffort, fit: dict, reference_arm:
             P = result["P"]
             interval = "-" if P is None else f"{P[0]:.3f} [{P[1]:.3f}, {P[2]:.3f}]"
             faster = None if result["faster_share"] is None else result["faster_share"] * 100
-            lines.append(f"{arm:<32} {rate:>7.4g}  P {interval}, faster {format_number(faster)}% of "
+            lines.append(f"{arm:<40} {rate:>7.4g}  P {interval}, faster {format_number(faster)}% of "
                          f"{result['trajectories']} ({result['trajectory_thoughts']} thoughts); C "
                          f"{format_number(result['C'])}; p {format_number(result['p_p50'])}, "
                          f"{format_number(result['p'])} ({result['thoughts']} thoughts); TTFT "

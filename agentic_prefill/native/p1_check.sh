@@ -10,6 +10,9 @@
 #   d4-sep-none       S-D4, separate batching (SGLang's default), no delayer
 #   d4-sep-atom-i4    ... ATOM's, --atom-prefill-delayer-decode-interval 4
 #   tp8-sep-atom-i4   TP 8 without attention DP, separate, ATOM's with interval 4: the delayer as a TP broadcast
+# These ATOM arms run without phase 2's DP prefill cost balancing (--atom-prefill-delayer-disable-cost-balance: the
+# pinned build has it, on by default); d4-<mixed|sep>-atom-w<N> balances with token weight N (p2_check.sh's arms, which
+# runs this script with ATOM_CHECK=p2).
 # S-D4 has attention TP 2, so each DP rank's second TP rank is no leader and adds zeros to the delayer's all-reduce:
 # the port's deviation from ATOM, which attention TP 1 leaves untested. The decode interval arms only after a forward
 # that decoded nothing, which mixed batching seldom runs: its arms use separate batching. 4 passes is arbitrary: the
@@ -38,11 +41,18 @@
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 SCRIPT=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
-OUT=$IV_RESULTS/p1_check
+CHECK=${ATOM_CHECK:-p1}                            # p2: p2_check.sh's arms, skewed client and results directory
+[[ $CHECK == p[12] ]] || { echo "ATOM_CHECK='$CHECK': p1 or p2" >&2; exit 2; }
+export ATOM_CHECK=$CHECK                           # the detached driver's, too
+COMMAND_NAME=agentic_prefill/native/${CHECK}_check.sh
+OUT=$IV_RESULTS/${CHECK}_check
 MODEL=$(sed -n 's/^model_path: *\([^ #]*\).*/\1/p' "$IV_REPO/agentic_prefill/e2/e2.yaml")
 PORT=${P1_PORT:-30000}
 URL=http://127.0.0.1:$PORT
 DEFAULT_ARMS=(d4-mixed-none d4-mixed-sglang d4-mixed-atom d4-sep-none d4-sep-atom-i4 tp8-sep-atom-i4)
+TOKEN_WEIGHT=5235                                  # p2's: e3.yaml's work_aware token_weight (its comment: the fit)
+[ "$CHECK" = p1 ] || DEFAULT_ARMS=(d4-sep-atom "d4-sep-atom-w$TOKEN_WEIGHT"
+                                    d4-mixed-atom "d4-mixed-atom-w$TOKEN_WEIGHT")
 LOG_EVERY=200                                      # SGLANG_ATOM_PREFILL_DELAYER_LOG_EVERY: stats every 200 decisions
 READY_IDLE_TIMEOUT_S=${P1_READY_IDLE_TIMEOUT_S:-300}  # a start fails once server.log has not grown for this long
                                                     # (user, 2026-12-09): a server stuck before ready
@@ -61,11 +71,13 @@ COMMON=(--model-path "$MODEL" --host 127.0.0.1 --port "$PORT" --tp-size 8 --ep-s
 SERVER_PID=
 # This user's processes, by patterns anchored on the command line's start (pgrep -f reads the whole command line, so
 # an unanchored pattern also matches a shell, editor or grep that merely mentions it): SGLang's launcher and the
-# processes it renames (setproctitle: sglang::scheduler_..., sglang::detokenizer), its clients, this driver, E2's.
+# processes it renames (setproctitle: sglang::scheduler_..., sglang::detokenizer), its clients, this driver, the
+# experiments' (E1 to E4, the z-grid).
 SGLANG_PROCESSES='^[^ ]*python[0-9.]* -m sglang[.]launch_server( |$)|^sglang::'
-CLIENT_PROCESSES='^[^ ]*python[0-9.]* -m sglang[.](benchmark[.]serving|test[.]few_shot_gsm8k)( |$)'
+CLIENT_PROCESSES='^[^ ]*python[0-9.]* -m (sglang[.](benchmark[.]serving|test[.]few_shot_gsm8k)'
+CLIENT_PROCESSES+='|agentic_prefill[.]p2_skew)( |$)'
 DRIVER_PROCESS='^bash .*p1_check[.]sh _run( |$)'
-E2_DRIVER_PROCESS='^[^ ]*python[0-9.]* -m agentic_prefill[.]e2[.]run( |$)'
+EXPERIMENT_PROCESS='^[^ ]*python[0-9.]* -m agentic_prefill[.](e1|e1b|e2|e3|e4|zgrid)[.]run( |$)'
 
 # arm_spec <arm>: sets FLAGS (its launch_server flags after COMMON) and arm.env's values; fails on an unknown arm.
 arm_spec() {
@@ -83,14 +95,20 @@ arm_spec() {
         *) return 1 ;;
     esac
     INTERVAL=0
+    BALANCE=off
     case $delayer in
         none) ;;
         sglang) FLAGS+=(--enable-prefill-delayer) ;;
-        atom) FLAGS+=(--enable-atom-prefill-delayer) ;;
+        atom) FLAGS+=(--enable-atom-prefill-delayer --atom-prefill-delayer-disable-cost-balance) ;;
+        atom-w[0-9]*)
+            BALANCE=${delayer#atom-w}
+            [[ $BALANCE =~ ^[0-9]+$ ]] && [ "$layout" = d4 ] || return 1   # it balances attention-DP ranks
+            FLAGS+=(--enable-atom-prefill-delayer --atom-prefill-delayer-balance-token-weight "$BALANCE") ;;
         atom-i[1-9]*)
             INTERVAL=${delayer#atom-i}
             [[ $INTERVAL =~ ^[0-9]+$ ]] || return 1
-            FLAGS+=(--enable-atom-prefill-delayer --atom-prefill-delayer-decode-interval "$INTERVAL") ;;
+            FLAGS+=(--enable-atom-prefill-delayer --atom-prefill-delayer-disable-cost-balance
+                    --atom-prefill-delayer-decode-interval "$INTERVAL") ;;
         *) return 1 ;;
     esac
     BATCHING=$batching
@@ -108,6 +126,11 @@ bench_argv() {
 gsm8k_argv() {
     GSM8K=(python -m sglang.test.few_shot_gsm8k --host 127.0.0.1 --port "$PORT" --num-questions "$GSM8K_QUESTIONS"
            --num-shots 5 --parallel 128 --data-path "$GSM8K_DATA")
+}
+
+skew_argv() {   # skew_argv <arm dir>: sets SKEW, p2's client (agentic_prefill/p2_skew.py: what it sends)
+    SKEW=(python -m agentic_prefill.p2_skew --url "$URL" --output-file "$1/skew.json"
+          --duration-s "${P2_SKEW_S:-90}")
 }
 
 server_env() {
@@ -202,6 +225,16 @@ abort_test() {   # abort_test <arm dir>: a client killed mid-run (its requests a
     step "$dir" abort_probe "$rc" "$start" 1
 }
 
+skew() {   # skew <arm dir>: p2's client, and the part of server.log it covers (skew_window.txt, in bytes)
+    local dir=$1 rc=0 start=$SECONDS from
+    server_running || { step "$dir" skew down "$start" 0; return 0; }
+    skew_argv "$dir"
+    from=$(stat -c %s "$dir/server.log")
+    timeout -s INT -k 30 "$CLIENT_TIMEOUT_S" "${SKEW[@]}" > "$dir/skew.log" 2>&1 || rc=$?
+    echo "$from $(stat -c %s "$dir/server.log")" > "$dir/skew_window.txt"
+    step "$dir" skew "$rc" "$start" 0
+}
+
 gsm8k() {   # gsm8k <arm dir>: from the arm's directory, where few_shot_gsm8k dumps its outputs
     local dir=$1 rc=0 start=$SECONDS questions
     server_running || { step "$dir" gsm8k down "$start" "$GSM8K_QUESTIONS"; return 0; }
@@ -221,10 +254,12 @@ run_arm() {
     rm -rf -- "${OUT:?}/${arm:?}"   # unfinished: rerun whole (the clients append to their outputs)
     mkdir -p "$dir"
     printf '%s\n' "ARM=$arm" "LAYOUT=$LAYOUT" "TP_SIZE=8" "ATTN_DP_SIZE=$ATTN_DP" "BATCHING=$BATCHING" \
-        "DELAYER=$DELAYER" "DECODE_INTERVAL=$INTERVAL" "LOG_EVERY=$LOG_EVERY" "GSM8K_QUESTIONS=$GSM8K_QUESTIONS" \
+        "DELAYER=$DELAYER" "DECODE_INTERVAL=$INTERVAL" "BALANCE=$BALANCE" "CHECK=$CHECK" "LOG_EVERY=$LOG_EVERY" \
+        "GSM8K_QUESTIONS=$GSM8K_QUESTIONS" \
         > "$dir/arm.env"
     what="$LAYOUT, $BATCHING batching, delayer $DELAYER"
     [ "$INTERVAL" = 0 ] || what+=", decode interval $INTERVAL"
+    [ "$BALANCE" = off ] || what+=", cost balancing w $BALANCE"
     echo "== $arm ($what): engine start $(date +%T), log $dir/server.log"
     if ! start_server "$dir"; then
         step "$dir" server_start 1 "$start" 0
@@ -237,6 +272,7 @@ run_arm() {
     abort_test "$dir"
     client "$dir" c32 32 192 2
     client "$dir" c128 128 512 4
+    [ "$CHECK" = p1 ] || skew "$dir"
     gsm8k "$dir"
     if server_running; then echo "server_alive yes" >> "$dir/status.txt"; else
         echo "server_alive no" >> "$dir/status.txt"; echo "   the server is no longer running"; fi
@@ -250,7 +286,8 @@ run_arm() {
 check_arms() {
     local arm
     for arm in "$@"; do
-        arm_spec "$arm" || { echo "unknown arm '$arm': <d4|tp8>-<mixed|sep>-<none|sglang|atom|atom-i<N>>" >&2; exit 2; }
+        arm_spec "$arm" || { echo "unknown arm '$arm': <d4|tp8>-<mixed|sep>-<none|sglang|atom|atom-i<N>>," \
+                                     "d4-<mixed|sep>-atom-w<N>" >&2; exit 2; }
     done
     [[ $GSM8K_QUESTIONS =~ ^[1-9][0-9]*$ ]] \
         || { echo "P1_GSM8K_QUESTIONS='$GSM8K_QUESTIONS': a number of questions, 1 or more" >&2; exit 2; }
@@ -266,8 +303,8 @@ main_run() {   # the driver: every arm, then the summary
     trap 'echo "stopped by a signal"; exit 143' TERM INT
     activate_runtime
     mkdir -p "$OUT"
-    printf '%s\n' "SGLANG_VERSION=$(installed_sglang_version)" "SGLANG_COMMIT=$IV_SGLANG_COMMIT" "MODEL=$MODEL" \
-        "CHECKOUT=$(git -C "$IV_REPO" rev-parse --short HEAD 2> /dev/null || echo unknown)" > "$OUT/meta.env"
+    printf '%s\n' "CHECK=$CHECK" "SGLANG_VERSION=$(installed_sglang_version)" "SGLANG_COMMIT=$IV_SGLANG_COMMIT" \
+        "MODEL=$MODEL" "CHECKOUT=$(git -C "$IV_REPO" rev-parse --short HEAD 2> /dev/null || echo unknown)" > "$OUT/meta.env"
     if [ ! -s "$GSM8K_DATA" ]; then
         echo "== gsm8k's questions: $GSM8K_URL -> $GSM8K_DATA"
         if with_proxy curl -sfL --max-time 120 -o "$GSM8K_DATA.part" "$GSM8K_URL"; then
@@ -294,8 +331,8 @@ case $ACTION in
         check_arms "$@"
         require_pinned_sglang
         # Only this user's processes: the host may run others'.
-        if pgrep -u "$USER" -f "$DRIVER_PROCESS|$E2_DRIVER_PROCESS" > /dev/null; then
-            echo "a P1 check or E2 driver of yours is already running: stop it first"; exit 1
+        if pgrep -u "$USER" -f "$DRIVER_PROCESS|$EXPERIMENT_PROCESS" > /dev/null; then
+            echo "a P1 or P2 check or an experiment's driver of yours is already running: stop it first"; exit 1
         fi
         if pgrep -u "$USER" -f "$SGLANG_PROCESSES" > /dev/null; then
             echo "an SGLang server of yours is already running (MoE tuning? an old run?): stop it first"; exit 1
@@ -303,7 +340,7 @@ case $ACTION in
         command -v curl > /dev/null || { echo "curl is needed"; exit 1; }
         mkdir -p "$OUT"
         LOG=$OUT/driver-$(date +%Y%m%d_%H%M%S).log
-        echo "P1 check: arms $*"
+        echo "${CHECK^^} check: arms $*"
         if [ $FOREGROUND = 1 ]; then
             bash "$SCRIPT" _run "$@" 2>&1 | tee -a "$LOG"
             exit "${PIPESTATUS[0]}"
@@ -311,9 +348,9 @@ case $ACTION in
         setsid nohup bash "$SCRIPT" _run "$@" >> "$LOG" 2>&1 < /dev/null &
         echo "started (driver pid $!). Follow it (Ctrl-C leaves it running):"
         echo "    tail -f $LOG"
-        echo "Stop it: bash agentic_prefill/native/p1_check.sh stop"
+        echo "Stop it: bash $COMMAND_NAME stop"
         echo "It ends with the summary, also in $OUT/summary.txt"
-        echo "(again: bash agentic_prefill/native/p1_check.sh summary)"
+        echo "(again: bash $COMMAND_NAME summary)"
         ;;
     _run)
         main_run "$@"
@@ -323,8 +360,8 @@ case $ACTION in
         summarize
         ;;
     stop)
-        if pkill -TERM -u "$USER" -f "$DRIVER_PROCESS"; then echo "SIGTERM sent to the P1 driver"
-        else echo "no P1 driver running"; fi
+        if pkill -TERM -u "$USER" -f "$DRIVER_PROCESS"; then echo "SIGTERM sent to the check's driver"
+        else echo "no P1 or P2 check running"; fi
         # Its clients, so that it reaches its trap now (it stops its server there).
         pkill -INT -u "$USER" -f "$CLIENT_PROCESSES" || true
         PATTERN="$DRIVER_PROCESS|$SGLANG_PROCESSES"
@@ -355,6 +392,7 @@ case $ACTION in
             bench_argv "<dir>" "$name" "$concurrency" "$prompts" "$seed"
             printf '%q ' "${BENCH[@]}"; echo
         done
+        if [ "$CHECK" = p2 ]; then skew_argv "<dir>"; printf '%q ' "${SKEW[@]}"; echo; fi
         gsm8k_argv
         printf '%q ' "${GSM8K[@]}"; echo
         ;;

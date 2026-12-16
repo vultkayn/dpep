@@ -14,8 +14,9 @@ measured_end_ns) (every forward of the window, not a sample), d replicas:
   H2's references f_al = ρ/d (perfect alignment) and f_un = 1 - (1 - ρ/d)^d (independent replicas); the share of
   forwards with k replicas running a chunk, k = 0..d;
 - over the forwards with a chunk: I_tok = max_r / mean_r of the replicas' chunk tokens, and I_work = the same of their
-  work w_r = Σ c (w0 + K + c/2) over the replica's chunks (c new tokens after K cached ones), H3's imbalance, w0 = γ/δ
-  of E1's fit (fits.csv, the W fit of the same batching), or --work-weight; mean and p99;
+  work w_r = Σ c (w0 + K + c/2) over the replica's chunks (c new tokens after K cached ones), H3's imbalance, w0 =
+  --work-weight, else analysis.work_weight_tokens, else γ/δ of E1's fit (fits.csv, the W fit of the same batching);
+  mean and p99;
 - the iteration time (rank 0's result to result, consecutive forwards), p50 and p99; the padding share, Σ (padded -
   local tokens) / Σ padded tokens; the CUDA-graph share of rank 0's forwards; the KV peak, max over the window and
   replicas of kv_tokens_in_use / the replica's pool (readback.json).
@@ -30,6 +31,7 @@ import csv
 import gzip
 import json
 import statistics
+import time
 from collections import defaultdict
 from pathlib import Path
 
@@ -232,9 +234,9 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
 
     lines += ["", "LATENCY: measured turns, pooled over seeds; mean/p50/p75/p99. TTFT s, TPOT ms, normalized latency "
                   "ms/token, e2e s, TBT ms (every gap of the completed turns)",
-              f"{'arm':<32} {'λ':>7} {'n':>5} {'TTFT':<24} {'TPOT':<24} {'norm':<24} {'e2e':<24} {'TBT':<24}"]
+              f"{'arm':<40} {'λ':>7} {'n':>5} {'TTFT':<24} {'TPOT':<24} {'norm':<24} {'e2e':<24} {'TBT':<24}"]
     for (arm, rate), (result, members) in pooled.items():
-        lines.append(f"{arm:<32} {rate:>7.4g} {result['turns']:>5} {five_text(result['ttft_s']):<24} "
+        lines.append(f"{arm:<40} {rate:>7.4g} {result['turns']:>5} {five_text(result['ttft_s']):<24} "
                      f"{five_text(result['tpot_s'], 1e3):<24} {five_text(result['norm_s'], 1e3):<24} "
                      f"{five_text(result['e2e_s']):<24} {five_text(result['tbt_s'], 1e3):<24}")
 
@@ -242,7 +244,7 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
                   "TBT p99, p99.9 ms; a turn's largest gap p99 ms; censored; spilled warm-up turns; sessions; "
                   "output tokens/s; context hit share (turns after a session's first); queue ms mean/p99 (meta_info)"]
     for (arm, rate), (result, members) in pooled.items():
-        lines.append(f"{arm:<32} {rate:>7.4g} " + " / ".join(format_number(result["attainment"][t["name"]])
+        lines.append(f"{arm:<40} {rate:>7.4g} " + " / ".join(format_number(result["attainment"][t["name"]])
                                                             for t in targets)
                      + f"  TTFT90 {format_number(result['ttft_p90_s'])}  TBT99 "
                        f"{format_number((result['gap_p99_s'] or 0) * 1e3)} {format_number((result['gap_p999_s'] or 0) * 1e3)}"
@@ -257,7 +259,7 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
     for arm in arms:
         points = {t["name"]: [(rate, result["attainment"][t["name"]]) for (a, rate), (result, _) in pooled.items()
                               if a == arm] for t in targets}
-        lines.append(f"{arm:<32} " + "  ".join(
+        lines.append(f"{arm:<40} " + "  ".join(
             f"{name} {format_number(None if (gamma := metrics.crossing_rate(values, analysis['attainment'])) is None else gamma / GPUS)}"
             for name, values in points.items()))
 
@@ -267,9 +269,9 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
     for row in rows:
         mech = row["_mech"]
         if not mech.get("forwards"):
-            lines.append(f"{row['arm']:<32} {row['rate']:>7.4g} s{row['seed']}: no forwards in the window")
+            lines.append(f"{row['arm']:<40} {row['rate']:>7.4g} s{row['seed']}: no forwards in the window")
             continue
-        lines.append(f"{row['arm']:<32} {row['rate']:>7.4g} s{row['seed']}: {mech['forwards']} fw, "
+        lines.append(f"{row['arm']:<40} {row['rate']:>7.4g} s{row['seed']}: {mech['forwards']} fw, "
                      f"{format_number(mech['iteration_p50_ms'])}/{format_number(mech['iteration_p99_ms'])} ms, "
                      f"f {format_number(mech['f'])}, ρ {format_number(mech['rho'])}, "
                      f"{format_number(mech['f_al'])}/{format_number(mech['f_un'])}, "
@@ -304,7 +306,7 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
                                               f"{value[2] * scale:+.3g}]")
 
         for row, result in comparisons:
-            lines.append(f"{row['arm']:<32} {row['rate']:>7.4g} s{row['seed']}: {interval(result['attainment'])}; "
+            lines.append(f"{row['arm']:<40} {row['rate']:>7.4g} s{row['seed']}: {interval(result['attainment'])}; "
                          f"{interval(result['ttft_p90_s'])}; {interval(result['gap_p99_s'], 1e3)}")
 
     if rows:
@@ -335,19 +337,34 @@ def trajectory_lines(campaign_dir: Path, config: dict, rows: list[dict], runs: d
 
 
 def standing_lines(campaign_dir: Path, plan_data: dict, runs: dict) -> list[str]:
-    """The planned runs not measured, and the failures (the campaign's whole history), with server.log's lines."""
+    """The planned runs not measured, and the failures of every launch of the campaign, each with its time and, unless it was
+    made good since, server.log's lines. Made good: its run was measured; or, for an engine that did not start or failed
+    its probes, the engine finished a run later."""
     lines = []
     missing = [f"{engine_name} {run['name']}" for engine_name, planned in plan_data["runs"].items() for run in planned
                if (engine_name, run["name"]) not in runs]
     lines.append("NOT MEASURED: " + (", ".join(missing) if missing else "none"))
     failures = read_optional_jsonl(campaign_dir / "failures.jsonl")
-    lines.append(f"FAILURES: {len(failures)}")
-    for failure in failures:
-        resolved = failure.get("run") and (failure["engine"], failure["run"]) in runs
+    steps = read_optional_jsonl(campaign_dir / "steps.jsonl")   # a failed run has one; a failed start or probe has none
+    failed_runs = {(step["engine"], step["run"]) for step in steps if step["status"] == "failed"}
+
+    def made_good(failure: dict) -> str:
+        key = failure["engine"], failure.get("run")
+        if key in runs:
+            return "(measured since)"
+        later = any(step["engine"] == failure["engine"] and step["status"] == "finished" and step["time"] > failure["time"]
+                    for step in steps)
+        return "(started since)" if later and key not in failed_runs else ""
+
+    since = [made_good(failure) for failure in failures]
+    lines.append(f"FAILURES: {len(failures)}"
+                 + (f" over every launch of the campaign, {since.count('')} not made good since" if failures else ""))
+    for failure, resolved in zip(failures, since):
         last = failure["traceback"].strip().splitlines()[-1] if failure.get("traceback") else ""
-        lines.append(f"  {failure['engine']} attempt {failure['attempt']}: {failure['status']}"
+        lines.append(f"  {time.strftime('%m-%d %H:%M', time.localtime(failure['time']))} {failure['engine']} attempt "
+                     f"{failure['attempt']}: {failure['status']}"
                      + (f" at {failure['run']}" if failure.get("run") else "")
-                     + (" (measured since)" if resolved else "") + f": {last}")
+                     + (f" {resolved}" if resolved else "") + f": {last}")
         if not resolved:
             lines += [f"    server.log: {line}" for line in failure.get("server_log") or []]
     return lines

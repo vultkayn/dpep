@@ -2,10 +2,12 @@
 # by native/env.sh. A new build of the custom SGLang is a change of this file, so that this checkout's commit, which
 # every campaign records, names the SGLang it ran; each engine's readback.json records the version, whose +g<hash>
 # is this commit.
-sglang_commit: f434170b93191c63934e4c94ac7b5b74d04e0dc6
-                          # the user's SGLang, branch atom-prefill-delayer: upstream main 352956dc34 (2026-11-30) and one
-                          # commit, --enable-atom-prefill-delayer (a port of ATOM's PrefillDelayer, Python only). Its
-                          # version is <next release>.dev<N>+gf434170b9, counted from the highest v* tag the checkout
+sglang_commit: 3153ef0dfb98d697d210004b25f11a7240c0ba06
+                          # the user's SGLang, branch atom-prefill-delayer-phase2: upstream main 352956dc34 (2026-11-30)
+                          # and two commits, --enable-atom-prefill-delayer (a port of ATOM's PrefillDelayer, Python
+                          # only; f434170b93, the pin before this one, until 2026-12-16) and its DP
+                          # prefill cost balancing, on by default with that flag. Its version is
+                          # <next release>.dev<N>+g3153ef0df, counted from the highest v* tag the checkout
                           # has on any branch (the node's: 1.0.1.dev...): only +g<hash> names the commit, and it
                           # is all the scripts check. 01_install_sglang.sh builds, or takes, a wheel of exactly
                           # this commit, from a clean tree
@@ -14,6 +16,9 @@ cuda_version: "13.0"      # the toolkit SGLang's JIT kernels compile with (nvcc;
                           # the image's 13.0.3. The wheels SGLang pins (torch 2.14.1, flashinfer and cutlass-dsl [cu13])
                           # are CUDA 13.0 builds; the node's driver 575.57.08 (kept as it is) runs them through a CUDA
                           # 13 libcuda (02_check_gpus.sh checks it; env.sh IV_CUDA_COMPAT_DIR if one must be named)
+mooncake_version: "0.3.14"
+                          # mooncake-transfer-engine-cuda13, the KV transfer between E4's prefill and decode servers
+                          # (05_install_mooncake.sh): PyPI's CUDA 13 build, which holds the intra-node NVLink transport
 flashinfer_cubin_index: https://flashinfer.ai/whl
                           # flashinfer-cubin, FlashInfer's precompiled kernels, which the image installs beside
                           # flashinfer (docker/Dockerfile, stage flashinfer_cache) at the installed flashinfer's version

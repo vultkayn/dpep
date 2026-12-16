@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # E3's summary of a campaign without Docker (e3/summarize.py): summary.txt, runs.csv and the agentic metrics' CSVs
 # (thoughts.csv, trajectories.csv, thought_bins.csv) in its results directory; summary.txt printed. E1's
-# $IV_RESULTS/e1/small/fits.csv, when it exists, gives a lone prefill's time f (else no p* in the agentic metrics) and
-# I_work's w0 = γ/δ (--work-weight <tokens> to set it). On a copy of the results elsewhere:
+# $IV_RESULTS/e1/small/fits.csv, when it exists, gives a lone prefill's time f (else no p* in the agentic metrics).
+# I_work's w0 is e3.yaml's work_weight_tokens (--work-weight <tokens> to set it). On a copy of the results elsewhere:
 # python3 -m agentic_prefill.e3.summarize <dir>.
 #     bash agentic_prefill/native/e3_summarize.sh <campaign> [--work-weight <tokens>]
 set -euo pipefail

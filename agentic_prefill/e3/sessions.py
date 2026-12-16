@@ -16,7 +16,7 @@ A session as E3 replays it (`transform`), W = warm_prefix_tokens:
   prompt is this one's prompt, its output (the ids the engine returned) and P_{j+1} new ids, so its cached context is
   K_{j+1} = K_j + P_j + O_j (prefix_valid's "full" reuse, 98.8% of the file's turns; a reset or a compaction is
   replayed as full reuse too, its new tokens capped);
-- the session ends before its first turn whose K_j exceeds max_cached_tokens (the regime's 64K).
+- the session ends before its first turn whose K_j exceeds max_cached_tokens (100K, past the regime's 64K).
 
 A run's schedule (`draw`), for a seed, a rate λ and a horizon: the pool's sessions in an order shuffled by the seed
 (reshuffled once exhausted), at arrival times t_i / λ, t_i the seed's unit-rate Poisson process. The same seed gives

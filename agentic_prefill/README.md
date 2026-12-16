@@ -43,10 +43,11 @@ left out unless `--with-traces`).
 
 Docker is not needed: the driver starts SGLang as `<its own python> -m sglang.launch_server`, so any Python holding
 SGLang and the `ivsg` plugins runs E2. `native/` runs the steps above on the host, as its user, with the user's
-SGLang in place of the image: branch `atom-prefill-delayer` (upstream main 352956dc34 of 2026-11-30, and one commit,
-`--enable-atom-prefill-delayer`, a port of ATOM's PrefillDelayer, Python only), pinned by its commit in
-`native/native.yaml`. SGLang is installed from a wheel of that commit into a uv virtual environment of Python 3.12
-(the image's); every dependency is a prebuilt wheel from PyPI. No published wheel holds the port (the newest
+SGLang in place of the image: branch `atom-prefill-delayer-phase2` (upstream main 352956dc34 of 2026-11-30, and two
+commits, Python only: `--enable-atom-prefill-delayer`, a port of ATOM's PrefillDelayer, and its DP prefill cost
+balancing, on by default with that flag), pinned by its commit in `native/native.yaml` (until 2026-12-16 the first
+commit alone, f434170b93, branch `atom-prefill-delayer`). SGLang is installed from a wheel of that commit into a uv
+virtual environment of Python 3.12 (the image's); every dependency is a prebuilt wheel from PyPI. No published wheel holds the port (the newest
 release is v0.5.22, and SGLang publishes no wheel per commit), so step 1 builds the wheel once from a checkout of
 the branch (`IV_SGLANG_SRC`, default `~/sglang-atom-prefill-delayer`), or takes one built elsewhere. The wheel
 carries SGLang's Rust extensions (radix tree, server), compiled for CPython 3.12 and linked against the build host's
@@ -100,6 +101,16 @@ git -C ~/sglang-atom-prefill-delayer fetch ~/atom.bundle atom-prefill-delayer:at
 git -C ~/sglang-atom-prefill-delayer checkout atom-prefill-delayer
 ```
 
+A node whose checkout is at the pin before (f434170b93) needs the second commit and a new wheel (~10-20 min,
+estimate). Installing it replaces SGLang in the one venv every experiment uses: not while a driver runs. A checkout of
+this repository still pinned to f434170b93 then refuses to start its engines.
+
+```
+git -C ~/sglang-atom-prefill-delayer fetch https://github.com/<you>/<fork>.git atom-prefill-delayer-phase2
+git -C ~/sglang-atom-prefill-delayer checkout 3153ef0dfb98d697d210004b25f11a7240c0ba06
+bash agentic_prefill/native/01_install_sglang.sh
+```
+
 The clone needs SGLang's full history and its v* tags (a plain clone has both): the wheel's version, such as
 0.5.23.dev3675+gf434170b9, counts from the highest tag, and its `+g<hash>` names the commit. Step 1 and every E2
 start check it against `native.yaml`; a new commit of the branch is a new pin there, then step 1 again.
@@ -111,6 +122,7 @@ start check it against `native.yaml`; a new commit of the branch is a new pin th
 | 2 | `bash agentic_prefill/native/02_check_gpus.sh` | ~3 min | ends with `PASSED` |
 | 3 | `bash agentic_prefill/native/03_download_model.sh <hf endpoint>` | ~61 GB, 10-20 min, beside step 1 | every shard resolves offline |
 | 4 | `bash agentic_prefill/native/04_tune_moe.sh` | ~25 min (24.8 measured) | a config `E=16,N=768,device_name=NVIDIA_A100-SXM4-80GB.json` in `$IV_DATA/native/moe_configs` |
+| 5 | `bash agentic_prefill/native/05_install_mooncake.sh` | ~1 min, E4 only | ends with `its transfer engine loads` |
 
 E2 then runs as in "E2" below, through `native/`: `e2_run.sh smoke|full [--foreground]`, `e2_stop.sh`,
 `e2_summarize.sh <campaign> [--traces]`, `collect_results.sh e2/<campaign>`, with the results in
@@ -150,7 +162,30 @@ tolerance, 0.04 at 200 questions (~2 standard errors), scales as 1/√n. The tes
 | `bash agentic_prefill/native/p1_check.sh summary` | the summary again (the run ends with it) |
 | `bash agentic_prefill/native/p1_check.sh commands` | each arm's server and client commands, running nothing |
 
-Type back `$IV_DATA/native/results/p1_check/summary.txt`, from `P1 CHECK` to `VERDICT`.
+Type back `$IV_DATA/native/results/p1_check/summary.txt`, from `P1 CHECK` to `VERDICT`. It passed on the node
+(2026-12-10, f434170b93, six arms). On the pinned build its ATOM arms turn phase 2's balancing off.
+
+### Phase 2 check: DP prefill cost balancing
+
+Before E3 runs its work-aware arm, `native/p2_check.sh` checks phase 2 on S-D4, 512 tokens per replica, with phase 1's
+driver and clients: ATOM's delayer with balancing off, then on at token weight w = 5235 (the z-grid's fit:
+`e3/e3.yaml`, `work_aware`), under separate and mixed batching. One more client, `agentic_prefill/p2_skew.py`, makes the
+replicas prefill the same 4K new tokens after 2K, 16K, 32K and 64K cached ones. Beside phase 1's checks:
+- no balancing line where it is off, one on every TP rank where it is on;
+- the same cost target on every rank at the same step, the same counters on a replica's TP ranks;
+- the 64K replica above the target under the skewed client: its chunks are cut;
+- the skewed contexts found cached;
+- accuracy against balancing off.
+
+It also prints the skewed client's TTFT and ITL per replica, balancing off against on: the effect to expect, not a
+check. ~70 min (estimate).
+
+| Command | What it does |
+|---|---|
+| `bash agentic_prefill/native/p2_check.sh run` | the four arms, detached; the same command resumes (finished arms skipped) |
+| `bash agentic_prefill/native/p2_check.sh stop`, `summary`, `commands` | as `p1_check.sh`'s |
+
+Type back `$IV_DATA/native/results/p2_check/summary.txt`, from `P2 CHECK` to `VERDICT`.
 
 ## E2: controlled misalignment
 
@@ -386,8 +421,8 @@ Not done yet: the large models, the separate batching, and a fit of the split's 
 ## E3: alignment policies under agentic load
 
 PROTOCOL.md "E3" (H2, H3), step 3 of its schedule: the small model on S-D4 only, ATOM's port in SGLang rather than
-ATOM itself. The factorial: batching {separate, mixed} × alignment {none, SGLang's PrefillDelayer, the ATOM port}, each
-delayer at the settings a campaign lists. The load is TraceLab coding-agent sessions: they arrive as a Poisson process
+ATOM itself. The factorial: batching {separate, mixed} × alignment {none, SGLang's PrefillDelayer, the ATOM port, the
+ATOM port with its DP prefill cost balancing}, each delayer at the settings a campaign lists. The load is TraceLab coding-agent sessions: they arrive as a Poisson process
 of rate λ (sessions/s), and within a session each turn is issued closed loop, once the previous turn's last token has
 arrived plus its recorded tool time. `e3/e3.yaml` holds the arms, the workload, the campaigns and the targets;
 `e3/sessions.py` the workload; `e3/plan.py` the engines and runs; `e3/run.py` the driver; `e3/metrics.py`,
@@ -400,9 +435,10 @@ arrived plus its recorded tool time. `e3/e3.yaml` holds the arms, the workload, 
   are the same for every session of the source: the system prompt and tool schemas.
 - Turn j brings P = min(new tokens, 4,000) and O = min(output, 4,096). Its prompt is the previous prompt, the ids the
   engine returned, and P new ids, so the radix cache serves the whole previous turn.
-- A session ends before its first turn whose cached context passes 64K.
-- Result (`python3 -m agentic_prefill.e3.sessions`): 9.6 turns per session on average; P median 1,193, mean 1,811
-  (29% at the 4,000 cap, every first turn among them); K median 47K; O median 218, mean 425.
+- A session ends before its first turn whose cached context passes 100K (`max_cached_tokens`).
+- Result (`python3 -m agentic_prefill.e3.sessions`): 13.6 turns per session on average; P median 804, mean 1,548
+  (22% at the 4,000 cap, every first turn among them); K median 54K, p90 83K, 30% of turns past 64K; O median 212,
+  mean 456.
 - Session i of a run is pinned to replica i mod 4.
 - One seed gives the same sessions, arrivals (scaled by 1/λ) and token ids in every arm and at every λ, so comparisons
   are paired.
@@ -429,7 +465,8 @@ meeting the strict target crosses 0.95, per GPU.
 |---|---|---|
 | `smoke` | separate-none and mixed-atom, c = 512, one short run each (λ 0.2, 30 s + 60 s); fails a run if < 90% of later turns find their context cached | 2 engines, ~15 min |
 | `pilot` | separate-none and mixed-none, c = 512: λ doubled from 0.2/s until attainment (strict) drops below 0.95, then 2 bisections (1 + 2 min runs). Writes `pilot.json`: the knee (the lower engine's), T_dec, the reference TTFT and TPOT | 2 engines, ~1 h |
-| `small` | 6 arms (2 batchings × none, sglang-p30, atom-f0.9-t200), c = 512, λ = 0.6, 0.8, 1.0, 1.2 × the knee, seed 0; S_gap from the pilot's T_dec | 6 engines, 24 runs, ~4.2 h |
+| `smoke_work_aware` | smoke's short runs on separate- and mixed-workaware, after `native/p2_check.sh`, before `small` | 2 engines, ~15 min |
+| `small` | 8 arms (2 batchings × none, sglang-p30, atom-f0.9-t200, workaware-f0.9-t200-w5235), c = 512, λ = 0.6, 0.8, 1.0, 1.2 × the knee, seed 0; S_gap from the pilot's T_dec | 8 engines, 32 runs, ~5.6 h |
 | `sweep` | later: c ∈ {64, 512, 4096} × the delayers' sweeps (SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 20/200/400) at the knee | 78 engines, ~18 h |
 
 | Command | What it does |
@@ -452,7 +489,7 @@ scripts refuse while E3 runs, too). Type back the whole `summary.txt`
 - GOODPUT Γ: per arm and target;
 - MECHANISM, from the step log over every forward of the window:
   - f and ρ against H2's f_al and f_un, and the share of forwards with k replicas running a chunk;
-  - I_tok and I_work, H3's imbalance, w0 = γ/δ from E1's `results/e1/small/fits.csv`;
+  - I_tok and I_work, H3's imbalance, w0 = the work-aware arm's token weight (`analysis.work_weight_tokens`);
   - padding share, CUDA-graph share, iteration p50/p99, the KV peak;
 - PAIRED BOOTSTRAP: each arm against separate-none (Δ attainment, TTFT p90, TBT p99 with 95% intervals);
 - TRAJECTORIES, THOUGHTS, PAIRED TRAJECTORIES: the agentic metrics (below);
@@ -470,7 +507,10 @@ views"), from the turn log alone, so they need no new run. A trajectory is a ses
 - **Per thought:** p is its time in the run. p\* = f(h, ι) + μ (o − 1) is its time served alone, the same in every arm:
   - f is E1's chunk cost summed over the prefill's chunks of 512 (`analysis.prefill_chunk_tokens`). It comes from the W
     fit of E1 `small`'s **separate** runs, where a chunk's forward holds the chunk alone. Without that `fits.csv`, the
-    summary gives no p\*; the paired ratios do not need it.
+    summary gives no p\*; the paired ratios do not need it. Past E1's largest context (64K) f extrapolates the fit;
+    the summary prints the share of such turns (~30% at the 100K cap).
+  - The work-aware arm shares it: a replica that prefills alone is never cut, since the cost target is a mean over the
+    replicas that prefill.
   - μ is T_dec, the probe's lone decode.
   - E1 times the engine and E3 the client: f leaves out the request's way to the scheduler (~10 ms per 50K-token
     body). TTFT/f is a little high under ~100 new tokens, equally in every arm.
@@ -497,15 +537,18 @@ views"), from the turn log alone, so they need no new run. A trajectory is a ses
   mixed replica with 64 decodes or more has no room for a chunk.
 - **Routing**: sessions pinned round robin, since SGLang's DP controller is not cache-aware.
 - **Knee**: the lower of the two unaligned engines', so that 1.2× the knee loads both.
+- **Context cap**: 100K (user, 2026-12-16), past the protocol's 32K-64K regime. It was 64K before: results from
+  before the change are another workload, and a campaign resumes by engine and run name only, so move its old results
+  directory away first. E1 measured up to K = 64K: past it, the agentic metrics' f extrapolates its fit. The
+  z-grid, whose fit gives w0 (I_work) and the work-aware arm's token weight, goes to 128K.
+- **One build per campaign**: a campaign refuses to resume beside finished runs of another SGLang build (the version
+  in each engine's readback.json), unless given `--accept-other-build`.
 - **Turns within a session** replay prefix_valid's full reuse; resets and compactions (1% of the file's turns) are
   replayed as full reuse with their new tokens capped.
 
 ### Not done yet
 
-- The work-aware arm. It is phase 2 of the port (`~/sglang-atom-phase2`, 3153ef0dfb, ATOM's DP cost balancing, its
-  weight w = γ/δ from E1). It needs a build of that commit (step 1 with a new native.yaml pin) and a GPU check.
-  `e3.yaml` lists it as `work_aware`, but no campaign uses it. On that build, the plain atom arm needs
-  `atom_prefill_delayer_disable_cost_balance: true`.
+- The GPU check of the work-aware arm's build (`native/p2_check.sh`, above).
 - ATOM's adaptive policy (phase 3) and its decode interval.
 - Three seeds per load.
 - The S-IND control.
@@ -517,6 +560,114 @@ views"), from the turn log alone, so they need no new run. A trajectory is a ses
 Tests: `tests/test_agentic_e3.py`. It runs the driver against `tests/fake_engine.py` with its prefix cache on (each
 turn's prompt the previous prompt and output, found cached, pinned; the same warm-up in both arms; resume; pilot.json
 → a campaign from the pilot; a failed hit check retried), plus the plans, the workload, the search and the bootstrap.
+
+## E4: prefill-pool variance
+
+PROTOCOL.md "E4" (H4), step 4 of its schedule: the small model, disaggregated. A configuration is a **cluster** of SGLang
+servers on the 8 GPUs, a prefill pool and a decode pool: 1P3D, 2P2D, 3P1D (every server (d, t, e) = (1, 2, 2)) and 2P-D4
+(two such prefill servers, one decode server (4, 1, 4)). Each is driven by E3's TraceLab sessions, replayed three ways.
+Two questions: does the prefill pool's queue Q_P(t) vary more under the closed loop than under a Poisson control, and what
+does each later turn cost in recomputed tokens and bytes sent. `e4/e4.yaml` holds the clusters, the campaigns and the
+analysis; `e4/plan.py` the servers and runs; `e4/run.py` the driver; `e4/metrics.py` (every definition) and
+`e4/summarize.py` the analysis; `ivsg/pd_log.py` logs each request's arrival and transfer on its prefill server.
+
+**The path of a turn.** The driver sends it to both servers of its session's pair at once, as SGLang's routers do (sessions
+are spread over the pairs round robin, no router). The decode server allocates the KV, the prefill server computes what its
+cache lacks and sends the KV, the decode server streams the output. The KV goes through **Mooncake's transfer engine over
+the node's NVLink** (`MC_INTRANODE_NVLINK`, SGLang's `INTRA_NODE_NVLINK` memory pool).
+
+From SGLang's source at the pinned commit, two of the protocol's "Checks before running":
+- decode servers keep no prefix cache between turns unless `--disaggregation-decode-enable-radix-cache` is given, so each
+  turn's whole context is sent again (the `decode_cache` campaign measures both);
+- the previous output never reaches the prefill server's cache, so each later turn computes it again, with its P new tokens.
+
+The third, whether the KV does go over NVLink, only the node tells. At every cluster start the **link probe** times a 96K
+context from each prefill server to each decode server, and refuses the cluster below 10 GiB/s per GPU
+(`engine.min_link_gb_s`).
+
+**The three replays** (the cache flushed before each; 3 min of warm-up, 5 min measured, then at most 3 min for the measured
+turns to end):
+- `closed`: E3's sessions. A turn is issued once the previous one's last token has arrived, plus its tool time.
+- `open`: the same sessions and arrivals, every turn at its original offset in the trace, whatever became of the previous
+  one (Crossflow's method). `e4/recorded_times.py` extracts the durations of the recorded calls; 235 of 138,068 turns
+  have none and take the median, 5.2 s.
+- `poisson`: the closed run's own requests as single turns: as many, in the same order, each with the context, the computed
+  tokens and the output length it had, on the same pair. Only the arrival times are redrawn, uniformly within the warm-up
+  and within the window, which is a Poisson process given its count. So the control differs from the closed loop by its
+  timing alone (the protocol's note under "Replay modes").
+
+| Campaign | What | Size (estimates) |
+|---|---|---|
+| `smoke` | 2P2D and 2P-D4, the three replays at λ 0.2 (30 s + 60 s); fails a run if < 90% of later turns find their previous prompt on the prefill server | 2 clusters, ~30 min |
+| `pilot` | 2P2D closed loop: λ doubled from 0.2/s until attainment (E3's strict target) drops below 0.95, then 2 bisections. Writes `pilot.json`, the knee | 1 cluster, ~30 min |
+| `first` | the part of `small` that tests H4 on one cluster: 2P2D, closed and poisson, at the 4 loads | 1 cluster, 8 runs, ~1.3 h |
+| `small` | the protocol's grid: 4 clusters × λ = 0.6, 0.8, 1.0, 1.2 × the knee × 3 replays, seed 0 | 4 clusters, 48 runs, ~7.7 h |
+| `repeat` | `small` with seed 1 | 4 clusters, 48 runs, ~7.7 h |
+| `decode_cache` | 2P2D closed loop with and without the decode servers' prefix cache, at 0.6 and 1.0 × the knee | 2 clusters, 4 runs, ~50 min |
+
+| Command | What it does |
+|---|---|
+| `python3 -m agentic_prefill.e4.plan <campaign> [--pilot <pilot.json>]` | the servers, runs and time estimate (CPU only) |
+| `bash agentic_prefill/native/01_install_sglang.sh` | once, after this checkout is pulled: checks that `pd_log`'s hook targets exist in the installed SGLang (the wheel is not rebuilt) |
+| `bash agentic_prefill/native/05_install_mooncake.sh` | once: Mooncake in SGLang's venv; names the host libraries to install, if any |
+| `bash agentic_prefill/native/04_tune_moe.sh --ep-size 2` (then `4`) | optional, ~25 min each: the fused MoE's tuned config at E4's EP sizes; without it the MoE is slower and each server warns |
+| `bash agentic_prefill/native/e4_run.sh smoke` | **first**: every step of the driver, the links included |
+| `bash agentic_prefill/native/e4_run.sh pilot first` | the pilot, then `first` at its knee, detached; the same command resumes |
+| `bash agentic_prefill/native/e4_summarize.sh first` | H4 on 2P2D, with its noise, before the rest of the grid |
+| `bash agentic_prefill/native/e4_run.sh small` | the 40 runs of the grid `first` did not do (~6.5 h) |
+| `bash agentic_prefill/native/e4_run.sh repeat decode_cache` | the second seed, the decode servers' cache |
+| `bash agentic_prefill/native/e4_stop.sh` | stops the driver and its servers; the run in progress is rerun on resume |
+| `bash agentic_prefill/native/e4_summarize.sh small repeat` | both campaigns as one: `runs.csv`, `summary.txt` in the first |
+
+**`first` is not redone by `small`.** Its 8 runs are `small`'s own, under the same names in the same directory
+(`results/e4/small/`), so `small` skips them, as a resumed campaign skips its finished runs, and `e4_summarize.sh small`
+reads them all as one grid. It starts 2P2D again for its 4 open runs only. This holds as long as a run is the same
+experiment: if the knee (`pilot.json`), the durations or the workload changed in between, `small` refuses to start, and says
+which. It does not see a change of the engine, so tune the MoE before `first`, or after the whole grid, not in between. To
+lengthen the windows after `first`, give them a campaign of their own name.
+
+Type back the whole `summary.txt` (`$IV_DATA/native/results/e4/<campaign>/`, `small/` for `first`). It holds:
+- H4: per cluster, λ and seed, the CV of Q_P(t) closed / control, the protocol's verdict (falsified within 10%), and the
+  noise of that ratio (below);
+- QUEUE: Q_P(t) in tokens and in requests, every 100 ms: mean, CV, CV around the linear trend, p99/p50, share of time
+  empty, drift, autocorrelation at 1, 10 and 60 s;
+- ARRIVALS: D(w) at w = 1, 10, 60 s, and over what independent arrivals of the same sizes give (1 = Poisson);
+- DEMAND: r*(w), and the share of windows missed by more than 25%, by the cluster's own ratio and by the best static one;
+- ROUND TRIP: per later turn, tokens recomputed, GiB sent, transfer time;
+- STAGES, LATENCY, LINKS, the runs not measured and each failure.
+
+**Read the verdict with its noise.** The CV of a 5-minute queue is itself random. In a simple queue model fed with these
+sessions (two first-come-first-served prefill servers, 24 seeds), two Poisson controls of the same requests differ by more
+than 10% in 0, 7 and 18 cases of 24 at 0.3, 0.66 and 0.88 of the pool's capacity. So at the higher loads one run falls on
+either side of the protocol's 10% by chance. The summary gives each ratio its noise, from redrawing the control 40 times
+through such a model at the run's measured speed. If the noise is not well below 0.1 where it matters, more seeds or longer
+windows (`pacing.measured_s`) are needed, not another reading of the same runs.
+
+### Choices the protocol leaves open (change them in `e4/e4.yaml`)
+
+- **Q_P(t)** counts every token that has reached the prefill server and is not computed yet, the running chunk included,
+  and the requests waiting for their decode server to allocate KV (STAGES shows how many do): past its KV capacity, the
+  decode pool also fills the prefill queue.
+- **Chunk budget**: 8,192 per replica, SGLang's default. A later turn computes at most 4,000 + 4,096 tokens, one chunk.
+- **Knee**: 2P2D's under the closed loop; the other clusters run the same λ, so that they are compared at equal demand. 1P3D
+  may then be past its capacity, and its queue grow over the window: read `drift` and the detrended CV.
+- **r\*(w)** needs the GPU time per token of each pool: measured over the campaign's runs, for decode at its cheapest
+  run (the largest batches).
+- **Transfer**: Mooncake, SGLang's default backend. NIXL is the fallback (`transfer.backend: nixl`, not installed or tried).
+- **Expert routing and sessions**: E3's, with its 100K context cap.
+
+### Not done yet
+
+- Anything on a GPU. The driver and the analysis are tested against fake servers only. The smoke campaign tells whether
+  Mooncake uses NVLink on this driver, whether the staging buffer works over it (2P-D4, whose pools differ in attention
+  TP), and whether mock prefixes are sent like computed ones.
+- HiCache with the decode servers writing their KV to it (`--disaggregation-decode-enable-offload-kvcache`): the prefill server
+  would load the previous output instead of computing it again, which removes H4's recomputation. A later variant.
+- More than two seeds; the large models (L-PD).
+
+Tests: `tests/test_agentic_e4.py` (the plans, the metrics on cases worked by hand, the driver against fake prefill and
+decode servers in the three replays, resume, `first` then the whole grid, finished runs of other settings refused, a pilot
+and a campaign from it, a slow link refused, a server that does not start) and `tests/test_pd_log.py`.
 
 ## Z-grid: is the pre-barrier latency bilinear in (context, chunk)?
 
