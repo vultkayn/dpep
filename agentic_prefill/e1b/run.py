@@ -10,7 +10,9 @@ its forward base + k period, sent send_lead_s ahead (at least min_send_lead_iter
 (plan.py traced) asks every rank, before its first injection, for a kernel trace of its last injection's window
 (plan.py trace_window): decode-only forwards before its target, its chunks, a few after. After the last injection, the
 trace's write and tail_iterations, the population is aborted and the run's records are checked and written; an
-injection that reached its forward late is recorded, not failed. Once the engine has stopped, every window of its
+injection that reached its forward late is recorded, not failed. A run of m aligned prefills (plan.py
+aligned_prefills) sends each injection to m replicas (plan.py active_ranks), all held until the same forward: one
+injection record per replica, with the same index. Once the engine has stopped, every window of its
 start is reduced (windows.py reduce_windows), its traces deleted unless keep_traces.
 
 Under <results_dir>/<campaign>/: as E1's (plan.json, e1b.yaml, engine.yaml, checkout.txt, steps.jsonl,
@@ -21,11 +23,11 @@ server.log, readback.json, plugin_logs/, traces/<profile_id>/) with:
   - injection: E1's fields (run, index, rank, rid, new_tokens, cached_tokens, target_forward_ct, send_forward_ct,
     send_ns, response_ns, meta_info, chunks, expected_chunks, late_forwards), traced, and for the traced one
     chunks_traced (its chunk forwards inside the window);
-  - profile_window: run, injection (its index), rid, profile_id, trace_dir, ranks, first_forward_ct,
+  - profile_window: run, injection (its index), rid (the active replica's), profile_id, trace_dir, ranks, first_forward_ct,
     last_forward_ct, trace_files (written once the window ended);
   - run: E1's fields (the RunSpec's, chunk_tokens, batching, active_rank, population [B_r, K_d], base_forward_ct,
     first_forward_ct, settled_forward_ct, last_forward_ct, step_ms_estimate, send_lead_iterations, late_events,
-    start_ns, end_ns), ranks, and the window's trace_first_forward_ct and trace_last_forward_ct (None untraced);
+    start_ns, end_ns), active_ranks, ranks, and the window's trace_first_forward_ct and trace_last_forward_ct (None untraced);
 - trace_costs.jsonl: the windows' costs per traced forward (windows.py).
 """
 import argparse
@@ -61,8 +63,8 @@ EngineRunState = e1_run.EngineRunState
 def readback_sglang(handle: e2_run.EngineHandle, engine_config: dict, platform_config: dict, config: dict,
                     spec: e2_plan.EngineSpec, runs: list) -> dict:
     """e2/run.py readback_sglang's checks (client/preflight.py check_readback), and every replica's KV pool against
-    its need: the active replica its population and one injection (plan.py capacity_tokens), the others their
-    population. Writes readback.json; fails on a failure."""
+    its need: a replica that receives prefills its population and one injection (plan.py capacity_tokens), the others
+    their population. Writes readback.json; fails on a failure."""
     from client import preflight
     server_info = engine.read_server_info(handle.server_url)
     command = json.loads((handle.run_dir / "server_command.json").read_text())
@@ -71,12 +73,12 @@ def readback_sglang(handle: e2_run.EngineHandle, engine_config: dict, platform_c
     moe = [failure for failure in failures if "tuned config" in failure]
     warnings = [] if config["engine"]["require_tuned_moe"] else moe
     failures = [failure for failure in failures if failure not in warnings]
-    active = config["active_rank"]
+    active = e1b_plan.active_ranks(config, spec.attn_dp_size, max(run.aligned_prefills for run in runs))
     needs = {"active": e1b_plan.capacity_tokens(runs),
              "other": max(e1b_plan.population_capacity_tokens(run) for run in runs)}
     capacities = [state["memory_usage"]["token_capacity"] for state in server_info["internal_states"]]
     for rank, capacity in enumerate(capacities):
-        need = needs["active" if rank == active else "other"]
+        need = needs["active" if rank in active else "other"]
         if capacity < need:
             failures.append(f"rank {rank}: KV pool {capacity:,} tokens < {need:,} needed at mem_fraction_static "
                             f"{server_info.get('mem_fraction_static')}: raise e1b.yaml "
@@ -123,6 +125,7 @@ async def run_one(state: EngineRunState, run: e1b_plan.RunSpec, records_path: Pa
     or if a trace window would start late."""
     config, follower, session, spec = state.config, state.follower, state.session, state.spec
     pacing, active, ranks = config["pacing"], config["active_rank"], spec.attn_dp_size
+    active_ranks = e1b_plan.active_ranks(config, ranks, run.aligned_prefills)
     server_url = state.handle.server_url
     started_ns = time.monotonic_ns()
     expected_decodes = [run.decodes] * ranks
@@ -146,15 +149,16 @@ async def run_one(state: EngineRunState, run: e1b_plan.RunSpec, records_path: Pa
         target = base + index * run.period
         await follower.wait_until(lambda: follower.latest_forward_ct() >= target - lead, f"send of forward {target}")
         e2_run.prune_injection_tasks(follower)
-        request_index = next(state.request_indices)
-        rid = client_requests.request_id(run.name, request_index)
-        record = {"record": "injection", "run": run.name, "index": index, "rank": active, "rid": rid,
-                  "cached_tokens": run.cached_tokens, "new_tokens": run.new_tokens, "target_forward_ct": target,
-                  "send_forward_ct": follower.latest_forward_ct(),
-                  "traced": window is not None and index == window["injection"]}
-        body = e1_run.injection_body(state, rid, request_index, run, target)
-        follower.injection_tasks.append(asyncio.create_task(inject.post_timed(session, body, record)))
-        events.append(record)
+        for rank in active_ranks:   # held by the forward gate until the same forward
+            request_index = next(state.request_indices)
+            rid = client_requests.request_id(run.name, request_index)
+            record = {"record": "injection", "run": run.name, "index": index, "rank": rank, "rid": rid,
+                      "cached_tokens": run.cached_tokens, "new_tokens": run.new_tokens, "target_forward_ct": target,
+                      "send_forward_ct": follower.latest_forward_ct(),
+                      "traced": window is not None and index == window["injection"]}
+            body = e1_run.injection_body(state, rid, request_index, run, target, rank)
+            follower.injection_tasks.append(asyncio.create_task(inject.post_timed(session, body, record)))
+            events.append(record)
     context_and_new = run.cached_tokens + run.new_tokens
     await follower.wait_until(lambda: all(follower.prefilled_tokens(record["rid"]) == context_and_new
                                           for record in events), f"last injection's chunks of {run.name}")
@@ -174,19 +178,22 @@ async def run_one(state: EngineRunState, run: e1b_plan.RunSpec, records_path: Pa
     assert all(response["meta_info"]["num_retractions"] == 0 for response in responses), (run.name, "retraction")
 
     for record in events:
-        e1_run.check_injection(record, run, spec, active, follower)
-    spans = sorted((record["chunks"][0][0], record["chunks"][-1][0]) for record in events)
+        e1_run.check_injection(record, run, spec, record["rank"], follower)
+    by_index = [[record for record in events if record["index"] == index] for index in range(run.events)]
+    spans = sorted((min(record["chunks"][0][0] for record in members),
+                    max(record["chunks"][-1][0] for record in members)) for members in by_index)
     assert all(earlier[1] < later[0] for earlier, later in zip(spans, spans[1:])), (run.name, "events overlapped",
                                                                                     spans)
     assert spans[-1][1] <= last_forward_ct, (run.name, "the last event ended after the abort")
     if window:
-        traced_record = events[window["injection"]]
-        traced_record["chunks_traced"] = sum(window["first_forward_ct"] <= chunk[0] <= window["last_forward_ct"]
-                                             for chunk in traced_record["chunks"])
-        window["rid"] = traced_record["rid"]
+        for record in by_index[window["injection"]]:
+            record["chunks_traced"] = sum(window["first_forward_ct"] <= chunk[0] <= window["last_forward_ct"]
+                                          for chunk in record["chunks"])
+        window["rid"] = next(record["rid"] for record in by_index[window["injection"]] if record["rank"] == active)
         window["trace_files"] = len(list(Path(window["trace_dir"]).glob("*.trace.json.gz")))
     run_record = {"record": "run", **asdict(run), "chunk_tokens": spec.chunk_tokens, "batching": spec.batching,
-                  "active_rank": active, "ranks": ranks, "population": [run.decodes, run.decode_context_tokens],
+                  "active_rank": active, "active_ranks": active_ranks, "ranks": ranks,
+                  "population": [run.decodes, run.decode_context_tokens],
                   "base_forward_ct": base, "first_forward_ct": first_forward_ct,
                   "settled_forward_ct": settled_forward_ct, "last_forward_ct": last_forward_ct,
                   "trace_first_forward_ct": window["first_forward_ct"] if window else None,
@@ -228,7 +235,8 @@ async def run_engine_runs(state: EngineRunState, runs: list[e1b_plan.RunSpec], c
                         "engine": state.spec.name, "run": run.name, "status": "finished",
                         "engine_dir": str(state.handle.run_dir), "time": time.time()})
                 traced = run_record["trace_first_forward_ct"] is not None
-                e2_run.log(f"    {run_record['events']} injections, {run_record['late_events']} late, step "
+                aligned = f" on {run.aligned_prefills} replicas at once" if run.aligned_prefills > 1 else ""
+                e2_run.log(f"    {run_record['events']} injections{aligned}, {run_record['late_events']} late, step "
                            f"~{run_record['step_ms_estimate']:.1f} ms, lead {run_record['send_lead_iterations']} "
                            "forwards" + (f", traced forwards {run_record['trace_first_forward_ct']}-"
                                          f"{run_record['trace_last_forward_ct']}" if traced else ""))

@@ -188,6 +188,58 @@ class MainCollectivesTest(unittest.TestCase):
                          [kernel["group"] for kernel in by_name])
 
 
+# One layer of SGLang main at attention TP 2, with the node's census names (2026-12-09): name, ms-free duration in us. The
+# gate's GEMM runs as two kernels, torch's glue and the gathered rows' copy and norm sit around it, and the simulated
+# routing writes over the router's before the experts sort their rows.
+OWN_PART = [("rmsnorm", 1), ("ampere_s16816gemm_bf16_128x64_ldg8_stages_64x4_tn", 7), ("BatchDecodeWithPagedKVCacheKernel", 20),
+            ("ampere_s16816gemm_bf16_64x64_ldg8_stages_64x6_tn", 5), ("cublasLt::splitKreduce_kernel<...>", 1),
+            ("fused_allreduce_push_rms_norm<bf16, 2>", 2)]
+ROUTER_PART = [("ampere_bf16_s16816gemm_bf16_128x128_ldg8_f2f_stages_64x3_tn", 6), ("cublasLt::splitKreduce_kernel<...>", 2),
+               ("at::native::vectorized_elementwise_kernel<...>", 1), ("sglang::moe::route_warp::route_warp_kernel", 4)]
+BEFORE_GATE = [("memcpy_triton_kernel", 3), ("rmsnorm", 2)]
+SIMULATED_ROUTING = [("_simulate_balanced_routing_kernel", 1)]
+EXPERTS_PART = [("count_and_sort_expert_tokens_kernel", 2), ("moe_align_block_size_kernel", 1), ("fused_moe_kernel", 30),
+                ("act_and_mul_kernel", 3), ("fused_moe_kernel", 25), ("_moe_sum_reduce_kernel", 2)]
+GAP_US = 0.5   # between any two kernels
+
+
+def span_us(part: list[tuple[str, int]]) -> float:
+    return sum(duration for _, duration in part) + GAP_US * (len(part) - 1)
+
+
+class RouterTest(unittest.TestCase):
+    def costs(self, parts: list[tuple[str, int]]) -> dict:
+        """iteration_costs' one rank over one forward of MOE_LAYERS layers of these kernels."""
+        kernels, t = [], 0.0
+        for name, duration in parts * MOE_LAYERS:
+            kernels.append(kernel(name, t, duration))
+            t += duration + GAP_US
+        split = traces.split_iterations(kernels, [0], traces.load_kernel_classes(KERNEL_CLASSES_PATH), MOE_LAYERS)
+        return traces.iteration_costs({0: split[0]})["ranks"][0]
+
+    def test_the_router_and_the_experts(self):
+        moe_part = BEFORE_GATE + ROUTER_PART + SIMULATED_ROUTING + EXPERTS_PART
+        costs = self.costs(OWN_PART + [(AR, 4)] + moe_part + [(AR, 4)])
+        self.assertAlmostEqual(costs["router_ms"], MOE_LAYERS * span_us(ROUTER_PART) / 1000)
+        self.assertAlmostEqual(costs["experts_ms"], MOE_LAYERS * (span_us(EXPERTS_PART) + GAP_US) / 1000)
+        self.assertAlmostEqual(costs["moe_ms"], MOE_LAYERS * (span_us(moe_part) + 2 * GAP_US) / 1000)
+        # The router runs after the gather: none of it is in the pre-barrier latency.
+        self.assertEqual(costs["pre_barrier_router_ms"], 0)
+
+    def test_a_router_before_the_gather_is_seen(self):
+        costs = self.costs(OWN_PART + ROUTER_PART + SIMULATED_ROUTING + [(AR, 4)] + EXPERTS_PART + [(AR, 4)])
+        # The attention's output projection, before the norm, is not the gate's.
+        self.assertAlmostEqual(costs["pre_barrier_router_ms"], MOE_LAYERS * span_us(ROUTER_PART) / 1000)
+        self.assertIsNone(costs["router_ms"])
+        self.assertGreater(costs["worker_cost_ms"], costs["pre_barrier_router_ms"])
+
+    def test_unknown_names_give_no_split(self):
+        for part in ([("new_router_kernel", 4)], [("sglang::moe::route_warp::route_warp_kernel", 4)]):   # no gate either
+            costs = self.costs(OWN_PART + [(AR, 4)] + part + EXPERTS_PART + [(AR, 4)])
+            self.assertIsNone(costs["router_ms"])
+            self.assertGreater(costs["experts_ms"], 0)
+
+
 class KernelCensusTest(unittest.TestCase):
     def test_collectives_and_frequent_unmatched_kernels(self):
         from analysis import kernel_census

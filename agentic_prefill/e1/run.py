@@ -114,12 +114,12 @@ SGLANG = e2_run.Launcher(e2_run.start_sglang, readback_sglang, e2_run.check_full
 
 
 def injection_body(state: EngineRunState, rid: str, request_index: int, run: e1_plan.RunSpec,
-                   release_forward_ct: int) -> bytes:
+                   release_forward_ct: int, rank: int | None = None) -> bytes:
     """The /generate body of an injection: the context of K ids (the mock prefix; one per K, the same in every run
-    of the engine) and P ids of its own, pinned to the active replica, max_new_tokens 1, held until
-    release_forward_ct. The context's JSON is built once per K: ~50K ids take ~10 ms to encode."""
+    of the engine) and P ids of its own, pinned to the active replica (or to `rank`, E1b's), max_new_tokens 1, held
+    until release_forward_ct. The context's JSON is built once per K: ~50K ids take ~10 ms to encode."""
     token_id_range = tuple(state.engine_config["random_token_id_range"])
-    rank, cached = state.config["active_rank"], run.cached_tokens
+    rank, cached = state.config["active_rank"] if rank is None else rank, run.cached_tokens
     # The first two of the own ids encode the request index: no two injections share more than the context.
     own = client_requests.random_token_ids(request_index, run.new_tokens, token_id_range, TOKEN_ID_SEED)
     if not cached:

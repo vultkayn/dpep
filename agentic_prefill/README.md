@@ -349,6 +349,8 @@ compiles, allocator growth).
 |---|---|---|
 | `smoke` | S-D2, S-D4, S-D8; c = 512; K ∈ {0, 64K}; 2 injections per run | 3 engines, 6 measured runs (6 traced), ~0.3 h plus ~10 min of JIT compiles at the first start |
 | `small` | S-D2, S-D4, S-D8; c ∈ {64, 512, 2048}; K ∈ {0, 32K, 64K}; 3 injections per run | 9 engines, 27 measured runs (27 traced), ~0.9 h |
+| `moe_smoke` | S-D4; c = 512; P = 4,096; K = 32K; m ∈ {1, 4} replicas prefilling together; 2 injections per run | 1 engine, 2 measured runs (2 traced), ~0.1 h plus the JIT compiles |
+| `moe` | S-D4, S-D8; c ∈ {64, 128, 256, 512, 1024, 2048}; P = 4,096; K = 32K; m ∈ {1, 2, 4, 8} up to d; 3 injections per run | 12 engines, 42 measured runs (42 traced), ~1.3 h |
 
 | Command | What it does |
 |---|---|
@@ -357,12 +359,15 @@ compiles, allocator growth).
 | `bash agentic_prefill/native/e1b_summarize.sh smoke` | its summary (reduces any window the driver left) |
 | `bash agentic_prefill/native/e1b_run.sh small` | the small grid, detached; the same command resumes it (finished runs skipped) |
 | `tail -f $IV_DATA/native/results/e1b/<campaign>/driver-*.log` | progress: one line per run, one per engine's trace reduction |
+| `bash agentic_prefill/native/e1b_run.sh moe_smoke`, then `moe` | the MoE phase against c and m ("The MoE phase", below), resumed the same way |
 | `bash agentic_prefill/native/e1b_stop.sh` | stops the driver and its server; the run in progress is rerun on resume |
-| `bash agentic_prefill/native/e1b_summarize.sh small` | `chunks.csv`, `injections.csv`, `cells.csv`, `barrier.csv`, `fits.csv`, `summary.txt` |
+| `bash agentic_prefill/native/e1b_summarize.sh small` | `chunks.csv`, `injections.csv`, `cells.csv`, `barrier.csv`, `fits.csv`, `moe.csv`, `moe_forwards.csv`, `summary.txt` |
 
 `e1b_run.sh` refuses to start while an E1, E1b, E2, E3 or z-grid driver or an SGLang server of the user's runs.
 
-Type back the whole `summary.txt` (`$IV_DATA/native/results/e1b/<campaign>/`; the CSVs stay on the node). It holds:
+Type back the whole `summary.txt` (`$IV_DATA/native/results/e1b/<campaign>/`; the CSVs stay on the node; for `moe`, down to "the propagation from"
+is enough, with its last lines if runs are missing). It holds:
+- the MoE phase per cell (layout, c, m), below;
 - propagation per cell (layout, c, K): T_dec, Δ of the active replica and of the others (median, max), their ratio,
   W and W / T_dec on the others, the gaps over the gap target 5 T_dec;
 - latency per cell: TTFT, and the TBT of the other replicas' and of the active replica's decodes, mean / p50 / p75 /
@@ -372,6 +377,35 @@ Type back the whole `summary.txt` (`$IV_DATA/native/results/e1b/<campaign>/`; th
   imbalance and the profiler's overhead;
 - E1's cost model Δ = a + γc + δc(K_j + c/2) + ηK_j, fitted per layout for Δ_active and for Δ_other;
 - the runs not measured, each failure, and the trace windows that did not reduce (with their errors).
+
+### The MoE phase: the router against the chunk size, the MoE against the aligned prefills
+
+The campaigns `moe_smoke` and `moe` (`e1b/moe_phase.py`; user, 2026-12-16) add one variable to E1b's runs: m, the
+number of replicas that prefill together. Each injection is m equal prefills, one per replica from replica 0 on, all
+held by the forward gate until the same forward, so their chunks run side by side. m needs no engine of its own: the m
+values of a (layout, c) share one start. P = 4,096 is a multiple of every c, so every chunk is full. One K is enough for
+the MoE phase, which sees the new rows only.
+
+The table (`moe.csv`; every traced forward in `moe_forwards.csv`) gives per (layout, c, m), m = 0 being decode-only:
+- **router**: the gate's matrix product and the top-k; **experts**: from the sort of the rows by expert to the
+  combine; **MoE**: the whole phase, from the gather's end to the combine's start. Every GPU routes all the gathered
+  rows, while the experts' work is spread over the 8 GPUs. The routing that
+  `SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS` writes over the router's is in the MoE, not in the router;
+- **pre_pf, pre_dec**: the pre-barrier latency of a replica that prefills, and of one that only decodes: its own work in
+  each layer up to the gather. **The router is not in it**: SGLang gathers, then routes (`models/qwen3_moe.py`:
+  `ffn_boundary.prepare`, then `mlp`: gate, top-k, experts). The summary checks this on every traced forward; if it
+  finds a router kernel before a gather it says so and adds the two latencies without it (`pre_pf-r`, `pre_dec-r`);
+- **iter**: one forward's latency, and **e2e**: a prefill's end-to-end latency (mean, p50, p75, p99), from the step log
+  of the untraced injections;
+- **rows | gathered**: the real rows, and those the router and the experts run on.
+
+**Read the MoE against `gathered`, not against m.** In SGLang's prefill graph a chunk forward gathers in MAX_LEN: every
+replica's rows are padded to the capture bucket of the largest one, so d × bucket(c + B_r) rows reach the MoE whatever
+m. With DP attention the padded rows are not masked (`forward_batch_info.py` `moe_num_token_non_padded` returns None),
+so they cost as much as real ones. The prefill graph covers every c of the grid (`memory_hook.py`: its largest size is
+`--chunked-prefill-size`). From the code, then, the MoE latency should be flat in m, one prefill alone paying for d:
+aligning prefills would save whole MoE phases rather than lengthen one. This is a reading of the code, not yet a
+measurement. It would grow with m in an eager forward (SUM_LEN, real rows only).
 
 ### Choices the protocol leaves open (change them in `e1b/e1b.yaml`)
 
