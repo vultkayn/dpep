@@ -395,8 +395,9 @@ class E4RunTest(unittest.TestCase):
         records = [json.loads(line) for line in (cluster_dir / "records.jsonl").read_text().splitlines()]
         self.assertEqual([record["record"] for record in records],
                          ["engine", "link", "link", "probe", "warmup", "run", "run", "run"])
-        turns = {mode: summarize.read_turns(cluster_dir / "turns" / f"r12-s0-{mode}.jsonl.gz")
-                 for mode in ("closed", "open", "poisson")}
+        # Without the turns issued after the window: the run's stop cuts them wherever they are, even before a server.
+        turns = {mode: [turn for turn in summarize.read_turns(cluster_dir / "turns" / f"r12-s0-{mode}.jsonl.gz")
+                        if turn["phase"] != "tail"] for mode in ("closed", "open", "poisson")}
         sent = {body["rid"]: (f"P{index}", body) for index, (_, fake, *_) in enumerate(self.launcher.starts[:2])
                 for body in fake.turns}
         decoded = {body["rid"]: body for body in self.launcher.starts[2][1].received_bodies}
