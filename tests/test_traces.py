@@ -223,6 +223,7 @@ class RouterTest(unittest.TestCase):
         self.assertAlmostEqual(costs["router_ms"], MOE_LAYERS * span_us(ROUTER_PART) / 1000)
         self.assertAlmostEqual(costs["experts_ms"], MOE_LAYERS * (span_us(EXPERTS_PART) + GAP_US) / 1000)
         self.assertAlmostEqual(costs["moe_ms"], MOE_LAYERS * (span_us(moe_part) + 2 * GAP_US) / 1000)
+        self.assertAlmostEqual(costs["simulated_routing_ms"], MOE_LAYERS * span_us(SIMULATED_ROUTING) / 1000)
         # The router runs after the gather: none of it is in the pre-barrier latency.
         self.assertEqual(costs["pre_barrier_router_ms"], 0)
 
@@ -232,6 +233,17 @@ class RouterTest(unittest.TestCase):
         self.assertAlmostEqual(costs["pre_barrier_router_ms"], MOE_LAYERS * span_us(ROUTER_PART) / 1000)
         self.assertIsNone(costs["router_ms"])
         self.assertGreater(costs["worker_cost_ms"], costs["pre_barrier_router_ms"])
+
+    def test_the_schedulers_kernels_mark_nothing(self):
+        # SGLang's scheduler writes the next batch's token positions beside the forward: between the experts and the
+        # combine (two windows of the A100 pod, 2026-10-22), or inside the router.
+        write = [("write_req_to_token_pool_triton", 3)]
+        moe_part = BEFORE_GATE + ROUTER_PART + SIMULATED_ROUTING + EXPERTS_PART
+        costs = self.costs(OWN_PART + [(AR, 4)] + moe_part + write + [(AR, 4)])
+        self.assertAlmostEqual(costs["router_ms"], MOE_LAYERS * span_us(ROUTER_PART) / 1000)
+        split = ROUTER_PART[:2] + write + ROUTER_PART[2:]
+        costs = self.costs(OWN_PART + [(AR, 4)] + BEFORE_GATE + split + EXPERTS_PART + [(AR, 4)])
+        self.assertAlmostEqual(costs["router_ms"], MOE_LAYERS * span_us(split) / 1000)
 
     def test_unknown_names_give_no_split(self):
         for part in ([("new_router_kernel", 4)], [("sglang::moe::route_warp::route_warp_kernel", 4)]):   # no gate either

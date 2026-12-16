@@ -387,10 +387,10 @@ values of a (layout, c) share one start. P = 4,096 is a multiple of every c, so 
 the MoE phase, which sees the new rows only.
 
 The table (`moe.csv`; every traced forward in `moe_forwards.csv`) gives per (layout, c, m), m = 0 being decode-only:
-- **router**: the gate's matrix product and the top-k; **experts**: from the sort of the rows by expert to the
-  combine; **MoE**: the whole phase, from the gather's end to the combine's start. Every GPU routes all the gathered
-  rows, while the experts' work is spread over the 8 GPUs. The routing that
-  `SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS` writes over the router's is in the MoE, not in the router;
+- **router**: the gate's matrix product, then the softmax and top-k (one kernel);
+- **MoE**: the rest of the phase between the gather and the combine, **without the router**; **experts** is its part
+  from the sort of the rows by expert on. Every GPU routes all the gathered rows, while the experts' work is spread
+  over the 8 GPUs. `moe.csv` has the two together as `moe_phase_ms`;
 - **pre_pf, pre_dec**: the pre-barrier latency of a replica that prefills, and of one that only decodes: its own work in
   each layer up to the gather. **The router is not in it**: SGLang gathers, then routes (`models/qwen3_moe.py`:
   `ffn_boundary.prepare`, then `mlp`: gate, top-k, experts). The summary checks this on every traced forward; if it
@@ -398,6 +398,14 @@ The table (`moe.csv`; every traced forward in `moe_forwards.csv`) gives per (lay
 - **iter**: one forward's latency, and **e2e**: a prefill's end-to-end latency (mean, p50, p75, p99), from the step log
   of the untraced injections;
 - **rows | gathered**: the real rows, and those the router and the experts run on.
+
+**The simulated routing does not shorten the router.** `SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1` (`configs/engine.yaml`)
+keeps the gate and the top-k and overwrites their result with one more kernel (`layers/moe/topk.py` `select_experts`,
+then `apply_routing_simulation`). In the October A100 traces (SGLang v0.5.22, d = 4, t = 1, the variable read back as
+"1" on every rank; `results/a100/4-sarathi-5`, 32 windows) all three run in each of the 70,272 layer passes: ~0.59 ms
+per forward for the router against ~10 ms for the MoE, and 0.07 ms for the overwrite. The router is short because it is
+cheap. The summary prints the same check for its own traces. The softmax weighs the 8 chosen experts only, with or
+without the variable: the model renormalizes them (`norm_topk_prob`), so the sum over the 128 cancels out.
 
 **Read the MoE against `gathered`, not against m.** In SGLang's prefill graph a chunk forward gathers in MAX_LEN: every
 replica's rows are padded to the capture bucket of the largest one, so d × bucket(c + B_r) rows reach the MoE whatever

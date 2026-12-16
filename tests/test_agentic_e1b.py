@@ -431,7 +431,8 @@ def padded_rows(size: int) -> int:
 
 def rank_costs(own: float, wait: float, moe: float, transfer: float) -> dict:
     return {"worker_cost_ms": own, "gather_wait_ms": 0.75 * wait, "combine_wait_ms": 0.25 * wait, "moe_ms": moe,
-            "router_ms": ROUTER_SHARE * moe, "experts_ms": EXPERTS_SHARE * moe, "pre_barrier_router_ms": 0.0,
+            "router_ms": ROUTER_SHARE * moe, "experts_ms": EXPERTS_SHARE * moe, "simulated_routing_ms": 0.07,
+            "pre_barrier_router_ms": 0.0,
             "transfer_ms": transfer, "kernel_group_ms": {}, "prefill_attention": {}}
 
 
@@ -766,7 +767,8 @@ class E1bMoePhaseTest(unittest.TestCase):
             self.assertEqual((cell["rows"], cell["gathered_rows"], cell["padding_mode"]),
                              (m * size + 4 * SYNTH_DECODES, 4 * padded_rows(size), "MAX_LEN"))
             moe = MOE + expert(size)[0]
-            self.assertAlmostEqual(cell["moe_ms"], moe)
+            self.assertAlmostEqual(cell["moe_ms"], (1 - ROUTER_SHARE) * moe)   # without the router
+            self.assertAlmostEqual(cell["moe_phase_ms"], moe)
             self.assertAlmostEqual(cell["router_ms"], ROUTER_SHARE * moe)
             self.assertAlmostEqual(cell["experts_ms"], EXPERTS_SHARE * moe)
             self.assertAlmostEqual(cell["transfer_ms"], TRANSFER + expert(size)[1])
@@ -796,6 +798,8 @@ class E1bMoePhaseTest(unittest.TestCase):
         self.assertIn("the router is after the barrier: router kernels before a gather in 0 of ", self.text)
         self.assertNotIn("pre_pf-r", self.text)
         self.assertNotIn("no router split", self.text)
+        self.assertIn("the gate's matrix product and the top-k ran in every layer of 66 of 66 traced forwards", self.text)
+        self.assertIn("overwrites their choice: 0.07 ms per forward", self.text)
         for name, count in (("moe.csv", 7), ("moe_forwards.csv", 3 * (15 + 3) + 12)):
             self.assertEqual(len((self.campaign_dir / name).read_text().splitlines()), count + 1, name)
 
@@ -813,7 +817,7 @@ class E1bMoePhaseTest(unittest.TestCase):
     def test_rows_reduced_before_the_split(self):
         run = {"name": "old", "chunk_tokens": 64, "new_tokens": 64}
         costs = {key: value for key, value in rank_costs(10.0, 0.0, 2.0, 0.1).items() if "router" not in key
-                 and key != "experts_ms"}
+                 and key not in ("experts_ms", "simulated_routing_ms")}
 
         class Log:
             rows = {1: {"local_tokens": 4, "padded_tokens": 4}}
@@ -825,11 +829,12 @@ class E1bMoePhaseTest(unittest.TestCase):
         samples = moe_phase.run_samples(run, fields, [], [Log(), Log()], {"profile_id": "w"},
                                         {1: {"ranks": [costs, costs]}}, [1], "engine-1")
         row = samples.forwards[0]
-        self.assertEqual((row["moe_ms"], row["pre_barrier_decode_ms"]), (2.0, 10.0))
+        self.assertEqual((row["moe_phase_ms"], row["moe_ms"], row["pre_barrier_decode_ms"]), (2.0, None, 10.0))
         self.assertEqual((row["router_ms"], row["router_before_gather"]), (None, None))
         text = "\n".join(moe_phase.describe(samples, moe_phase.cell_rows(samples, []), summarize.e1_summary.table))
         self.assertIn("no router split in 1 of 1 traced forwards", text)
         self.assertNotIn("after the barrier", text)
+        self.assertNotIn("ran in every layer", text)
 
 
 if __name__ == "__main__":

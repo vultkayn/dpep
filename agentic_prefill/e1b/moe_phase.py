@@ -10,10 +10,14 @@ Only a forward on which exactly the run's m replicas prefill, each a full chunk 
 that reached its forward late, or a prefill's last partial chunk, is neither the m nor the c of its cell.
 
 Per traced forward (moe_forwards.csv; every time is summed over the model's MoE layers, analysis/traces.py):
-- router_ms: the gate's matrix product and the top-k that picks the experts; experts_ms: from the sort of the rows by
-  expert to the combine; moe_ms: the whole phase, from the gather's end to the combine's start (the rest is the copy
-  and norm of the gathered rows, the simulated routing and launch gaps). Means over the replicas, which all run the
-  phase on the same gathered rows. router_ms and experts_ms are None where a layer's kernels do not show them;
+- router_ms: the gate's matrix product, then the softmax and top-k that pick the experts (one kernel);
+- moe_ms: the rest of the MoE phase, WITHOUT the router: the experts, the copy and norm of the gathered rows, the
+  simulated routing and launch gaps. moe_phase_ms, both together, runs from the gather's end to the combine's start;
+- experts_ms, inside moe_ms: from the sort of the rows by expert to the combine; simulated_routing_ms, inside moe_ms
+  too: the kernel with which SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1 (configs/engine.yaml) overwrites the router's
+  choice. It runs after the router and replaces none of it: router_ms is what serving without the variable pays.
+  All these are means over the replicas, which all run the phase on the same gathered rows; router_ms, so moe_ms, and
+  experts_ms are None where a layer's kernels do not show them;
 - transfer_ms: the gathers and combines themselves, mean over the replicas, without the waits;
 - pre_barrier_prefill_ms, pre_barrier_decode_ms: worker_cost_ms, a replica's own work in each layer up to its gather
   (attention, norms, projections; layer 0's with the LM head and sampling of the forward before), mean over the m
@@ -36,8 +40,8 @@ from agentic_prefill.e2.summarize import percentile
 
 SAMPLE_TRACES = "the traced injection's chunk forwards and the decode-only ones before it (m = 0), sampled"
 SAMPLE_STEPS = "every chunk forward and prefill of the untraced injections, whole runs"
-MEDIANS = ("rows", "gathered_rows", "router_ms", "experts_ms", "moe_ms", "transfer_ms", "pre_barrier_prefill_ms",
-           "pre_barrier_decode_ms", "pre_barrier_prefill_no_router_ms", "pre_barrier_decode_no_router_ms")
+MEDIANS = ("rows", "gathered_rows", "router_ms", "moe_ms", "experts_ms", "simulated_routing_ms", "moe_phase_ms",
+           "transfer_ms", "pre_barrier_prefill_ms", "pre_barrier_decode_ms", "pre_barrier_prefill_no_router_ms", "pre_barrier_decode_no_router_ms")
 CELL_KEYS = ("layout", "d", "t", "batching", "c", "B_r", "K_d", "P", "K", "m")
 
 
@@ -72,6 +76,7 @@ def forward_row(cell: dict, run: dict, window: dict, engine_dir: str, forward: i
     steps = [log.rows[forward] for log in logs]
     prefill = [ranks[rank] for rank in prefilling]
     decode = [ranks[rank] for rank in range(len(ranks)) if rank not in prefilling]
+    router, phase = mean_of(ranks, "router_ms"), mean_of(ranks, "moe_ms")   # trace_costs.jsonl's moe_ms: the phase
     local, padded = ([step.get(key) for step in steps] for key in ("local_tokens", "padded_tokens"))
     row = {"engine_dir": engine_dir, "run": run["name"], "profile_id": window["profile_id"], "forward_ct": forward,
            **cell, "K_j": prefix, "rows": None if None in local else sum(local),
@@ -79,7 +84,8 @@ def forward_row(cell: dict, run: dict, window: dict, engine_dir: str, forward: i
            "graph_mode": steps[0].get("graph_mode"),
            # The step log gives every decode graph SGLang's default mode, whatever the graph was captured in.
            "padding_mode": None if steps[0].get("graph_mode") == "decode_graph" else steps[0].get("padding_mode"),
-           **{key: mean_of(ranks, key) for key in ("router_ms", "experts_ms", "moe_ms", "transfer_ms")}}
+           "router_ms": router, "moe_ms": less(phase, router), "moe_phase_ms": phase,
+           **{key: mean_of(ranks, key) for key in ("experts_ms", "simulated_routing_ms", "transfer_ms")}}
     for name, members in (("prefill", prefill), ("decode", decode)):
         own = mean_of(members, "worker_cost_ms")
         row[f"pre_barrier_{name}_ms"] = own
@@ -175,8 +181,8 @@ def describe(samples: Samples, cells: list[dict], table) -> list[str]:
     lines = ["", "MoE phase, pre-barrier and end-to-end latency per cell, against c and the m replicas that prefill on "
                  "the same forward (m = 0: decode-only). Times in ms, per forward, summed over the layers:",
              f"  traces (n_tr: {SAMPLE_TRACES}; medians): rows real | gathered, what the router and the experts run "
-             "on; router: gate + top-k; experts: sort by expert to combine; MoE: gather's end to combine's start; "
-             "transfer: gathers + combines without their waits; pre_pf, pre_dec: the pre-barrier latency of a replica "
+             "on; router: gate, softmax and top-k; MoE: the rest of the phase between gather and combine, without the "
+             "router; experts: the part of MoE from the sort by expert on; transfer: gathers + combines without their waits; pre_pf, pre_dec: the pre-barrier latency of a replica "
              "that prefills, and of one that only decodes",
              f"  step log ({SAMPLE_STEPS}): iter: one forward, median; e2e: one prefill, its TTFT too, over n_pf "
              "prefills"]
@@ -188,16 +194,21 @@ def describe(samples: Samples, cells: list[dict], table) -> list[str]:
     if no_split:
         lines.append(f"  no router split in {no_split} of {len(samples.forwards)} traced forwards: windows reduced "
                      "before this split was written, or kernel names analysis/traces.py does not know "
-                     "(ROUTING_KERNEL, MATRIX_PRODUCT)")
+                     "(ROUTING_KERNEL, MATRIX_PRODUCT); moe.csv's moe_phase_ms holds the router and the MoE together")
+    simulated = [row["simulated_routing_ms"] for row in samples.forwards if row["simulated_routing_ms"] is not None]
+    if simulated and no_split < len(samples.forwards):
+        lines.append(f"  the gate's matrix product and the top-k ran in every layer of {len(samples.forwards) - no_split} "
+                     f"of {len(samples.forwards)} traced forwards; the simulated round-robin routing that then "
+                     f"overwrites their choice: {statistics.median(simulated):.3g} ms per forward (median), in MoE")
     if samples.misaligned:
         lines.append(f"  {samples.misaligned} injections left out: their prefills did not start on the same forward")
-    columns = ["layout", "batching", "P", "K", "c", "m", "n_tr", "rows", "gathered", "padding", "router", "experts",
-               "MoE", "transfer", "pre_pf", "pre_dec", *(["pre_pf-r", "pre_dec-r"] if before else []), "iter", "n_pf",
+    columns = ["layout", "batching", "P", "K", "c", "m", "n_tr", "rows", "gathered", "padding", "router", "MoE",
+               "experts", "transfer", "pre_pf", "pre_dec", *(["pre_pf-r", "pre_dec-r"] if before else []), "iter", "n_pf",
                "e2e_mean", "p50", "p75", "p99"]
     return lines + table(columns, [
         [cell["layout"], cell["batching"], cell["P"], cell["K"], cell["c"], cell["m"], cell["traced_forwards"],
-         cell["rows"], cell["gathered_rows"], cell["padding_mode"], cell["router_ms"], cell["experts_ms"],
-         cell["moe_ms"], cell["transfer_ms"], cell["pre_barrier_prefill_ms"], cell["pre_barrier_decode_ms"],
+         cell["rows"], cell["gathered_rows"], cell["padding_mode"], cell["router_ms"], cell["moe_ms"],
+         cell["experts_ms"], cell["transfer_ms"], cell["pre_barrier_prefill_ms"], cell["pre_barrier_decode_ms"],
          *([cell["pre_barrier_prefill_no_router_ms"], cell["pre_barrier_decode_no_router_ms"]] if before else []),
          cell["iteration_ms"], cell["prefills"], cell["e2e_ms_mean"], cell["e2e_ms_p50"], cell["e2e_ms_p75"],
          cell["e2e_ms_p99"]] for cell in cells])

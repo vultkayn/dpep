@@ -23,6 +23,8 @@ Per rank and forward, in ms:
   the experts from their first kernel (the rows sorted by expert) to the start of the combine. The rest of moe_ms is
   the gathered rows' copy and norm before the gate, the routing that SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS writes over
   the router's, and launch gaps;
+- simulated_routing_ms: that overwrite's kernels alone, 0 without the variable. It runs after the router, whose gate
+  and top-k run in full either way (topk.py select_experts, then apply_routing_simulation);
 - pre_barrier_router_ms: the router's time before the gathers, inside worker_cost_ms: 0 in SGLang, whose layers
   gather first (qwen3_moe.py: ffn_boundary.prepare, then mlp: gate, top-k, experts), and read from the trace rather
   than assumed;
@@ -55,6 +57,8 @@ PREFILL_ATTENTION_KERNELS = {"paged": "BatchPrefillWithPagedKVCacheKernel",
 # variant of main's). A GEMM is told by its name here, its place in the layer says whose it is.
 ROUTING_KERNEL = re.compile("route_warp|route_radix|router_triton|topk_softmax")     # picks each row's top-k experts
 SIMULATED_ROUTING_KERNEL = re.compile("balanced_routing")   # SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS', after the router
+# The scheduler's own writes for the next batch, on another stream than the forward's: they land anywhere in a layer.
+SCHEDULER_KERNEL = re.compile("write_req_to_token")
 EXPERT_KERNEL = re.compile("moe_align|expert_tokens|align_single_token|fused_moe_kernel")
 MATRIX_PRODUCT = re.compile("gemm|Gemm|gemv|nvjet|cutlass|xmma|splitKreduce")        # configs/preflight.yaml's
 US_PER_MS = 1000
@@ -96,8 +100,7 @@ def label_collectives(kernels: list[dict]) -> list[dict]:
 
     A MoE phase (moe_compute kernels with no collective between them) holds no collective. The routing kernels do not
     mark one: a router that ran before the gather would hide that gather, and where it runs is for router_interval to
-    read. Between two MoE phases,
-    the combine is the collectives before the first attention or other kernel (the next layer's norm), the gather
+    read. The scheduler's kernels mark nothing: they run beside the forward. Between two MoE phases, the combine is the collectives before the first attention or other kernel (the next layer's norm), the gather
     those after the last attention kernel; any between them are the forward's own (at attention TP > 1 the
     embedding's all-reduce and the LM head's all-gather) and count as other. Without an attention kernel between
     them (an idle rank), the first half is the combine and the second the gather; before the trace's first MoE
@@ -106,6 +109,8 @@ def label_collectives(kernels: list[dict]) -> list[dict]:
     labelled = [dict(kernel) for kernel in kernels]
     segments, collectives, stops, attention, after_moe = [], [], [], [], False
     for index, kernel in enumerate(labelled):
+        if SCHEDULER_KERNEL.search(kernel["name"]):
+            continue
         if kernel["group"] in (GATHER, COMBINE):
             collectives.append(index)
         elif kernel["group"] == MOE_COMPUTE:
@@ -194,6 +199,8 @@ def router_interval(kernels: list[dict]) -> tuple[float, float] | None:
         return None
     gate_start_us = None
     for kernel in reversed(kernels[:routing]):
+        if SCHEDULER_KERNEL.search(kernel["name"]):
+            continue
         if kernel["group"] in (ATTENTION, OTHER, GATHER, COMBINE) or "rms_norm" in kernel["name"]:
             break
         if MATRIX_PRODUCT.search(kernel["name"]):
@@ -205,8 +212,8 @@ def router_interval(kernels: list[dict]) -> tuple[float, float] | None:
 
 def rank_layers(kernels: list[dict]) -> tuple[list[dict], dict[str, float]]:
     """One rank's layers in one forward, each with own_us (its first kernel to its gather's start),
-    gather and combine (start_us, end_us), router_us and experts_us (None if not found) and
-    own_router_us (module docstring); and the rank's time per kernel group in ms, an unmatched
+    gather and combine (start_us, end_us), router_us and experts_us (None if not found),
+    own_router_us and simulated_routing_us (module docstring); and the rank's time per kernel group in ms, an unmatched
     kernel counting as moe_compute in a MoE phase and as attention_projections elsewhere (GEMMs are
     named alike: a projection before the gather, the router after it; the LM head with them).
 
@@ -231,7 +238,9 @@ def rank_layers(kernels: list[dict]) -> tuple[list[dict], dict[str, float]]:
         layers.append({"own_us": own_us, GATHER: span(gather_first, gather_last), COMBINE: combine,
                        "router_us": router[1] - router[0] if router else None,
                        "experts_us": None if experts_start_us is None else combine[0] - experts_start_us,
-                       "own_router_us": own_router[1] - own_router[0] if own_router else 0.0})
+                       "own_router_us": own_router[1] - own_router[0] if own_router else 0.0,
+                       "simulated_routing_us": sum(kernel["duration_us"] for kernel in moe_phase
+                                                   if SIMULATED_ROUTING_KERNEL.search(kernel["name"]))})
         own_first_index = combine_last + 1
     group_ms, in_moe_phase = defaultdict(float), False
     for kernel in kernels:
@@ -264,14 +273,15 @@ def layers_sum_ms(layers: list[dict], key: str) -> float | None:
 def iteration_costs(kernels_by_rank: dict[int, list[dict]]) -> dict:
     """The costs of one forward (module docstring) from each rank's kernels (split_iterations'): its
     transfer_ms, moe_ms and layer_barrier_ms, and ranks, in rank order, with worker_cost_ms,
-    transfer_ms, moe_ms, router_ms, experts_ms, pre_barrier_router_ms, gather_wait_ms,
-    combine_wait_ms, kernel_group_ms and prefill_attention. Fails
-    if the ranks ran different numbers of layers."""
+    transfer_ms, moe_ms, router_ms, experts_ms, simulated_routing_ms, pre_barrier_router_ms,
+    gather_wait_ms, combine_wait_ms, kernel_group_ms and prefill_attention. Fails if the ranks ran
+    different numbers of layers."""
     layers_by_rank, group_ms_by_rank = zip(*(rank_layers(kernels_by_rank[rank]) for rank in sorted(kernels_by_rank)))
     assert len({len(layers) for layers in layers_by_rank}) == 1, "the ranks ran different numbers of layers"
     rank_costs = [{"worker_cost_ms": sum(layer["own_us"] for layer in layers) / US_PER_MS,
                    "moe_ms": sum(layer[COMBINE][0] - layer[GATHER][1] for layer in layers) / US_PER_MS,
                    "router_ms": layers_sum_ms(layers, "router_us"), "experts_ms": layers_sum_ms(layers, "experts_us"),
+                   "simulated_routing_ms": layers_sum_ms(layers, "simulated_routing_us"),
                    "pre_barrier_router_ms": layers_sum_ms(layers, "own_router_us"),
                    "transfer_ms": 0.0, "gather_wait_ms": 0.0, "combine_wait_ms": 0.0, "kernel_group_ms": group_ms,
                    "prefill_attention": prefill_attention(kernels_by_rank[rank])}
