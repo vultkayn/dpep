@@ -1,5 +1,6 @@
-"""E3's summary of a campaign (run.py's results): runs.csv and summary.txt in the campaign's directory;
-summary.txt printed. From the repository root (native/e3_summarize.sh on the node):
+"""E3's summary of a campaign (run.py's results): runs.csv, thoughts.csv, trajectories.csv, thought_bins.csv and
+summary.txt in the campaign's directory; summary.txt printed. From the repository root (native/e3_summarize.sh on the
+node):
     python3 -m agentic_prefill.e3.summarize <results>/e3/<campaign> [--work-weight <tokens>] [--e1-fits <fits.csv>]
 
 Every measured run (steps.jsonl's finished ones, each its latest attempt) is read from its engine start's records and
@@ -13,8 +14,9 @@ measured_end_ns) (every forward of the window, not a sample), d replicas:
   H2's references f_al = ρ/d (perfect alignment) and f_un = 1 - (1 - ρ/d)^d (independent replicas); the share of
   forwards with k replicas running a chunk, k = 0..d;
 - over the forwards with a chunk: I_tok = max_r / mean_r of the replicas' chunk tokens, and I_work = the same of their
-  work w_r = Σ c (w0 + K + c/2) over the replica's chunks (c new tokens after K cached ones), H3's imbalance, w0 = γ/δ
-  of E1's fit (fits.csv, the W fit of the same batching), or --work-weight; mean and p99;
+  work w_r = Σ c (w0 + K + c/2) over the replica's chunks (c new tokens after K cached ones), H3's imbalance, w0 =
+  --work-weight, else analysis.work_weight_tokens, else γ/δ of E1's fit (fits.csv, the W fit of the same batching);
+  mean and p99;
 - the iteration time (rank 0's result to result, consecutive forwards), p50 and p99; the padding share, Σ (padded -
   local tokens) / Σ padded tokens; the CUDA-graph share of rank 0's forwards; the KV peak, max over the window and
   replicas of kv_tokens_in_use / the replica's pool (readback.json).
@@ -24,7 +26,9 @@ often that was the policy's cap, the share of the window held, and per measured 
 token.
 Goodput Γ per arm and target: metrics.crossing_rate over its λ (attainment pooled over seeds), per GPU. The paired
 bootstrap (metrics.paired_bootstrap): per λ and seed, each arm against analysis.reference_arm (same c), on the strict
-target.
+target. The agentic metrics (trajectories.py: each turn and session against its best effort, and each arm against the
+reference arm on the same sessions): sections TRAJECTORIES, THOUGHTS and PAIRED TRAJECTORIES, the same fits.csv giving
+a lone prefill's time.
 """
 import argparse
 import csv
@@ -38,6 +42,8 @@ from pathlib import Path
 from agentic_prefill.e2.summarize import format_number, percentile, read_jsonl, write_csv
 from agentic_prefill.e3 import metrics
 from agentic_prefill.e3 import plan as e3_plan
+from agentic_prefill.e3 import sessions as e3_sessions
+from agentic_prefill.e3 import trajectories
 
 GPUS = 8
 
@@ -183,7 +189,8 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
     analysis = config["analysis"]
     targets = analysis["targets"]
     engines = {spec["name"]: spec for spec in plan_data["engines"]}
-    weights = e1_work_weights(e1_fits or campaign_dir.parent.parent / "e1" / "small" / "fits.csv")
+    fits_path = e1_fits or campaign_dir.parent.parent / "e1" / "small" / "fits.csv"
+    weights = e1_work_weights(fits_path)
     configured = work_weight if work_weight is not None else analysis.get("work_weight_tokens")
     runs = latest_runs(campaign_dir)
     rows, turns_by_run, step_cache, delay_cache = [], {}, {}, {}
@@ -261,9 +268,9 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
 
     lines += ["", "LATENCY: measured turns, pooled over seeds; mean/p50/p75/p99. TTFT s, TPOT ms, normalized latency "
                   "ms/token, e2e s, TBT ms (every gap of the completed turns)",
-              f"{'arm':<32} {'λ':>7} {'n':>5} {'TTFT':<24} {'TPOT':<24} {'norm':<24} {'e2e':<24} {'TBT':<24}"]
+              f"{'arm':<40} {'λ':>7} {'n':>5} {'TTFT':<24} {'TPOT':<24} {'norm':<24} {'e2e':<24} {'TBT':<24}"]
     for (arm, rate), (result, members) in pooled.items():
-        lines.append(f"{arm:<32} {rate:>7.4g} {result['turns']:>5} {five_text(result['ttft_s']):<24} "
+        lines.append(f"{arm:<40} {rate:>7.4g} {result['turns']:>5} {five_text(result['ttft_s']):<24} "
                      f"{five_text(result['tpot_s'], 1e3):<24} {five_text(result['norm_s'], 1e3):<24} "
                      f"{five_text(result['e2e_s']):<24} {five_text(result['tbt_s'], 1e3):<24}")
 
@@ -271,7 +278,7 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
                   "TBT p99, p99.9 ms; a turn's largest gap p99 ms; censored; spilled warm-up turns; sessions; "
                   "output tokens/s; context hit share (turns after a session's first); queue ms mean/p99 (meta_info)"]
     for (arm, rate), (result, members) in pooled.items():
-        lines.append(f"{arm:<32} {rate:>7.4g} " + " / ".join(format_number(result["attainment"][t["name"]])
+        lines.append(f"{arm:<40} {rate:>7.4g} " + " / ".join(format_number(result["attainment"][t["name"]])
                                                             for t in targets)
                      + f"  TTFT90 {format_number(result['ttft_p90_s'])}  TBT99 "
                        f"{format_number((result['gap_p99_s'] or 0) * 1e3)} {format_number((result['gap_p999_s'] or 0) * 1e3)}"
@@ -286,7 +293,7 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
     for arm in arms:
         points = {t["name"]: [(rate, result["attainment"][t["name"]]) for (a, rate), (result, _) in pooled.items()
                               if a == arm] for t in targets}
-        lines.append(f"{arm:<32} " + "  ".join(
+        lines.append(f"{arm:<40} " + "  ".join(
             f"{name} {format_number(None if (gamma := metrics.crossing_rate(values, analysis['attainment'])) is None else gamma / GPUS)}"
             for name, values in points.items()))
 
@@ -296,9 +303,9 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
     for row in rows:
         mech = row["_mech"]
         if not mech.get("forwards"):
-            lines.append(f"{row['arm']:<32} {row['rate']:>7.4g} s{row['seed']}: no forwards in the window")
+            lines.append(f"{row['arm']:<40} {row['rate']:>7.4g} s{row['seed']}: no forwards in the window")
             continue
-        lines.append(f"{row['arm']:<32} {row['rate']:>7.4g} s{row['seed']}: {mech['forwards']} fw, "
+        lines.append(f"{row['arm']:<40} {row['rate']:>7.4g} s{row['seed']}: {mech['forwards']} fw, "
                      f"{format_number(mech['iteration_p50_ms'])}/{format_number(mech['iteration_p99_ms'])} ms, "
                      f"f {format_number(mech['f'])}, ρ {format_number(mech['rho'])}, "
                      f"{format_number(mech['f_al'])}/{format_number(mech['f_un'])}, "
@@ -354,13 +361,34 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
                                               f"{value[2] * scale:+.3g}]")
 
         for row, result in comparisons:
-            lines.append(f"{row['arm']:<32} {row['rate']:>7.4g} s{row['seed']}: {interval(result['attainment'])}; "
+            lines.append(f"{row['arm']:<40} {row['rate']:>7.4g} s{row['seed']}: {interval(result['attainment'])}; "
                          f"{interval(result['ttft_p90_s'])}; {interval(result['gap_p99_s'], 1e3)}")
 
+    if rows:
+        lines += trajectory_lines(campaign_dir, config, rows, runs, turns_by_run, step_cache, fits_path)
     lines += ["", *standing_lines(campaign_dir, plan_data, runs)]
     text = "\n".join(lines) + "\n"
     (campaign_dir / "summary.txt").write_text(text)
     return text
+
+
+def trajectory_lines(campaign_dir: Path, config: dict, rows: list[dict], runs: dict, turns_by_run: dict,
+                     step_cache: dict, fits_path: Path) -> list[str]:
+    """The agentic metrics' sections (trajectories.py) over the measured runs; writes their CSVs."""
+    analysis = config["analysis"]
+    planned = {session.pool_index: len(session.turns) for session in e3_sessions.load_pool(config["workload"])}
+    effort, fit = trajectories.prepare(analysis, fits_path, [row["t_dec_ms"] / 1e3 for row in rows],
+                                       list(turns_by_run.values()))
+    arm_runs = []
+    for row in rows:
+        key = (row["engine"], row["run"])
+        arm_runs.append(trajectories.read_run(row["arm"], row["c"], runs[key], turns_by_run[key],
+                                              step_cache[runs[key]["engine_dir"]], planned, effort))
+    for name, table in trajectories.tables(arm_runs).items():
+        if table:
+            write_csv(campaign_dir / f"{name}.csv", table)
+    return trajectories.summary_lines(arm_runs, effort, fit, analysis["reference_arm"],
+                                      analysis["bootstrap_resamples"], analysis["bootstrap_seed"])
 
 
 def standing_lines(campaign_dir: Path, plan_data: dict, runs: dict) -> list[str]:

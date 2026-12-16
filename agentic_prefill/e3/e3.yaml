@@ -188,7 +188,7 @@ engine:                  # over configs/engine.yaml (its plugins, server_env and
   require_tuned_moe: false
   min_kv_tokens_per_replica: 220000   # the readback fails below: two sessions at their largest (100K + 4K + 4K) and room
 
-analysis:                # metrics.py and summarize.py
+analysis:                # metrics.py, trajectories.py and summarize.py
   targets:               # S_first(P) = ttft_base_s + ttft_per_token_ms P; S_gap = gap_factor T_dec. A turn meets a target
                          # if its TTFT <= S_first(P) and the 99th percentile of its own gaps <= S_gap; attainment = the
                          # share of measured turns that meet it (censored ones do not). The first is the protocol's
@@ -200,6 +200,8 @@ analysis:                # metrics.py and summarize.py
   reference_arm: separate-none   # the paired bootstrap's reference (SGLang's default)
   bootstrap_resamples: 1000
   bootstrap_seed: 0
+  prefill_chunk_tokens: 512      # trajectories.py: the chunks of f, a turn's prefill served alone, the same for every
+                                 # arm (whatever its c) so that they share one best effort; a chunk size of E1's small
   work_weight_tokens: 5235       # w0 of a chunk's work c (w0 + K + c/2) (H3's α/δ): work_aware's token_weight, one for
                                  # every arm. null: E1's γ/δ per batching (results/e1/small/fits.csv beside this
                                  # campaign's results), which gives the mixed arms no I_work (γ < 0)
