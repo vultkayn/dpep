@@ -29,7 +29,10 @@ same for a seed at every λ but for their spacing):
   as it computed (the previous output with the new ones), the same output length, on the same pair. Only the timing differs.
 The replay goes on after the window until every measured turn has ended, at most drain_s; then every request is aborted.
 
-Results, <results-dir>/<campaign>/ (E3's layout): e4.yaml, engine.yaml, checkout.txt, plan.json, steps.jsonl,
+A campaign resumes: its finished runs are skipped, those of a part_of campaign (plan.py) included, unless e4.yaml or the pilot
+changed what they are, which fails (check_finished).
+
+Results, <results-dir>/<campaign>/ (E3's layout; a part_of campaign's are in the directory of the one it is part of): e4.yaml, engine.yaml, checkout.txt, plan.json, steps.jsonl,
 failures.jsonl, pilot.json (a search), and per cluster start <cluster>-<attempt>/:
 - <P|D><i>/: the server's server_command.json, server.log, readback.json and plugin_logs/ (steplog, mock_prefix, and on
   a prefill server pd_log);
@@ -313,14 +316,18 @@ async def replay_request(state: ClusterState, replay: Replay, position: int, req
     await send_turn(state, record, filler_ids(state, position, prefix + work), prefix, clock.start_ns)
 
 
+def finished_run(campaign_dir: Path, engine_name: str, name: str) -> tuple[Path, dict]:
+    """A finished run's cluster directory (beside steps.jsonl if the results were moved) and its run record."""
+    cluster_dir = campaign_dir / Path(e3_run.finished_steps(campaign_dir)[(engine_name, name)]["engine_dir"]).name
+    records = [record for record in e3_run.read_records(cluster_dir / RECORDS_FILE)
+               if record["record"] == "run" and record["name"] == name]
+    return cluster_dir, records[-1]
+
+
 def closed_partner(campaign_dir: Path, run: e4_plan.RunSpec) -> tuple[list[dict], dict]:
     """The finished closed run a poisson run is made from: its turns and its run record."""
-    step = e3_run.finished_steps(campaign_dir)[(run.engine, run.closed_name)]
-    cluster_dir = Path(step["engine_dir"])
-    cluster_dir = cluster_dir if cluster_dir.exists() else campaign_dir / cluster_dir.name
-    records = [record for record in e3_run.read_records(cluster_dir / RECORDS_FILE)
-               if record["record"] == "run" and record["name"] == run.closed_name]
-    return read_turns(cluster_dir / TURNS_SUBDIR / f"{run.closed_name}.jsonl.gz"), records[-1]
+    cluster_dir, record = finished_run(campaign_dir, run.engine, run.closed_name)
+    return read_turns(cluster_dir / TURNS_SUBDIR / f"{run.closed_name}.jsonl.gz"), record
 
 
 async def replay_run(state: ClusterState, mode: str, seed: int, rate: float, warmup_s: float, measured_s: float,
@@ -655,6 +662,49 @@ def run_cluster(campaign_plan: e4_plan.Plan, spec: e4_plan.EngineSpec, campaign_
         return {"status": stage, "run": None, "traceback": traceback.format_exc()}
 
 
+def check_finished(campaign_plan: e4_plan.Plan, campaign_dir: Path) -> set[tuple[str, str]]:
+    """The campaign's finished (cluster, run)s, which it skips. Fails if one is not the run now planned under its name
+    (another λ after a new pilot, other durations) or the workload changed: the results would mix two experiments."""
+    plan_path, advice = campaign_dir / "plan.json", f"move {campaign_dir} away, or restore e4.yaml and pilot.json"
+    finished = set(e3_run.finished_steps(campaign_dir)) if (campaign_dir / "steps.jsonl").exists() else set()
+    if not finished:
+        return finished
+    assert json.loads(plan_path.read_text())["workload"] == campaign_plan.config["workload"], (
+        f"e4.yaml's workload is not the one {campaign_dir} was measured with: {advice}")
+    planned = {(name, run.name): run for name, runs in campaign_plan.runs.items() for run in runs}
+    for key in finished & set(planned):
+        _, record = finished_run(campaign_dir, *key)
+        changed = [f"{name} {record[name]} measured, {value} planned" for name, value in asdict(planned[key]).items()
+                   if record[name] != value]
+        assert not changed, f"{' '.join(key)} is finished in {campaign_dir} with {'; '.join(changed)}: {advice}"
+    return finished & set(planned)
+
+
+def describe_resume(campaign_plan: e4_plan.Plan, finished: set[tuple[str, str]], campaign_dir: Path) -> str:
+    """What is finished already and the estimate of the rest; empty if nothing is."""
+    if not finished:
+        return ""
+    left = e4_plan.runs_left(campaign_plan, finished)
+    n_left = sum(len(runs) for runs in left.runs.values())
+    return (f"finished already in {campaign_dir}, skipped: {len(finished)} of {len(finished) + n_left} runs; left: {n_left} "
+            f"runs, {sum(e4_plan.estimate_s(left).values()) / 3600:.1f} h (estimate)")
+
+
+def write_plan(campaign_plan: e4_plan.Plan, campaign_dir: Path, pilot: dict | None) -> None:
+    """plan.json, which summarize.py lists the missing runs from. A part_of campaign run after the one it is part of
+    leaves that one's runs in it."""
+    path, config = campaign_dir / "plan.json", campaign_plan.config
+    data = {"engines": [asdict(spec) for spec in campaign_plan.engines],
+            "runs": {name: [asdict(run) for run in runs] for name, runs in campaign_plan.runs.items()},
+            "loads": campaign_plan.loads, "pilot": pilot, "analysis": config["analysis"], "workload": config["workload"]}
+    if campaign_dir.name != campaign_plan.campaign and path.exists():
+        previous = json.loads(path.read_text())
+        if all(run["name"] in {other["name"] for other in previous["runs"].get(name, [])}
+               for name, runs in data["runs"].items() for run in runs):
+            data |= {"engines": previous["engines"], "runs": previous["runs"]}
+    path.write_text(json.dumps(data, indent=1))
+
+
 def run_campaign(campaign: str, config_path: Path, results_dir: Path, launcher: Launcher = SGLANG,
                  node: dict | None = None) -> dict:
     """Every cluster of the campaign with runs left (module docstring), restarted after a failed run while a run has
@@ -667,17 +717,15 @@ def run_campaign(campaign: str, config_path: Path, results_dir: Path, launcher: 
         e4_plan.resolve_rates(campaign_plan, pilot)
     config = campaign_plan.config
     node = node or yaml.safe_load(e2_run.NODE_CONFIG.read_text())
-    campaign_dir = results_dir / campaign
+    campaign_dir = results_dir / e4_plan.results_name(config, campaign)
     campaign_dir.mkdir(parents=True, exist_ok=True)
+    skipped = check_finished(campaign_plan, campaign_dir)
     shutil.copyfile(config_path, campaign_dir / "e4.yaml")
     shutil.copyfile(e2_run.REPOSITORY / "configs" / "engine.yaml", campaign_dir / "engine.yaml")
     (campaign_dir / "checkout.txt").write_text(e2_run.checkout_commit() + "\n")
-    (campaign_dir / "plan.json").write_text(json.dumps(
-        {"engines": [asdict(spec) for spec in campaign_plan.engines],
-         "runs": {name: [asdict(run) for run in runs] for name, runs in campaign_plan.runs.items()},
-         "loads": campaign_plan.loads, "pilot": pilot, "analysis": config["analysis"],
-         "workload": config["workload"]}, indent=1))
+    write_plan(campaign_plan, campaign_dir, pilot)
     print(e4_plan.describe(campaign_plan, pilot), flush=True)
+    print(describe_resume(campaign_plan, skipped, campaign_dir), flush=True)
     pool = e3_sessions.load_pool(config["workload"])
     call_s = recorded_times.load(e4_plan.REPOSITORY / config["open_loop"]["call_times_file"], config["workload"])
     max_attempts, checked_model = config["pacing"]["run_attempts"], False
@@ -736,13 +784,17 @@ if __name__ == "__main__":
     if arguments.plan:
         for name in arguments.campaigns:
             shown = e4_plan.plan(e4_plan.read_config(arguments.config), name)
+            directory = arguments.results_dir / e4_plan.results_name(shown.config, name)
             pilot_data = e4_plan.read_pilot(arguments.results_dir / "pilot" / e4_plan.PILOT_FILE) \
                 if shown.from_pilot else None
             if pilot_data is not None and pilot_data.get("knee_rate") is not None:
                 e4_plan.resolve_rates(shown, pilot_data)
             else:
                 pilot_data = None
-            print(e4_plan.describe(shown, pilot_data) + "\n")
+            print(e4_plan.describe(shown, pilot_data))
+            if pilot_data is not None or not shown.from_pilot:   # else no λ to compare the finished runs' with yet
+                print(describe_resume(shown, check_finished(shown, directory), directory))
+            print()
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, e2_run.raise_on_sigterm)
     node_config = yaml.safe_load(e2_run.NODE_CONFIG.read_text())

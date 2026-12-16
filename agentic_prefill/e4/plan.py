@@ -15,6 +15,9 @@ A run is one load λ, one seed and one replay mode:
 - poisson: the single-turn control, made from the closed run of the same λ and seed on the same cluster, which must have
   finished: the same requests in the same order (poisson_requests in run.py), their arrivals redrawn.
 Within a cluster the runs go by λ, then seed, then mode (closed before poisson).
+
+A campaign with part_of is some of another's layouts, decode caches, modes and seeds. Its runs are that campaign's, under
+the same names in the same results directory (results_name), so whichever of the two runs second skips what is finished.
 """
 import argparse
 import copy
@@ -30,6 +33,7 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "e4.yaml"
 MODES = ("closed", "open", "poisson")   # the order of a cell's runs
 GRID_KEYS = ("layouts", "decode_cache", "modes", "seeds", "loads")
+PART_KEYS = ("layouts", "decode_cache", "modes", "seeds")   # what a part_of campaign may restrict
 GPUS = 8
 
 
@@ -142,11 +146,23 @@ def read_config(path: Path = DEFAULT_CONFIG) -> dict:
     return config
 
 
+def results_name(config: dict, campaign: str) -> str:
+    """The directory of the campaign's results: its own name, or that of the campaign it is a part of."""
+    assert campaign in config["campaigns"], (campaign, "not in", list(config["campaigns"]))
+    return config["campaigns"][campaign].get("part_of", campaign)
+
+
 def campaign_config(config: dict, campaign: str) -> dict:
     """e4.yaml with the campaign's grid under `grid`, its pacing overrides applied and its checks under `checks`."""
-    assert campaign in config["campaigns"], (campaign, "not in", list(config["campaigns"]))
+    whole_name = results_name(config, campaign)
     resolved = copy.deepcopy(config)
-    overrides = copy.deepcopy(config["campaigns"][campaign])
+    overrides = copy.deepcopy(config["campaigns"][whole_name])
+    if whole_name != campaign:
+        part = {key: value for key, value in config["campaigns"][campaign].items() if key != "part_of"}
+        assert "part_of" not in overrides, (campaign, whole_name, "is itself a part")
+        assert all(key in PART_KEYS and set(values) <= set(overrides[key]) for key, values in part.items()), (
+            campaign, part, "is not a part of", whole_name)
+        overrides |= copy.deepcopy(part)
     resolved["pacing"].update(overrides.pop("pacing", {}))
     resolved["checks"] = overrides.pop("checks", {})
     assert set(overrides) == set(GRID_KEYS), (campaign, sorted(overrides), "expected", sorted(GRID_KEYS))
@@ -220,6 +236,12 @@ def resolve_rates(result: Plan, pilot: dict) -> None:
         result.runs[name] = [dataclasses.replace(run, rate=run.load_factor * pilot["knee_rate"]) for run in runs]
 
 
+def runs_left(result: Plan, finished: set[tuple[str, str]]) -> Plan:
+    """The plan without its finished (cluster, run)s, nor the clusters they leave without a run."""
+    runs = {name: [run for run in runs if (name, run.name) not in finished] for name, runs in result.runs.items()}
+    return dataclasses.replace(result, engines=[spec for spec in result.engines if runs[spec.name]], runs=runs)
+
+
 def estimate_s(result: Plan) -> dict[str, float]:
     """Seconds per cluster: its start, its probes and warm-up, and per run its warm-up, window and overhead; a search
     counts 4 + bisection_steps runs."""
@@ -274,7 +296,11 @@ if __name__ == "__main__":
     parser.add_argument("campaign")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--pilot", type=Path, help="a pilot.json, to resolve a knee_factors campaign's loads")
+    parser.add_argument("--results-name", action="store_true", help="print the name of its results directory and exit")
     arguments = parser.parse_args()
+    if arguments.results_name:
+        print(results_name(read_config(arguments.config), arguments.campaign))
+        raise SystemExit(0)
     campaign_plan = plan(read_config(arguments.config), arguments.campaign)
     pilot_data = read_pilot(arguments.pilot) if arguments.pilot else None
     if pilot_data is not None and campaign_plan.from_pilot:

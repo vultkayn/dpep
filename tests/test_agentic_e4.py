@@ -45,6 +45,7 @@ CONFIG = {
     "campaigns": {
         "test": {"layouts": ["2P-D2"], "decode_cache": [False], "modes": ["closed", "open", "poisson"], "seeds": [0],
                  "loads": {"rates": [12.0]}, "checks": {"min_hit_share": 0.9}},
+        "part": {"part_of": "test", "modes": ["closed", "poisson"]},
         "pilot": {"layouts": ["1P1D"], "decode_cache": [False], "modes": ["closed"], "seeds": [0],
                   "loads": {"search": {"start": 4.0, "factor": 2.0, "min_rate": 1.0, "max_rate": 8.0,
                                        "bisection_steps": 1}}, "pacing": {"measured_s": 0.5}},
@@ -224,6 +225,24 @@ class E4PlanTest(unittest.TestCase):
         for campaign in REAL["campaigns"]:
             e4_plan.describe(e4_plan.plan(REAL, campaign))
         self.assertEqual(REAL["workload"]["max_cached_tokens"], 100_000)   # E3's
+
+    def test_first_is_a_part_of_small(self):
+        first, small = e4_plan.plan(REAL, "first"), e4_plan.plan(REAL, "small")
+        self.assertEqual(e4_plan.results_name(REAL, "first"), "small")
+        names = {(name, run.name) for name, runs in first.runs.items() for run in runs}
+        self.assertEqual(names, {("2P2D", f"L{factor}-s0-{mode}") for factor in ("0.6", "0.8", "1", "1.2")
+                                 for mode in ("closed", "poisson")})
+        for name, runs in first.runs.items():
+            self.assertLessEqual(set(runs), set(small.runs[name]))   # the same runs, every field
+        self.assertIn(first.engines[0], small.engines)
+        left = e4_plan.runs_left(small, names)
+        self.assertEqual(sum(len(runs) for runs in left.runs.values()), 40)
+        self.assertEqual([run.mode for run in left.runs["2P2D"]], ["open"] * 4)
+        for part in ({"layouts": ["4P"]}, {"loads": {"rates": [1]}}):
+            config = copy.deepcopy(REAL)
+            config["campaigns"]["first"] |= part
+            with self.assertRaises(AssertionError):
+                e4_plan.plan(config, "first")
 
     def test_the_servers_environment(self):
         config = e4_plan.plan(REAL, "small").config
@@ -457,6 +476,40 @@ class E4RunTest(unittest.TestCase):
         self.assertIn("pilot: knee 12", summarize.summarize_campaigns([self.results / "after"]))
         both = summarize.summarize_campaigns([self.results / "after", self.results / "pilot"])
         self.assertIn("E4 after + pilot: 6 runs", both)
+
+    def test_a_part_is_not_run_again_by_the_whole(self):
+        self.assertEqual(self.run_campaign("part")["not_finished"], [], self.output)
+        self.assertFalse((self.results / "part").exists())
+        campaign_dir = self.results / "test"
+        self.assertIn("NOT MEASURED: none", summarize.summarize_campaigns([campaign_dir]))
+        turns = campaign_dir / "2P-D2-1" / "turns"
+        before = {path.name: path.read_bytes() for path in turns.iterdir()}
+        self.assertEqual(self.run_campaign("test"), {"finished": 3, "not_finished": []})
+        self.assertIn("skipped: 2 of 3 runs; left: 1 runs", self.output)
+        self.assertEqual([step["run"] for step in e2_run.read_steps(campaign_dir)],
+                         ["r12-s0-closed", "r12-s0-poisson", "r12-s0-open"])   # each once
+        self.assertEqual({path.name: path.read_bytes() for path in turns.iterdir()}, before)
+        self.assertEqual([path.name for path in (campaign_dir / "2P-D2-2" / "turns").iterdir()], ["r12-s0-open.jsonl.gz"])
+        text = summarize.summarize_campaigns([campaign_dir])   # one table from the two cluster starts
+        self.assertIn("E4 test: 3 runs", text)
+        row = next(line for line in text.splitlines() if line.startswith("2P-D2 s0  "))
+        self.assertNotIn(" - ", row)                           # closed, open and poisson side by side
+        starts = len(self.launcher.starts)
+        self.run_campaign("part")                              # nothing left, and the whole's plan stays
+        self.assertEqual(len(self.launcher.starts), starts)
+        planned = json.loads((campaign_dir / "plan.json").read_text())["runs"]["2P-D2"]
+        self.assertEqual(len(planned), 3)
+
+    def test_finished_runs_of_another_experiment_are_not_reused(self):
+        self.run_campaign("part")
+        starts = len(self.launcher.starts)
+        for section, change in (("pacing", {"measured_s": 2.0}), ("workload", {"max_output_tokens": 5})):
+            config = copy.deepcopy(CONFIG)
+            config[section] |= change
+            self.write_config(config)
+            with self.assertRaisesRegex(AssertionError, next(iter(change)) if section == "pacing" else section):
+                self.run_campaign("test")
+        self.assertEqual(len(self.launcher.starts), starts)
 
     def test_a_slow_link_is_refused(self):
         self.launcher.link_gb_s = 3.0

@@ -534,6 +534,7 @@ turns to end):
 |---|---|---|
 | `smoke` | 2P2D and 2P-D4, the three replays at λ 0.2 (30 s + 60 s); fails a run if < 90% of later turns find their previous prompt on the prefill server | 2 clusters, ~30 min |
 | `pilot` | 2P2D closed loop: λ doubled from 0.2/s until attainment (E3's strict target) drops below 0.95, then 2 bisections. Writes `pilot.json`, the knee | 1 cluster, ~30 min |
+| `first` | the part of `small` that tests H4 on one cluster: 2P2D, closed and poisson, at the 4 loads | 1 cluster, 8 runs, ~1.3 h |
 | `small` | the protocol's grid: 4 clusters × λ = 0.6, 0.8, 1.0, 1.2 × the knee × 3 replays, seed 0 | 4 clusters, 48 runs, ~7.7 h |
 | `repeat` | `small` with seed 1 | 4 clusters, 48 runs, ~7.7 h |
 | `decode_cache` | 2P2D closed loop with and without the decode servers' prefix cache, at 0.6 and 1.0 × the knee | 2 clusters, 4 runs, ~50 min |
@@ -545,12 +546,21 @@ turns to end):
 | `bash agentic_prefill/native/05_install_mooncake.sh` | once: Mooncake in SGLang's venv; names the host libraries to install, if any |
 | `bash agentic_prefill/native/04_tune_moe.sh --ep-size 2` (then `4`) | optional, ~25 min each: the fused MoE's tuned config at E4's EP sizes; without it the MoE is slower and each server warns |
 | `bash agentic_prefill/native/e4_run.sh smoke` | **first**: every step of the driver, the links included |
-| `bash agentic_prefill/native/e4_run.sh pilot small` | the pilot, then the grid at its knee, detached; the same command resumes |
+| `bash agentic_prefill/native/e4_run.sh pilot first` | the pilot, then `first` at its knee, detached; the same command resumes |
+| `bash agentic_prefill/native/e4_summarize.sh first` | H4 on 2P2D, with its noise, before the rest of the grid |
+| `bash agentic_prefill/native/e4_run.sh small` | the 40 runs of the grid `first` did not do (~6.5 h) |
 | `bash agentic_prefill/native/e4_run.sh repeat decode_cache` | the second seed, the decode servers' cache |
 | `bash agentic_prefill/native/e4_stop.sh` | stops the driver and its servers; the run in progress is rerun on resume |
 | `bash agentic_prefill/native/e4_summarize.sh small repeat` | both campaigns as one: `runs.csv`, `summary.txt` in the first |
 
-Type back the whole `summary.txt` (`$IV_DATA/native/results/e4/<campaign>/`). It holds:
+**`first` is not redone by `small`.** Its 8 runs are `small`'s own, under the same names in the same directory
+(`results/e4/small/`), so `small` skips them, as a resumed campaign skips its finished runs, and `e4_summarize.sh small`
+reads them all as one grid. It starts 2P2D again for its 4 open runs only. This holds as long as a run is the same
+experiment: if the knee (`pilot.json`), the durations or the workload changed in between, `small` refuses to start, and says
+which. It does not see a change of the engine, so tune the MoE before `first`, or after the whole grid, not in between. To
+lengthen the windows after `first`, give them a campaign of their own name.
+
+Type back the whole `summary.txt` (`$IV_DATA/native/results/e4/<campaign>/`, `small/` for `first`). It holds:
 - H4: per cluster, λ and seed, the CV of Q_P(t) closed / control, the protocol's verdict (falsified within 10%), and the
   noise of that ratio (below);
 - QUEUE: Q_P(t) in tokens and in requests, every 100 ms: mean, CV, CV around the linear trend, p99/p50, share of time
@@ -590,8 +600,8 @@ windows (`pacing.measured_s`) are needed, not another reading of the same runs.
 - More than two seeds; the large models (L-PD).
 
 Tests: `tests/test_agentic_e4.py` (the plans, the metrics on cases worked by hand, the driver against fake prefill and
-decode servers in the three replays, resume, a pilot and a campaign from it, a slow link refused, a server that does not
-start) and `tests/test_pd_log.py`.
+decode servers in the three replays, resume, `first` then the whole grid, finished runs of other settings refused, a pilot
+and a campaign from it, a slow link refused, a server that does not start) and `tests/test_pd_log.py`.
 
 ## Z-grid: is the pre-barrier latency bilinear in (context, chunk)?
 
