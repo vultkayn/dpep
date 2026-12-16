@@ -10,8 +10,10 @@ not censored, TTFT <= ttft_base_s + ttft_per_token_ms P (P its planned new token
 gap_factor T_dec; attainment is the share of measured turns that meet it. Percentiles are linear between the closest
 ranks (e2/summarize.py percentile).
 """
+import bisect
 import math
 import statistics
+from collections import Counter
 
 from agentic_prefill.e2.summarize import percentile
 
@@ -100,6 +102,75 @@ def run_metrics(turns: list[dict], run: dict, targets: list[dict], t_dec_s: floa
         "t_dec_s": t_dec_s,
     }
     return result
+
+
+# ----------------------------------------------------------------------------------------------- the delayers' holds
+
+
+DELAY_CAP_REASONS = {"wait_timeout", "ttft"}   # the release at SGLang's max_delay_passes, at ATOM's ttft_max_ticks
+
+
+def prefill_holds(decisions: list[dict]) -> list[dict]:
+    """The holds in a delayer's decisions (the step log's delayer_decision records of one replica, every replica's being
+    the same, one per scheduling pass, in order): each run of consecutive held passes, {start_ns, the first one's
+    decision; end_ns, the decision that ended it; passes, the held ones; reason, the ending decision's: what released
+    the prefill, or "" if no replica had one left}. A hold the log ends in is left out."""
+    holds, start_ns, passes = [], None, 0
+    for decision in decisions:
+        if not decision["allow"]:
+            start_ns = decision["time_ns"] if start_ns is None else start_ns
+            passes += 1
+        elif start_ns is not None:
+            holds.append({"start_ns": start_ns, "end_ns": decision["time_ns"], "passes": passes,
+                          "reason": decision["reason"]})
+            start_ns, passes = None, 0
+    return holds
+
+
+def overlap_ms(holds: list[dict], ends_ns: list[int], start_ns: float, end_ns: float) -> float:
+    """The time of [start_ns, end_ns) spent in holds (disjoint, in order; ends_ns their ends), in ms."""
+    total_ns = 0
+    for hold in holds[bisect.bisect_right(ends_ns, start_ns):]:
+        if hold["start_ns"] >= end_ns:
+            break
+        total_ns += min(hold["end_ns"], end_ns) - max(hold["start_ns"], start_ns)
+    return total_ns / 1e6
+
+
+def delay_metrics(decisions: list[dict], turns: list[dict], run: dict, first_chunk_ns: dict[str, int] | None) -> dict:
+    """The realized delay of a run's delayer, over the holds begun in its measured window [warmup_end_ns,
+    measured_end_ns): decisions, the window's passes; holds; hold_passes and hold_ms (five) per hold; ms_per_held_pass,
+    Σ ms / Σ passes; held_share of the window's time; released, {reason: holds}; cap_share, the holds that reached the
+    policy's cap.
+    turn_held_ms (five): per measured turn that completed, the time held between its issue and its first token, that is
+    the delay the policy put in its TTFT (an upper bound: a replica without room would have kept it waiting anyway).
+    first_chunk_ns, {rid: launch of its first chunk}, for SGLang's delayer: it holds admissions only, and a prefill
+    whose first chunk ran goes on whatever the decision, so its turn counts holds up to that launch. None for ATOM's,
+    which holds the next chunks too."""
+    start_ns, end_ns = run["warmup_end_ns"], run["measured_end_ns"]
+    in_window = sum(start_ns <= decision["time_ns"] < end_ns for decision in decisions)
+    every_hold = prefill_holds(decisions)
+    ends_ns = [hold["end_ns"] for hold in every_hold]
+    holds = [hold for hold in every_hold if start_ns <= hold["start_ns"] < end_ns]
+    passes = [hold["passes"] for hold in holds]
+    hold_ms = [(hold["end_ns"] - hold["start_ns"]) / 1e6 for hold in holds]
+    turn_held_ms = []
+    for turn in turns:
+        if turn["phase"] != "measured" or censored(turn):
+            continue
+        issue_ns = run["start_ns"] + turn["issue_us"] * 1000
+        until_ns = issue_ns + turn["token_us"][0] * 1000
+        if first_chunk_ns is not None:
+            if turn["rid"] not in first_chunk_ns:
+                continue
+            until_ns = min(until_ns, first_chunk_ns[turn["rid"]])
+        turn_held_ms.append(overlap_ms(every_hold, ends_ns, issue_ns, until_ns))
+    return {"decisions": in_window, "holds": len(holds), "hold_passes": five(passes), "hold_ms": five(hold_ms),
+            "ms_per_held_pass": sum(hold_ms) / sum(passes) if holds else None,
+            "held_share": overlap_ms(every_hold, ends_ns, start_ns, end_ns) * 1e6 / (end_ns - start_ns),
+            "released": dict(Counter(hold["reason"] or "none left" for hold in holds).most_common()),
+            "cap_share": sum(hold["reason"] in DELAY_CAP_REASONS for hold in holds) / len(holds) if holds else None,
+            "turn_held_ms": five(turn_held_ms)}
 
 
 # ----------------------------------------------------------------------------------------------- the λ search

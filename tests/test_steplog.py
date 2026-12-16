@@ -1,7 +1,7 @@
 """ivsg.steplog (PLAN §7.1) against fake SGLang objects: rows opened at launch and closed at their
 result in the overlap scheduler's order, the decode and chunk rows of DECODE, MIXED, converted,
 prefill-only and IDLE batches, each runner's graph and padding modes, GPU times paired with the
-forwards in launch order, the PrefillDelayer's decisions. CPU only, no SGLang needed; from the
+forwards in launch order, the decisions of SGLang's PrefillDelayer and of the port of ATOM's. CPU only, no SGLang needed; from the
 repository root:
     PYTHONPATH=~/thunderagent-replay python3 -m unittest discover -s tests
 The hook targets and parameters are checked against the real SGLang where it imports (the pod).
@@ -270,6 +270,27 @@ class StepLogTest(unittest.TestCase):
         self.assertEqual(record, {"record": "delayer_decision", "allow": False, "reason": "delay",
                                   "prefillable": "mixed"})
 
+    def test_atom_delayer_decisions(self):
+        delayer = SimpleNamespace(dp_size=4)
+
+        def decide(allow: bool, ready: int, fired: str | None = None) -> None:
+            if fired is not None:                              # _decide calls _fire inside should_allow_prefill
+                steplog.after_atom_fire(True, delayer, fired, 2000)
+            steplog.after_atom_should_allow_prefill(SimpleNamespace(allow=allow, prefillable_ranks=ready), delayer,
+                                                    prefillable=True, pending_tokens=500, prefill_budget=512)
+
+        decide(True, 1)                  # the first call, which no _fire precedes
+        decide(False, 2)
+        decide(True, 4, fired="fill")
+        decide(False, 1)                 # the fill release does not leak into the next decisions
+        decide(True, 0)
+        decide(True, 3, fired="ttft")
+        self.assertEqual([(record["record"], record["allow"], record["reason"], record["prefillable"])
+                          for record in self.records()],
+                         [("delayer_decision", True, "first", "mixed"), ("delayer_decision", False, "delay", "mixed"),
+                          ("delayer_decision", True, "fill", "all"), ("delayer_decision", False, "delay", "mixed"),
+                          ("delayer_decision", True, "", "none"), ("delayer_decision", True, "ttft", "mixed")])
+
 
 @unittest.skipUnless(importlib.util.find_spec("sglang"), "SGLang does not import here; runs on the pod")
 class HookTargetTest(unittest.TestCase):
@@ -277,7 +298,9 @@ class HookTargetTest(unittest.TestCase):
         """Each hook binds the arguments SGLang passes its target: a leading one (the original for
         AROUND, the return value for AFTER), self and the required ones by position, the optional
         ones by name."""
-        for target, hook in (steplog.AROUND_HOOKS | steplog.AFTER_HOOKS).items():
+        has_atom_delayer = importlib.util.find_spec(steplog.ATOM_DELAYER_MODULE) is not None
+        for target, hook in (steplog.AROUND_HOOKS | steplog.AFTER_HOOKS
+                             | (steplog.ATOM_AFTER_HOOKS if has_atom_delayer else {})).items():
             with self.subTest(target=target):
                 parameters = list(inspect.signature(pkgutil.resolve_name(target)).parameters.values())
                 required = [p for p in parameters if p.kind is p.POSITIONAL_OR_KEYWORD and p.default is p.empty]

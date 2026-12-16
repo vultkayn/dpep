@@ -138,7 +138,7 @@ def resolve(target: str) -> object:
 
 
 targets = sorted({mock_prefix.ADD_ONE_REQ_TARGET, dispatch_log.TOTAL_TOKENS_SCHEDULER_TARGET, *steplog.HOOK_TARGETS,
-                  *pd_log.HOOK_TARGETS})
+                  *steplog.ATOM_AFTER_HOOKS, *pd_log.HOOK_TARGETS})
 missing = []
 for target in targets:
     try:

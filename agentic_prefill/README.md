@@ -467,7 +467,7 @@ meeting the strict target crosses 0.95, per GPU.
 | `pilot` | separate-none and mixed-none, c = 512: λ doubled from 0.2/s until attainment (strict) drops below 0.95, then 2 bisections (1 + 2 min runs). Writes `pilot.json`: the knee (the lower engine's), T_dec, the reference TTFT and TPOT | 2 engines, ~1 h |
 | `smoke_work_aware` | smoke's short runs on separate- and mixed-workaware, after `native/p2_check.sh`, before `small` | 2 engines, ~15 min |
 | `small` | 8 arms (2 batchings × none, sglang-p30, atom-f0.9-t200, workaware-f0.9-t200-w5235), c = 512, λ = 0.6, 0.8, 1.0, 1.2 × the knee, seed 0; S_gap from the pilot's T_dec | 8 engines, 32 runs, ~5.6 h |
-| `sweep` | later: c ∈ {64, 512, 4096} × the delayers' sweeps (SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 20/200/400) at the knee | 78 engines, ~18 h |
+| `sweep` | later: c ∈ {64, 512, 4096} × the delayers' sweeps (SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 6/30/200) at the knee; needs `pilot`, not `small` | 78 engines, ~19 h |
 
 | Command | What it does |
 |---|---|
@@ -491,6 +491,10 @@ scripts refuse while E3 runs, too). Type back the whole `summary.txt`
   - f and ρ against H2's f_al and f_un, and the share of forwards with k replicas running a chunk;
   - I_tok and I_work, H3's imbalance, w0 = the work-aware arm's token weight (`analysis.work_weight_tokens`);
   - padding share, CUDA-graph share, iteration p50/p99, the KV peak;
+- REALIZED DELAY, per arm with a delayer, from its decision at every scheduling pass of the window: the holds, their
+  passes and ms, the ms per held pass, the share of the window held, what released them and how many reached the
+  policy's cap, and per turn the ms held before its first token. An engine measured before the step log had ATOM's
+  decisions shows "no decision logged";
 - PAIRED BOOTSTRAP: each arm against separate-none (Δ attainment, TTFT p90, TBT p99 with 95% intervals);
 - the runs not measured and each failure.
 
@@ -506,6 +510,12 @@ engine's cache hit, every token's time), the protocol's replay log, so a run can
   mixed replica with 64 decodes or more has no room for a chunk.
 - **Routing**: sessions pinned round robin, since SGLang's DP controller is not cache-aware.
 - **Knee**: the lower of the two unaligned engines', so that 1.2× the knee loads both.
+- **The delayers' caps** (`sweep`; user, 2026-12-16): SGLang's `max_delay_passes` and ATOM's `ttft_max_ticks` bound the
+  same thing, the scheduler passes a prefill may be held. SGLang's 6/30/150 are the protocol's 200/1,000/5,000 ms at an
+  assumed 33 ms a pass; ATOM's are 6 and 30, matched to SGLang's, and 200, its default, in place of the protocol's
+  20/200/400. ATOM also releases on fill, on 10 passes without new work, on a chunked prefill held 100 passes and at 90%
+  KV, so its cap is reached less often: compare the arms by their REALIZED DELAY, not their caps. `small` compares each
+  delayer at its default, 30 passes against 200.
 - **Context cap**: 100K (user, 2026-12-16), past the protocol's 32K-64K regime. It was 64K before: results from
   before the change are another workload, and a campaign resumes by engine and run name only, so move its old results
   directory away first. E1 measured up to K = 64K: past it, its fit extrapolates. The z-grid, whose fit gives w0

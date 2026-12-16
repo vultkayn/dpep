@@ -31,7 +31,12 @@ Log: <IVSG_LOG_DIR>/steplog/rank<attention-DP rank>.jsonl (ivsg.rank_log), recor
   load (load_inquirer.py:128-133);
 - device_time: forward_ct, gpu_ms, category (the timer's label: decode, extend, idle);
 - delayer_decision: time_ns, allow, reason (SGLang's output_reason; "" when no rank had a prefill
-  ready), prefillable ("all", "mixed" or "none" of the ranks had a prefill ready).
+  ready), prefillable ("all", "mixed" or "none" of the ranks had a prefill ready). One per scheduling pass
+  with SGLang's PrefillDelayer, or with the port of ATOM's (ATOM_AFTER_HOOKS; line numbers of
+  native.yaml's build), whose reasons are "delay" for a held pass as SGLang's, and for a release what
+  released it: fill, stall, cost, ttft (the tick cap), kv, partial, nodecode, queue_ms, or first (its first
+  call always releases). ATOM_AFTER_HOOKS are registered only on a build that has the port (v0.5.22 has not),
+  and are not in the hooks record.
 """
 from __future__ import annotations
 
@@ -46,6 +51,7 @@ from ivsg import forward_gate
 from ivsg.rank_log import write_rank_log_record
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.atom_prefill_delayer import ATOMPrefillDecision, ATOMPrefillDelayer
     from sglang.srt.managers.prefill_delayer import PrefillDelayer, _NegotiateOutput
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.scheduler import Scheduler
@@ -58,6 +64,7 @@ _open_steps: dict[int, dict] = {}     # forward_ct → its step row, from launch
 _launching_step: dict | None = None   # the row of the forward inside run_batch, for the runner hooks
 _forward_cts_awaiting_device_time: deque[int] = deque()   # launched, GPU time not reported, oldest first
 _device_timer_reporter_added = False
+_atom_release_reason: str | None = None   # what released the ATOM delayer's hold in the decision being made
 
 
 def batch_contents(batch: ScheduleBatch) -> dict:
@@ -186,6 +193,29 @@ def after_negotiate_prefill(decision: _NegotiateOutput, delayer: PrefillDelayer,
         "reason": decision.output_reason, "prefillable": decision.input_estimation})
 
 
+def after_atom_fire(released: bool, delayer: ATOMPrefillDelayer, reason: str, g_pending: int) -> None:
+    """AFTER ATOMPrefillDelayer._fire (atom_prefill_delayer.py:1000), which _decide calls, inside
+    should_allow_prefill, on every release but the first call's and those with nothing to prefill: keeps its
+    reason for after_atom_should_allow_prefill, the decision itself not carrying one."""
+    global _atom_release_reason
+    _atom_release_reason = reason
+
+
+def after_atom_should_allow_prefill(decision: ATOMPrefillDecision, delayer: ATOMPrefillDelayer, *args,
+                                    **kwargs) -> None:
+    """AFTER ATOMPrefillDelayer.should_allow_prefill (atom_prefill_delayer.py:616), a collective run once per
+    scheduling pass on every rank (ATOMPrefillGatePass, :1268-1303). Writes a delayer_decision record as
+    after_negotiate_prefill does. prefillable counts the ranks with a prefill ready: a rank whose waiting head
+    cannot be admitted is not one, though ATOM's alignment gate does not wait for it."""
+    global _atom_release_reason
+    release_reason, _atom_release_reason = _atom_release_reason, None
+    ready = decision.prefillable_ranks
+    write_rank_log_record("steplog", HOOK_TARGETS, {
+        "record": "delayer_decision", "time_ns": time.monotonic_ns(), "allow": decision.allow,
+        "reason": "delay" if not decision.allow else "" if ready == 0 else release_reason or "first",
+        "prefillable": "none" if ready == 0 else "all" if ready == delayer.dp_size else "mixed"})
+
+
 AROUND_HOOKS = {"sglang.srt.managers.scheduler.Scheduler.run_batch": around_run_batch}
 AFTER_HOOKS = {
     "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.execute":
@@ -197,3 +227,8 @@ AFTER_HOOKS = {
     "sglang.srt.managers.prefill_delayer.PrefillDelayer._negotiate_should_allow_prefill": after_negotiate_prefill,
 }
 HOOK_TARGETS = [*AROUND_HOOKS, *AFTER_HOOKS]
+ATOM_DELAYER_MODULE = "sglang.srt.managers.atom_prefill_delayer"
+ATOM_AFTER_HOOKS = {
+    f"{ATOM_DELAYER_MODULE}.ATOMPrefillDelayer._fire": after_atom_fire,
+    f"{ATOM_DELAYER_MODULE}.ATOMPrefillDelayer.should_allow_prefill": after_atom_should_allow_prefill,
+}

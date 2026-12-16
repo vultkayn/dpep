@@ -109,16 +109,20 @@ campaigns:               # python -m agentic_prefill.e3.run <campaign> [<campaig
     seeds: [0]
     loads: {knee_factors: [0.6, 0.8, 1.0, 1.2], from: pilot}   # λ = factor x pilot.json's knee
   sweep:                 # later (not for the first day): the protocol's parameter sweeps at the knee, one seed: c x each
-    layouts: [S-D4]      # delayer's settings (SGLang's delay bound ~200 / 1,000 / 5,000 ms at ~33 ms a pass; ATOM's
-    batching: [separate, mixed]       # fill target x tick cap)
+    layouts: [S-D4]      # delayer's settings. Both caps bound the same thing, the passes a prefill may be held: SGLang's
+    batching: [separate, mixed]       # at the protocol's ~200 / 1,000 / 5,000 ms, taken at ~33 ms a pass (not measured:
+                                      # summary.txt's ms per held pass tells); ATOM's fill target x tick cap, the cap at
+                                      # 6 and 30, SGLang's, and 200, its default (user, 2026-12-16; the protocol's 20,
+                                      # 200, 400 shares none with SGLang's). max_delay_passes p holds p - 1 passes,
+                                      # ttft_max_ticks t holds t. At t = 6 the stall bound (10 passes) never releases
     alignments:
       none: [{}]
       sglang: [{max_delay_passes: 6}, {max_delay_passes: 30}, {max_delay_passes: 150}]
-      atom: [{target_fill: 0.3, ttft_max_ticks: 20}, {target_fill: 0.3, ttft_max_ticks: 200},
-             {target_fill: 0.3, ttft_max_ticks: 400}, {target_fill: 0.6, ttft_max_ticks: 20},
-             {target_fill: 0.6, ttft_max_ticks: 200}, {target_fill: 0.6, ttft_max_ticks: 400},
-             {target_fill: 0.9, ttft_max_ticks: 20}, {target_fill: 0.9, ttft_max_ticks: 200},
-             {target_fill: 0.9, ttft_max_ticks: 400}]
+      atom: [{target_fill: 0.3, ttft_max_ticks: 6}, {target_fill: 0.3, ttft_max_ticks: 30},
+             {target_fill: 0.3, ttft_max_ticks: 200}, {target_fill: 0.6, ttft_max_ticks: 6},
+             {target_fill: 0.6, ttft_max_ticks: 30}, {target_fill: 0.6, ttft_max_ticks: 200},
+             {target_fill: 0.9, ttft_max_ticks: 6}, {target_fill: 0.9, ttft_max_ticks: 30},
+             {target_fill: 0.9, ttft_max_ticks: 200}]
     chunk_tokens: [64, 512, 4096]
     seeds: [0]
     loads: {knee_factors: [1.0], from: pilot}

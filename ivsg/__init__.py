@@ -25,8 +25,11 @@ def register_hooks() -> None:
     """Entry point of the sglang.srt.plugins group: registers the AROUND hook of ivsg.mock_prefix
     on PrefillAdder.add_one_req (which asks ivsg.admission_gate and ivsg.forward_gate first), the hooks of
     ivsg.steplog and ivsg.pd_log, and the AROUND hook of ivsg.dispatch_log on
-    DataParallelController.total_tokens_scheduler. Each acts only in the processes that call its
+    DataParallelController.total_tokens_scheduler; on a build with the port of ATOM's delayer, ivsg.steplog's hooks
+    on it too (SGLang would log an error for a target it lacks). Each acts only in the processes that call its
     target: the schedulers, or the DP controller."""
+    import importlib.util
+
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     from ivsg import dispatch_log, mock_prefix, pd_log, steplog
@@ -38,3 +41,6 @@ def register_hooks() -> None:
         HookRegistry.register(target, hook, HookType.AROUND)
     for target, hook in [*steplog.AFTER_HOOKS.items(), *pd_log.AFTER_HOOKS.items()]:
         HookRegistry.register(target, hook, HookType.AFTER)
+    if importlib.util.find_spec(steplog.ATOM_DELAYER_MODULE) is not None:
+        for target, hook in steplog.ATOM_AFTER_HOOKS.items():
+            HookRegistry.register(target, hook, HookType.AFTER)

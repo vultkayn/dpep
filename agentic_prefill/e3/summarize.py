@@ -18,6 +18,10 @@ measured_end_ns) (every forward of the window, not a sample), d replicas:
 - the iteration time (rank 0's result to result, consecutive forwards), p50 and p99; the padding share, Σ (padded -
   local tokens) / Σ padded tokens; the CUDA-graph share of rank 0's forwards; the KV peak, max over the window and
   replicas of kv_tokens_in_use / the replica's pool (readback.json).
+The realized delay of the arms with a delayer (metrics.delay_metrics), from replica 0's delayer_decision records, the
+decision being the same on every replica: per hold its passes and ms, the ms per held pass, what released it and how
+often that was the policy's cap, the share of the window held, and per measured turn the time held before its first
+token.
 Goodput Γ per arm and target: metrics.crossing_rate over its λ (attainment pooled over seeds), per GPU. The paired
 bootstrap (metrics.paired_bootstrap): per λ and seed, each arm against analysis.reference_arm (same c), on the strict
 target.
@@ -80,6 +84,26 @@ def step_rows(engine_dir: Path, n_ranks: int) -> dict[int, dict[int, dict]]:
                 row = json.loads(line)
                 by_forward[row["forward_ct"]][rank] = row
     return by_forward
+
+
+def read_decisions(engine_dir: Path) -> list[dict]:
+    """Replica 0's delayer_decision records, in pass order; empty for an engine without a delayer, or one measured before
+    ivsg logged its decisions."""
+    path = engine_dir / "plugin_logs" / "steplog" / "rank0.jsonl"
+    if not path.exists():
+        return []
+    with path.open() as source:
+        return [json.loads(line) for line in source if '"record": "delayer_decision"' in line]
+
+
+def first_chunks_ns(by_forward: dict[int, dict[int, dict]]) -> dict[str, int]:
+    """rid → the launch of the first forward that ran a chunk of it."""
+    first = {}
+    for _, ranks in sorted(by_forward.items()):
+        for row in ranks.values():
+            for chunk in row.get("chunks", []):
+                first.setdefault(chunk["rid"], row["launch_ns"])
+    return first
 
 
 def mechanism(by_forward: dict[int, dict[int, dict]], run: dict, n_ranks: int, work_weight: float | None,
@@ -162,7 +186,7 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
     weights = e1_work_weights(e1_fits or campaign_dir.parent.parent / "e1" / "small" / "fits.csv")
     configured = work_weight if work_weight is not None else analysis.get("work_weight_tokens")
     runs = latest_runs(campaign_dir)
-    rows, turns_by_run, step_cache = [], {}, {}
+    rows, turns_by_run, step_cache, delay_cache = [], {}, {}, {}
     for (engine_name, run_name), record in sorted(runs.items()):
         spec = engines[engine_name]
         turns = read_turns(record["engine_dir"] / "turns" / f"{run_name}.jsonl.gz")
@@ -174,13 +198,23 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
         capacities = json.loads(readback.read_text()).get("kv_capacity_tokens") if readback.exists() else None
         weight = configured if configured is not None else weights.get(spec["batching"])
         mech = mechanism(step_cache[record["engine_dir"]], record, spec["attn_dp_size"], weight, capacities)
+        delay = None
+        if spec["alignment"] != "none":
+            if record["engine_dir"] not in delay_cache:
+                delay_cache[record["engine_dir"]] = (
+                    read_decisions(record["engine_dir"]),
+                    first_chunks_ns(step_cache[record["engine_dir"]]) if spec["alignment"] == "sglang" else None)
+            decisions, first_chunk_ns = delay_cache[record["engine_dir"]]
+            delay = metrics.delay_metrics(decisions, turns, record, first_chunk_ns)
         arm = engine_name[len(spec["layout"]) + 1:]
         rows.append({"engine": engine_name, "arm": arm, "batching": spec["batching"], "alignment": spec["alignment"],
                      "c": spec["chunk_tokens"], "run": run_name, "rate": record["rate"], "seed": record["seed"],
                      "load_factor": record.get("load_factor"), "t_dec_ms": record["t_dec_s"] * 1e3,
                      "sessions": record["sessions"], "spilled": record["spilled_warmup_turns"],
                      "work_weight": weight, **{f"m_{key}": value for key, value in result.items()},
-                     **{f"s_{key}": value for key, value in mech.items()}, "_metrics": result, "_mech": mech})
+                     **{f"s_{key}": value for key, value in mech.items()},
+                     **{f"d_{key}": value for key, value in (delay or {}).items()},
+                     "_metrics": result, "_mech": mech, "_delay": delay})
     csv_rows = [{key: (json.dumps(value) if isinstance(value, (dict, list)) else value)
                  for key, value in row.items() if not key.startswith("_")} for row in rows]
     if csv_rows:
@@ -273,6 +307,25 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
                        f"{format_number(mech['I_work_mean'])}/{format_number(mech['I_work_p99'])} "
                        f"(w0 {format_number(row['work_weight'])}), pad {format_number(mech['padding_share'])}, "
                        f"graph {format_number(mech['graph_share'])}, KV {format_number(mech['kv_peak_share'])}")
+
+    delayed = [row for row in rows if row["_delay"] is not None]
+    if delayed:
+        lines += ["", "REALIZED DELAY (every scheduling pass of the measured window; mean/p50/p75/p99): holds begun in it; "
+                      "passes held; ms held; ms per held pass; share of the window held; % of holds at the policy's cap "
+                      "(SGLang max_delay_passes, ATOM ttft_max_ticks); what released them; per completed turn, ms held "
+                      "between its issue and its first token (SGLang: its first chunk, later ones being never held)"]
+    for row in delayed:
+        delay, head = row["_delay"], f"{row['arm']:<32} {row['rate']:>7.4g} s{row['seed']}: "
+        if not delay["decisions"]:
+            lines.append(head + "no decision logged (measured before ivsg logged this delayer's?)")
+        elif not delay["holds"]:
+            lines.append(head + f"0 holds in {delay['decisions']} passes")
+        else:
+            lines.append(head + f"{delay['holds']} holds, {five_text(delay['hold_passes'])} passes, "
+                                f"{five_text(delay['hold_ms'])} ms, {format_number(delay['ms_per_held_pass'])} ms/pass, "
+                                f"held {delay['held_share'] * 100:.1f}%, cap {delay['cap_share'] * 100:.1f}%, "
+                         + " ".join(f"{reason} {count}" for reason, count in delay["released"].items())
+                         + f"; turns {five_text(delay['turn_held_ms'])} ms")
 
     reference = analysis["reference_arm"]
     comparisons = []

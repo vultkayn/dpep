@@ -2,12 +2,14 @@
 workload's transform and draws; the λ search and Γ; a campaign of two arms against tests/fake_engine.py (2 replicas,
 its prefix cache on): every turn's prompt the previous prompt, its output and new ids, found cached, pinned, the
 reference warm-up the same in both arms, a rerun that starts no engine, and the summary end to end; a pilot whose
-pilot.json a campaign from the pilot then reads; a run that fails its hit check, retried on a fresh engine. CPU only;
+pilot.json a campaign from the pilot then reads; a run that fails its hit check, retried on a fresh engine; the realized
+delay of a delayer's decisions. CPU only;
 needs aiohttp, numpy and yaml; from the repository root:
     python3 -m pytest -q tests/test_agentic_e3.py
 """
 import contextlib
 import copy
+import csv
 import gzip
 import io
 import json
@@ -135,7 +137,12 @@ class E3PlanTest(unittest.TestCase):
         self.assertEqual((small.config["pacing"]["reference_ttft_s"], small.config["pacing"]["reference_tpot_s"]),
                          (0.7, 0.03))
         self.assertIn("32 runs", e3_plan.describe(small))
-        self.assertEqual(len(e3_plan.plan(REAL, "sweep").engines), 3 * 2 * 13)
+        sweep = e3_plan.plan(REAL, "sweep")
+        self.assertEqual(len(sweep.engines), 3 * 2 * 13)
+        # ATOM's tick caps: two of SGLang's pass caps, and ATOM's default.
+        self.assertEqual({spec.arm.split("-", 1)[1] for spec in sweep.engines if spec.alignment != "none"},
+                         {"sglang-p6", "sglang-p30", "sglang-p150",
+                          *(f"atom-f{fill}-t{ticks}" for fill in (0.3, 0.6, 0.9) for ticks in (6, 30, 200))})
 
 
 class E3WorkloadTest(unittest.TestCase):
@@ -197,6 +204,61 @@ class E3MetricsTest(unittest.TestCase):
         result = metrics.paired_bootstrap(turns, turns, target, 0.01, 100, 0)
         self.assertEqual(result["attainment"], (0.0, 0.0, 0.0))
         self.assertEqual(result["ttft_p90_s"][0], 0.0)
+
+
+def decisions(*passes: tuple[float, bool, str]) -> list[dict]:
+    """Step-log delayer_decision records from (ms, allow, reason)."""
+    return [{"record": "delayer_decision", "time_ns": round(ms * 1e6), "allow": allow, "reason": reason,
+             "prefillable": "mixed"} for ms, allow, reason in passes]
+
+
+class E3DelayTest(unittest.TestCase):
+    RUN = {"start_ns": 0, "warmup_end_ns": 100_000_000, "measured_end_ns": 1_100_000_000}   # 0.1 s to 1.1 s
+    HELD = decisions((50, False, "delay"), (90, False, "delay"), (130, True, "wait_success"),    # begun before the window
+                     (200, True, "no_wait"),
+                     (300, False, "delay"), (330, False, "delay"), (360, False, "delay"), (400, True, "wait_timeout"),
+                     (500, False, "delay"), (520, True, ""),                                     # its request went away
+                     (1080, False, "delay"), (1120, False, "delay"), (1180, True, "wait_success"),   # ends after it
+                     (1200, False, "delay"))                                                     # the log's end
+
+    @staticmethod
+    def turn(rid: str, issue_ms: int, ttft_ms: int, **fields) -> dict:
+        return {"rid": rid, "phase": "measured", "status": "completed", "issue_us": issue_ms * 1000,
+                "token_us": [ttft_ms * 1000], "output_tokens": 1, **fields}
+
+    def test_holds(self):
+        holds = metrics.prefill_holds(self.HELD)
+        self.assertEqual([(hold["start_ns"] // 10**6, hold["end_ns"] // 10**6, hold["passes"], hold["reason"])
+                          for hold in holds],
+                         [(50, 130, 2, "wait_success"), (300, 400, 3, "wait_timeout"), (500, 520, 1, ""),
+                          (1080, 1180, 2, "wait_success")])
+        self.assertEqual(metrics.prefill_holds([]), [])
+
+    def test_delay_metrics(self):
+        turns = [self.turn("a", 350, 200),                        # 350-550: 50 of the 2nd hold, 20 of the 3rd
+                 self.turn("b", 150, 100),                        # 150-250: none
+                 self.turn("c", 350, 200, phase="warmup"),
+                 self.turn("d", 350, 200, status="cancelled")]
+        result = metrics.delay_metrics(self.HELD, turns, self.RUN, None)
+        self.assertEqual((result["decisions"], result["holds"], result["released"]),
+                         (9, 3, {"wait_timeout": 1, "none left": 1, "wait_success": 1}))
+        self.assertEqual((result["hold_passes"]["mean"], result["hold_passes"]["p50"]), (2, 2))
+        self.assertAlmostEqual(result["hold_ms"]["mean"], (100 + 20 + 100) / 3)
+        self.assertAlmostEqual(result["ms_per_held_pass"], 220 / 6)
+        self.assertAlmostEqual(result["cap_share"], 1 / 3)
+        self.assertAlmostEqual(result["held_share"], (30 + 100 + 20 + 20) / 1000)   # clipped to the window
+        self.assertAlmostEqual(result["turn_held_ms"]["mean"], 35)
+        # SGLang's delayer holds admissions only: a turn counts holds up to its first chunk; one that logged none is out.
+        sglang = metrics.delay_metrics(self.HELD, turns, self.RUN, {"a": 401_000_000})
+        self.assertAlmostEqual(sglang["turn_held_ms"]["mean"], 50)
+        self.assertEqual({key: value for key, value in sglang.items() if key != "turn_held_ms"},
+                         {key: value for key, value in result.items() if key != "turn_held_ms"})
+
+    def test_without_holds(self):
+        result = metrics.delay_metrics([], [self.turn("a", 350, 200)], self.RUN, None)
+        self.assertEqual((result["decisions"], result["holds"], result["ms_per_held_pass"], result["cap_share"],
+                          result["held_share"], result["released"], result["turn_held_ms"]["mean"]),
+                         (0, 0, None, None, 0, {}, 0))
 
 
 class E3RunTest(unittest.TestCase):
@@ -292,6 +354,23 @@ class E3RunTest(unittest.TestCase):
         self.assertIn("separate-none-c8", text)
         self.assertTrue((campaign_dir / "runs.csv").exists())
         self.assertNotIn("no forwards in the window", text)
+        self.assertRegex(text, r"mixed-atom-f0.9-t200-c8 +12 s0: no decision logged")   # the fake engine has no delayer
+        self.assertNotRegex(text, r"separate-none-c8 +12 s0: no decision logged")
+        # The same with the port's decisions in the step log: held 2 passes of 3, at 5 ms a pass.
+        engine_dir = campaign_dir / "T-D2-mixed-atom-f0.9-t200-c8-1"
+        run = json.loads((engine_dir / "records.jsonl").read_text().splitlines()[-1])
+        first_ms, last_ms = run["warmup_end_ns"] / 1e6, run["measured_end_ns"] / 1e6
+        passes = [(first_ms + 5 * index, index % 3 == 2, "fill" if index % 3 == 2 else "delay")
+                  for index in range(int((last_ms - first_ms) / 5))]
+        with (engine_dir / "plugin_logs" / "steplog" / "rank0.jsonl").open("a") as step_log:
+            step_log.writelines(json.dumps(record) + "\n" for record in decisions(*passes))
+        text = summarize.summarize_campaign(campaign_dir, work_weight=100.0)
+        self.assertRegex(text, r"mixed-atom-f0.9-t200-c8 +12 s0: 5\d holds, 2/2/2/2 passes, 10/10/10/10 ms, 5 ms/pass, "
+                               r"held 6\d\.\d%, cap 0\.0%, fill 5\d; turns ")
+        with (campaign_dir / "runs.csv").open() as source:
+            by_arm = {row["arm"]: row for row in csv.DictReader(source)}
+        self.assertEqual((by_arm["separate-none-c8"]["d_holds"], json.loads(
+            by_arm["mixed-atom-f0.9-t200-c8"]["d_hold_passes"])["p99"]), ("", 2))
 
     def test_a_pilot_then_a_campaign_from_it(self):
         outcome = self.run_campaign("pilot")
