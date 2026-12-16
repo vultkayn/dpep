@@ -311,7 +311,8 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
     delayed = [row for row in rows if row["_delay"] is not None]
     if delayed:
         lines += ["", "REALIZED DELAY (every scheduling pass of the measured window; mean/p50/p75/p99): holds begun in it; "
-                      "passes held; ms held; ms per held pass; share of the window held; % of holds at the policy's cap "
+                      "passes held; ms held; ms per held pass; % of the held passes that were ATOM's decode interval's, "
+                      "which its cap does not count; share of the window held; % of holds at the policy's cap "
                       "(SGLang max_delay_passes, ATOM ttft_max_ticks); what released them; per completed turn, ms held "
                       "between its issue and its first token (SGLang: its first chunk, later ones being never held)"]
     for row in delayed:
@@ -323,6 +324,7 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
         else:
             lines.append(head + f"{delay['holds']} holds, {five_text(delay['hold_passes'])} passes, "
                                 f"{five_text(delay['hold_ms'])} ms, {format_number(delay['ms_per_held_pass'])} ms/pass, "
+                                f"interval {delay['interval_share'] * 100:.1f}%, "
                                 f"held {delay['held_share'] * 100:.1f}%, cap {delay['cap_share'] * 100:.1f}%, "
                          + " ".join(f"{reason} {count}" for reason, count in delay["released"].items())
                          + f"; turns {five_text(delay['turn_held_ms'])} ms")

@@ -27,7 +27,7 @@ def log_line(tp: int, attn_dp: int, message: str) -> str:
 
 
 def delayer_lines(tp_size: int, attn_dp: int, interval: int, desync_tp: int | None = None,
-                  wrong_leader_tp: int | None = None) -> list[str]:
+                  wrong_leader_tp: int | None = None, gate: bool = False, fire_cost: int = 7) -> list[str]:
     """The delayer's "initialized" line and stats lines at totals 200 and 400 on every TP rank, as the port logs
     them; or nothing where it is not built (no attention DP, no decode interval)."""
     if attn_dp <= 1 and interval == 0:
@@ -41,13 +41,14 @@ def delayer_lines(tp_size: int, attn_dp: int, interval: int, desync_tp: int | No
             leader = not leader
         lines.append(log_line(tp, attn_dp, f"ATOMPrefillDelayer initialized: dp_size={dp_size} "
                                            f"dp_rank={tp // ranks_per_dp if dp_size > 1 else 0} is_leader={leader} "
-                                           f"max_num_batched_tokens=16384 target_fill=0.9"))
+                                           f"max_num_batched_tokens=16384 target_fill=0.9 "
+                                           f"cost_gate={gate} admit_policy='interval'"))
     for total in (200, 400):
         for tp in range(tp_size):
             fill = total // 20 + (1 if tp == desync_tp else 0)
             held = total // 10 if interval else 0
             lines.append(log_line(tp, attn_dp, f"[ATOMPrefillDelayer stats] total={total} fire_fill={fill} "
-                                               f"fire_stall=3 fire_vacuous=20 hold_decode_interval={held} "
+                                               f"fire_stall=3 fire_cost={fire_cost if gate else 0} fire_vacuous=20 hold_decode_interval={held} "
                                                f"hold={total // 2} (hold_rate=50.00%)"))
     return lines
 
@@ -119,13 +120,16 @@ def server(argv: list[str]) -> None:
     parser.add_argument("--enable-atom-prefill-delayer", action="store_true")
     parser.add_argument("--atom-prefill-delayer-decode-interval", type=int, default=0)
     parser.add_argument("--atom-prefill-delayer-disable-cost-balance", action="store_true")
+    parser.add_argument("--atom-prefill-delayer-cost-gate", choices=["auto", "on", "off"], default="auto")
     args, _ = parser.parse_known_args(argv)
     if args.enable_atom_prefill_delayer:
         if args.attn_dp_size > 1 and not args.atom_prefill_delayer_disable_cost_balance:
             Handler.balancing = args.attn_dp_size
         desync = os.environ.get("FAKE_P1_DESYNC_TP")
         for line in delayer_lines(args.tp_size, args.attn_dp_size, args.atom_prefill_delayer_decode_interval,
-                                  int(desync) if desync else None):
+                                  int(desync) if desync else None,
+                                  gate=args.atom_prefill_delayer_cost_gate == "on"
+                                  or (args.atom_prefill_delayer_cost_gate == "auto" and bool(Handler.balancing))):
             print(line, flush=True)
     signal.signal(signal.SIGTERM, lambda *_: os.kill(os.getpid(), signal.SIGKILL))
     ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()

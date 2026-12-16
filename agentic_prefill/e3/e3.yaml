@@ -22,16 +22,31 @@ alignments:
     setting_flags: {}
   sglang:                # SGLang's own PrefillDelayer (managers/prefill_delayer.py): holds a prefill until every replica
     flags:               # has one ready, at most max_delay_passes scheduler passes (the protocol's "delay bound ... or the
-      enable_prefill_delayer: true    # matching pass count"; its ms cap applies to the queue trigger only, off here)
+      enable_prefill_delayer: true    # matching pass count"; its max_delay_ms applies to the queue trigger only, off here)
     setting_flags: {max_delay_passes: prefill_delayer_max_delay_passes}
     label: {max_delay_passes: p}
-  atom:                  # the port of ATOM's delayer, phase 1: releases once the pending prefill tokens reach target_fill
-    flags:               # of what the prefillable ranks admit in one step, or after ttft_max_ticks passes (the
-      enable_atom_prefill_delayer: true   # protocol's fill target and tick cap); without phase 2's cost balancing,
-      atom_prefill_delayer_disable_cost_balance: true   # which native.yaml's build turns on by default
+  # ATOM's delayer, ported, its `interval` policy: holds a prefill until every replica has one ready and the pending
+  # tokens reach target_fill of what the prefillable replicas admit in one step, or until ttft_max_ticks held passes (the
+  # protocol's fill target and tick cap). Its other bounds are ATOM's defaults, but for (user, 2026-12-16):
+  # - decode_interval 4: after a forward that only prefilled, 4 decode passes before the next prefill, ATOM's agentic
+  #   recipe (recipes/Agentic-Qwen3.5.md; its default is 0). It never arms under mixed batching;
+  # - max_queue_ms 5000, the same recipe's (off by default): a prefillable replica whose oldest waiting request arrived
+  #   5 s ago releases every replica, once the decode interval is over. Past the knee, with a backlog older than 5 s, it so
+  #   stops holding; SGLang's delayer has no such limit and is left as it is. The recipe's stall and tick caps of 15 (at 32 requests in flight and more) are not taken;
+  # - the cost gate, ATOM's default: while a replica without a prefill cannot get one before the tick cap, releases once
+  #   waiting costs more than it can save. ATOM has it with cost balancing only; `on` has it without, so that atom and
+  #   work_aware differ by the balancing alone. token_weight, its costs' w, is work_aware's (below).
+  atom:
+    flags:
+      enable_atom_prefill_delayer: true
+      atom_prefill_delayer_decode_interval: 4
+      atom_prefill_delayer_max_queue_ms: 5000
+      atom_prefill_delayer_cost_gate: "on"
+      atom_prefill_delayer_balance_token_weight: 5235
+      atom_prefill_delayer_disable_cost_balance: true   # phase 2's, which native.yaml's build turns on by default
     setting_flags: {target_fill: atom_prefill_delayer_target_fill, ttft_max_ticks: atom_prefill_delayer_ttft_max_ticks}
     label: {target_fill: f, ttft_max_ticks: t}
-  # work_aware: phase 2 of the port (native.yaml's build): the same delayer, and ATOM's DP prefill cost balancing: a
+  # work_aware: the same delayer, and ATOM's DP prefill cost balancing (phase 2 of the port): a
   # replica cuts its chunk if it costs more than the common target, the cost of k new tokens after start cached ones
   # being k (w + start + k/2). token_weight: w, the context at which a new token's attention costs as much as its
   # per-token work. 5235 = b/f of the z-grid's measured pre-barrier latency (zgrid/, S-D4, π >= 32K, 42 cells,
@@ -39,7 +54,8 @@ alignments:
   # workload's full chunks, the costliest replica then takes 77.7-78.6 ms before the barrier, against 92.6 uncut. Not
   # E1's γ/δ (15,874 separate; none mixed, γ < 0): E1 times the whole forward, with the MoE after the replicas meet.
   work_aware:
-    flags: {enable_atom_prefill_delayer: true}
+    flags: {enable_atom_prefill_delayer: true, atom_prefill_delayer_decode_interval: 4,
+            atom_prefill_delayer_max_queue_ms: 5000, atom_prefill_delayer_cost_gate: "on"}
     setting_flags:
       target_fill: atom_prefill_delayer_target_fill
       ttft_max_ticks: atom_prefill_delayer_ttft_max_ticks
@@ -74,7 +90,8 @@ campaigns:               # python -m agentic_prefill.e3.run <campaign> [<campaig
     layouts: [S-D4]
     batching: [separate, mixed]
     alignments: {none: [{}], atom: [{target_fill: 0.9, ttft_max_ticks: 200}]}
-    arms: [separate-none, mixed-atom]   # of the crossed arms, these only (batching-alignment, alignment without setting)
+    arms: [mixed-none, separate-atom]   # of the crossed arms, these only (batching-alignment, alignment without
+                                        # setting): both batching modes, and ATOM's as `sweep` runs it
     chunk_tokens: [512]
     seeds: [0]
     loads: {rates: [0.2]}             # λ, sessions/s: light, no eviction expected (checks.min_hit_share)
@@ -123,7 +140,17 @@ campaigns:               # python -m agentic_prefill.e3.run <campaign> [<campaig
              {target_fill: 0.6, ttft_max_ticks: 30}, {target_fill: 0.6, ttft_max_ticks: 200},
              {target_fill: 0.9, ttft_max_ticks: 6}, {target_fill: 0.9, ttft_max_ticks: 30},
              {target_fill: 0.9, ttft_max_ticks: 200}]
+      work_aware: [{target_fill: 0.9, ttft_max_ticks: 6, token_weight: 5235},     # atom's tick caps, each beside the
+                   {target_fill: 0.9, ttft_max_ticks: 30, token_weight: 5235},    # atom engine that differs by the
+                   {target_fill: 0.9, ttft_max_ticks: 200, token_weight: 5235}]   # balancing alone; fill 0.9 only
     chunk_tokens: [64, 512, 4096]
+    exclude:             # engines left out of the cross product (user, 2026-12-16):
+      # each delayer runs under its own system's default batching, separate for both (SGLang's enable_mixed_chunk and
+      # ATOM's enable_mixed_prefill_decode are off); mixed-none stays, the Sarathi-like baseline;
+      - {batching: [mixed], alignment: [sglang, atom, work_aware]}
+      # at c = 64 ATOM's fill target hardly matters: 86% of the workload's turns reach 0.9 c alone (59% at 512, 24% at
+      # 4,096), so only 0.9 is run.
+      - {chunk_tokens: [64], alignment: [atom], target_fill: [0.3, 0.6]}
     seeds: [0]
     loads: {knee_factors: [1.0], from: pilot}
 

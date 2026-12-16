@@ -33,8 +33,8 @@ Log: <IVSG_LOG_DIR>/steplog/rank<attention-DP rank>.jsonl (ivsg.rank_log), recor
 - delayer_decision: time_ns, allow, reason (SGLang's output_reason; "" when no rank had a prefill
   ready), prefillable ("all", "mixed" or "none" of the ranks had a prefill ready). One per scheduling pass
   with SGLang's PrefillDelayer, or with the port of ATOM's (ATOM_AFTER_HOOKS; line numbers of
-  native.yaml's build), whose reasons are "delay" for a held pass as SGLang's, and for a release what
-  released it: fill, stall, cost, ttft (the tick cap), kv, partial, nodecode, queue_ms, or first (its first
+  native.yaml's build), whose reasons are "delay" for a held pass as SGLang's, "interval" for one held to protect
+  decode after a prefill-only forward (its decode interval), and for a release what released it: fill, stall, cost, ttft (the tick cap), kv, partial, nodecode, queue_ms, or first (its first
   call always releases). ATOM_AFTER_HOOKS are registered only on a build that has the port (v0.5.22 has not),
   and are not in the hooks record.
 """
@@ -65,6 +65,7 @@ _launching_step: dict | None = None   # the row of the forward inside run_batch,
 _forward_cts_awaiting_device_time: deque[int] = deque()   # launched, GPU time not reported, oldest first
 _device_timer_reporter_added = False
 _atom_release_reason: str | None = None   # what released the ATOM delayer's hold in the decision being made
+_atom_interval_holds = 0                  # the passes the ATOM delayer's decode interval had held at its last decision
 
 
 def batch_contents(batch: ScheduleBatch) -> dict:
@@ -206,13 +207,16 @@ def after_atom_should_allow_prefill(decision: ATOMPrefillDecision, delayer: ATOM
     """AFTER ATOMPrefillDelayer.should_allow_prefill (atom_prefill_delayer.py:616), a collective run once per
     scheduling pass on every rank (ATOMPrefillGatePass, :1268-1303). Writes a delayer_decision record as
     after_negotiate_prefill does. prefillable counts the ranks with a prefill ready: a rank whose waiting head
-    cannot be admitted is not one, though ATOM's alignment gate does not wait for it."""
-    global _atom_release_reason
+    cannot be admitted is not one, though ATOM's alignment gate does not wait for it. A pass its decode interval held
+    is told by the delayer's counter of them (_stat_hold_decode_interval, :857)."""
+    global _atom_release_reason, _atom_interval_holds
     release_reason, _atom_release_reason = _atom_release_reason, None
+    interval_holds, _atom_interval_holds = _atom_interval_holds, delayer._stat_hold_decode_interval
+    held_reason = "interval" if _atom_interval_holds > interval_holds else "delay"
     ready = decision.prefillable_ranks
     write_rank_log_record("steplog", HOOK_TARGETS, {
         "record": "delayer_decision", "time_ns": time.monotonic_ns(), "allow": decision.allow,
-        "reason": "delay" if not decision.allow else "" if ready == 0 else release_reason or "first",
+        "reason": held_reason if not decision.allow else "" if ready == 0 else release_reason or "first",
         "prefillable": "none" if ready == 0 else "all" if ready == delayer.dp_size else "mixed"})
 
 

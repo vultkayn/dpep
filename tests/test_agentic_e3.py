@@ -106,14 +106,18 @@ class E3PlanTest(unittest.TestCase):
     def test_the_campaigns(self):
         smoke = e3_plan.plan(REAL, "smoke")
         self.assertEqual([spec.name for spec in smoke.engines],
-                         ["S-D4-separate-none-c512", "S-D4-mixed-atom-f0.9-t200-c512"])
-        atom = smoke.engines[1]
-        self.assertEqual(atom.load_flags(), {"chunked_prefill_size": 2048, "enable_mixed_chunk": True,
+                         ["S-D4-separate-atom-f0.9-t200-c512", "S-D4-mixed-none-c512"])
+        atom = smoke.engines[0]
+        self.assertEqual(atom.load_flags(), {"chunked_prefill_size": 2048, "enable_mixed_chunk": False,
                                              "enable_atom_prefill_delayer": True,
+                                             "atom_prefill_delayer_decode_interval": 4,
+                                             "atom_prefill_delayer_max_queue_ms": 5000,
+                                             "atom_prefill_delayer_cost_gate": "on",
+                                             "atom_prefill_delayer_balance_token_weight": 5235,
                                              "atom_prefill_delayer_disable_cost_balance": True,
                                              "atom_prefill_delayer_target_fill": 0.9,
                                              "atom_prefill_delayer_ttft_max_ticks": 200})
-        self.assertEqual(atom.arm, "mixed-atom-f0.9-t200")
+        self.assertEqual(atom.arm, "separate-atom-f0.9-t200")
         pilot = e3_plan.plan(REAL, "pilot")
         self.assertTrue(pilot.is_search)
         self.assertEqual([spec.name for spec in pilot.engines], ["S-D4-separate-none-c512", "S-D4-mixed-none-c512"])
@@ -121,7 +125,9 @@ class E3PlanTest(unittest.TestCase):
         self.assertEqual([spec.arm for spec in small.engines],
                          [f"{batching}-{alignment}" for batching in ("separate", "mixed")
                           for alignment in ("none", "sglang-p30", "atom-f0.9-t200", "workaware-f0.9-t200-w5235")])
-        work_aware = {"enable_atom_prefill_delayer": True, "atom_prefill_delayer_target_fill": 0.9,
+        work_aware = {"enable_atom_prefill_delayer": True, "atom_prefill_delayer_decode_interval": 4,
+                      "atom_prefill_delayer_max_queue_ms": 5000,
+                      "atom_prefill_delayer_cost_gate": "on", "atom_prefill_delayer_target_fill": 0.9,
                       "atom_prefill_delayer_ttft_max_ticks": 200, "atom_prefill_delayer_balance_token_weight": 5235}
         self.assertEqual(small.engines[7].load_flags(), {"chunked_prefill_size": 2048, "enable_mixed_chunk": True,
                                                          **work_aware})
@@ -138,11 +144,30 @@ class E3PlanTest(unittest.TestCase):
                          (0.7, 0.03))
         self.assertIn("32 runs", e3_plan.describe(small))
         sweep = e3_plan.plan(REAL, "sweep")
-        self.assertEqual(len(sweep.engines), 3 * 2 * 13)
+        # A delayer under its system's default batching only (separate); at c = 64, ATOM's fill 0.9 only.
+        self.assertEqual(len(sweep.engines), 11 + 17 + 17)
+        self.assertEqual({spec.alignment for spec in sweep.engines if spec.batching == "mixed"}, {"none"})
+        self.assertEqual([spec.arm for spec in sweep.engines if spec.chunk_tokens == 64],
+                         ["separate-none", "separate-sglang-p6", "separate-sglang-p30", "separate-sglang-p150",
+                          "separate-atom-f0.9-t6", "separate-atom-f0.9-t30", "separate-atom-f0.9-t200",
+                          "separate-workaware-f0.9-t6-w5235", "separate-workaware-f0.9-t30-w5235",
+                          "separate-workaware-f0.9-t200-w5235", "mixed-none"])
+        # Each work-aware engine has its atom engine, the same flags but for the balancing.
+        flags = {spec.name: spec.load_flags() for spec in sweep.engines}
+        work_aware = [name for name in flags if "workaware" in name]
+        self.assertEqual(len(work_aware), 9)
+        for name in work_aware:
+            atom_name = name.replace("workaware", "atom").replace("-w5235", "")
+            self.assertEqual(flags[atom_name], {**flags[name], "atom_prefill_delayer_disable_cost_balance": True})
+        typo = copy.deepcopy(REAL)
+        typo["campaigns"]["sweep"]["exclude"][1]["target_fill"] = [0.5]
+        with self.assertRaisesRegex(AssertionError, "excludes no engine"):
+            e3_plan.plan(typo, "sweep")
         # ATOM's tick caps: two of SGLang's pass caps, and ATOM's default.
         self.assertEqual({spec.arm.split("-", 1)[1] for spec in sweep.engines if spec.alignment != "none"},
                          {"sglang-p6", "sglang-p30", "sglang-p150",
-                          *(f"atom-f{fill}-t{ticks}" for fill in (0.3, 0.6, 0.9) for ticks in (6, 30, 200))})
+                          *(f"atom-f{fill}-t{ticks}" for fill in (0.3, 0.6, 0.9) for ticks in (6, 30, 200)),
+                          *(f"workaware-f0.9-t{ticks}-w5235" for ticks in (6, 30, 200))})
 
 
 class E3WorkloadTest(unittest.TestCase):
@@ -214,9 +239,9 @@ def decisions(*passes: tuple[float, bool, str]) -> list[dict]:
 
 class E3DelayTest(unittest.TestCase):
     RUN = {"start_ns": 0, "warmup_end_ns": 100_000_000, "measured_end_ns": 1_100_000_000}   # 0.1 s to 1.1 s
-    HELD = decisions((50, False, "delay"), (90, False, "delay"), (130, True, "wait_success"),    # begun before the window
+    HELD = decisions((50, False, "interval"), (90, False, "delay"), (130, True, "wait_success"),    # begun before the window
                      (200, True, "no_wait"),
-                     (300, False, "delay"), (330, False, "delay"), (360, False, "delay"), (400, True, "wait_timeout"),
+                     (300, False, "interval"), (330, False, "delay"), (360, False, "delay"), (400, True, "wait_timeout"),
                      (500, False, "delay"), (520, True, ""),                                     # its request went away
                      (1080, False, "delay"), (1120, False, "delay"), (1180, True, "wait_success"),   # ends after it
                      (1200, False, "delay"))                                                     # the log's end
@@ -228,10 +253,10 @@ class E3DelayTest(unittest.TestCase):
 
     def test_holds(self):
         holds = metrics.prefill_holds(self.HELD)
-        self.assertEqual([(hold["start_ns"] // 10**6, hold["end_ns"] // 10**6, hold["passes"], hold["reason"])
-                          for hold in holds],
-                         [(50, 130, 2, "wait_success"), (300, 400, 3, "wait_timeout"), (500, 520, 1, ""),
-                          (1080, 1180, 2, "wait_success")])
+        self.assertEqual([(hold["start_ns"] // 10**6, hold["end_ns"] // 10**6, hold["passes"], hold["interval_passes"],
+                           hold["reason"]) for hold in holds],
+                         [(50, 130, 2, 1, "wait_success"), (300, 400, 3, 1, "wait_timeout"), (500, 520, 1, 0, ""),
+                          (1080, 1180, 2, 0, "wait_success")])
         self.assertEqual(metrics.prefill_holds([]), [])
 
     def test_delay_metrics(self):
@@ -246,6 +271,7 @@ class E3DelayTest(unittest.TestCase):
         self.assertAlmostEqual(result["hold_ms"]["mean"], (100 + 20 + 100) / 3)
         self.assertAlmostEqual(result["ms_per_held_pass"], 220 / 6)
         self.assertAlmostEqual(result["cap_share"], 1 / 3)
+        self.assertAlmostEqual(result["interval_share"], 1 / 6)
         self.assertAlmostEqual(result["held_share"], (30 + 100 + 20 + 20) / 1000)   # clipped to the window
         self.assertAlmostEqual(result["turn_held_ms"]["mean"], 35)
         # SGLang's delayer holds admissions only: a turn counts holds up to its first chunk; one that logged none is out.
@@ -365,7 +391,7 @@ class E3RunTest(unittest.TestCase):
         with (engine_dir / "plugin_logs" / "steplog" / "rank0.jsonl").open("a") as step_log:
             step_log.writelines(json.dumps(record) + "\n" for record in decisions(*passes))
         text = summarize.summarize_campaign(campaign_dir, work_weight=100.0)
-        self.assertRegex(text, r"mixed-atom-f0.9-t200-c8 +12 s0: 5\d holds, 2/2/2/2 passes, 10/10/10/10 ms, 5 ms/pass, "
+        self.assertRegex(text, r"mixed-atom-f0.9-t200-c8 +12 s0: 5\d holds, 2/2/2/2 passes, 10/10/10/10 ms, 5 ms/pass, interval 0\.0%, "
                                r"held 6\d\.\d%, cap 0\.0%, fill 5\d; turns ")
         with (campaign_dir / "runs.csv").open() as source:
             by_arm = {row["arm"]: row for row in csv.DictReader(source)}

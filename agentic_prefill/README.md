@@ -43,10 +43,10 @@ left out unless `--with-traces`).
 
 Docker is not needed: the driver starts SGLang as `<its own python> -m sglang.launch_server`, so any Python holding
 SGLang and the `ivsg` plugins runs E2. `native/` runs the steps above on the host, as its user, with the user's
-SGLang in place of the image: branch `atom-prefill-delayer-phase2` (upstream main 352956dc34 of 2026-11-30, and two
-commits, Python only: `--enable-atom-prefill-delayer`, a port of ATOM's PrefillDelayer, and its DP prefill cost
-balancing, on by default with that flag), pinned by its commit in `native/native.yaml` (until 2026-12-16 the first
-commit alone, f434170b93, branch `atom-prefill-delayer`). SGLang is installed from a wheel of that commit into a uv
+SGLang in place of the image: branch `atom-prefill-delayer-cost-gate` (upstream main 352956dc34 of 2026-11-30, and three
+commits, Python only: `--enable-atom-prefill-delayer`, a port of ATOM's PrefillDelayer; its DP prefill cost balancing,
+on by default with that flag; its cost gate, by default on with the balancing), pinned by its commit in
+`native/native.yaml` (before, until 2026-12-16: f434170b93, the first commit, then 3153ef0dfb, the first two). SGLang is installed from a wheel of that commit into a uv
 virtual environment of Python 3.12 (the image's); every dependency is a prebuilt wheel from PyPI. No published wheel holds the port (the newest
 release is v0.5.22, and SGLang publishes no wheel per commit), so step 1 builds the wheel once from a checkout of
 the branch (`IV_SGLANG_SRC`, default `~/sglang-atom-prefill-delayer`), or takes one built elsewhere. The wheel
@@ -101,13 +101,13 @@ git -C ~/sglang-atom-prefill-delayer fetch ~/atom.bundle atom-prefill-delayer:at
 git -C ~/sglang-atom-prefill-delayer checkout atom-prefill-delayer
 ```
 
-A node whose checkout is at the pin before (f434170b93) needs the second commit and a new wheel (~10-20 min,
+A node whose checkout is at an earlier pin (f434170b93, 3153ef0dfb) needs the new commits and a new wheel (~10-20 min,
 estimate). Installing it replaces SGLang in the one venv every experiment uses: not while a driver runs. A checkout of
-this repository still pinned to f434170b93 then refuses to start its engines.
+this repository still pinned to the earlier one then refuses to start its engines.
 
 ```
-git -C ~/sglang-atom-prefill-delayer fetch https://github.com/<you>/<fork>.git atom-prefill-delayer-phase2
-git -C ~/sglang-atom-prefill-delayer checkout 3153ef0dfb98d697d210004b25f11a7240c0ba06
+git -C ~/sglang-atom-prefill-delayer fetch https://github.com/<you>/<fork>.git atom-prefill-delayer-cost-gate
+git -C ~/sglang-atom-prefill-delayer checkout 83c3d061193d021e2c95ddce76496935424fe906
 bash agentic_prefill/native/01_install_sglang.sh
 ```
 
@@ -167,22 +167,24 @@ Type back `$IV_DATA/native/results/p1_check/summary.txt`, from `P1 CHECK` to `VE
 
 ### Phase 2 check: DP prefill cost balancing
 
-Before E3 runs its work-aware arm, `native/p2_check.sh` checks phase 2 on S-D4, 512 tokens per replica, with phase 1's
-driver and clients: ATOM's delayer with balancing off, then on at token weight w = 5235 (the z-grid's fit:
-`e3/e3.yaml`, `work_aware`), under separate and mixed batching. One more client, `agentic_prefill/p2_skew.py`, makes the
+Before E3 runs its ATOM arms, `native/p2_check.sh` checks phase 2 on S-D4, 512 tokens per replica, with phase 1's
+driver and clients: ATOM's delayer with balancing off, then on (and the cost gate with it) at token weight w = 5235 (the
+z-grid's fit: `e3/e3.yaml`, `work_aware`), under separate and mixed batching; then E3's `atom` arm (a decode interval
+of 4, the 5 s queue limit, the cost gate without balancing). One more client, `agentic_prefill/p2_skew.py`, makes the
 replicas prefill the same 4K new tokens after 2K, 16K, 32K and 64K cached ones. Beside phase 1's checks:
 - no balancing line where it is off, one on every TP rank where it is on;
 - the same cost target on every rank at the same step, the same counters on a replica's TP ranks;
 - the 64K replica above the target under the skewed client: its chunks are cut;
 - the skewed contexts found cached;
+- the cost gate on where the arm has it, and a warning if it released nothing;
 - accuracy against balancing off.
 
 It also prints the skewed client's TTFT and ITL per replica, balancing off against on: the effect to expect, not a
-check. ~70 min (estimate).
+check. ~90 min (estimate). It refuses to resume beside another build's finished arms: move its results away first.
 
 | Command | What it does |
 |---|---|
-| `bash agentic_prefill/native/p2_check.sh run` | the four arms, detached; the same command resumes (finished arms skipped) |
+| `bash agentic_prefill/native/p2_check.sh run` | the five arms, detached; the same command resumes (finished arms skipped) |
 | `bash agentic_prefill/native/p2_check.sh stop`, `summary`, `commands` | as `p1_check.sh`'s |
 
 Type back `$IV_DATA/native/results/p2_check/summary.txt`, from `P2 CHECK` to `VERDICT`.
@@ -463,11 +465,11 @@ meeting the strict target crosses 0.95, per GPU.
 
 | Campaign | What | Size (estimates) |
 |---|---|---|
-| `smoke` | separate-none and mixed-atom, c = 512, one short run each (λ 0.2, 30 s + 60 s); fails a run if < 90% of later turns find their context cached | 2 engines, ~15 min |
+| `smoke` | separate-atom and mixed-none, c = 512, one short run each (λ 0.2, 30 s + 60 s); fails a run if < 90% of later turns find their context cached | 2 engines, ~15 min |
 | `pilot` | separate-none and mixed-none, c = 512: λ doubled from 0.2/s until attainment (strict) drops below 0.95, then 2 bisections (1 + 2 min runs). Writes `pilot.json`: the knee (the lower engine's), T_dec, the reference TTFT and TPOT | 2 engines, ~1 h |
 | `smoke_work_aware` | smoke's short runs on separate- and mixed-workaware, after `native/p2_check.sh`, before `small` | 2 engines, ~15 min |
 | `small` | 8 arms (2 batchings × none, sglang-p30, atom-f0.9-t200, workaware-f0.9-t200-w5235), c = 512, λ = 0.6, 0.8, 1.0, 1.2 × the knee, seed 0; S_gap from the pilot's T_dec | 8 engines, 32 runs, ~5.6 h |
-| `sweep` | later: c ∈ {64, 512, 4096} × the delayers' sweeps (SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 6/30/200) at the knee; needs `pilot`, not `small` | 78 engines, ~19 h |
+| `sweep` | later: c ∈ {64, 512, 4096} × (separate-none, mixed-none, and under separate batching the delayers' sweeps: SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 6/30/200, fill 0.9 only at c = 64; work-aware fill 0.9 × ticks 6/30/200) at the knee; needs `pilot`, not `small` | 45 engines, ~11 h |
 
 | Command | What it does |
 |---|---|
@@ -492,7 +494,8 @@ scripts refuse while E3 runs, too). Type back the whole `summary.txt`
   - I_tok and I_work, H3's imbalance, w0 = the work-aware arm's token weight (`analysis.work_weight_tokens`);
   - padding share, CUDA-graph share, iteration p50/p99, the KV peak;
 - REALIZED DELAY, per arm with a delayer, from its decision at every scheduling pass of the window: the holds, their
-  passes and ms, the ms per held pass, the share of the window held, what released them and how many reached the
+  passes and ms, the ms per held pass, the share of the held passes that ATOM's decode interval held, the share of the
+  window held, what released them and how many reached the
   policy's cap, and per turn the ms held before its first token. An engine measured before the step log had ATOM's
   decisions shows "no decision logged";
 - PAIRED BOOTSTRAP: each arm against separate-none (Δ attainment, TTFT p90, TBT p99 with 95% intervals);
@@ -510,12 +513,33 @@ engine's cache hit, every token's time), the protocol's replay log, so a run can
   mixed replica with 64 decodes or more has no room for a chunk.
 - **Routing**: sessions pinned round robin, since SGLang's DP controller is not cache-aware.
 - **Knee**: the lower of the two unaligned engines', so that 1.2× the knee loads both.
+- **ATOM's queue limit** (user, 2026-12-16): 5 s, its agentic recipe's (`max_queue_ms`, off by default): a replica with
+  a prefill to admit and a request that arrived 5 s ago releases every replica. An age, not a hold's length: with a
+  backlog older than 5 s ATOM's arms no longer coalesce (REALIZED DELAY's `queue_ms` releases). SGLang's delayer has no
+  such limit (its `max_delay_ms` is its queue trigger's, off here) and stays as SGLang ships it: past the knee it still
+  holds up to its pass cap.
+- **ATOM's arms** (user, 2026-12-16): its `interval` policy with a decode interval of 4, its agentic recipe's
+  (`recipes/Agentic-Qwen3.5.md`; its default is 0), and the cost gate, on by default in ATOM; the rest at its
+  defaults. ATOM runs the gate with cost balancing only; here `atom` has it without (`--atom-prefill-delayer-cost-gate
+  on`), so that `atom` and `work_aware` differ by the balancing alone, at each tick cap of `sweep` (6, 30, 200) and in
+  `small` (200). The interval protects decode after every chunk
+  that ran without decodes: with B chunks, a turn waits 4 (B - 1) more passes for its first token. At c = 64 a turn of
+  P = 4,000 takes 63 chunks and 248 protected passes, which alone outlast its strict TTFT target (3 s) once a decode
+  pass takes over 12 ms; at 15 ms that holds for 31% of the workload's turns, at 20 ms for 40%. At c = 512 (28 passes) and
+  4,096 (none) it holds for no turn up to 33 ms.
+- **Batching under a delayer** (`sweep`'s `exclude`; user, 2026-12-16): each delayer under its own system's default,
+  separate for both (SGLang's `enable_mixed_chunk`, ATOM's `enable_mixed_prefill_decode`: off). `small` keeps the
+  protocol's factorial, both modes under every alignment; the decode interval never arms in its mixed arms.
 - **The delayers' caps** (`sweep`; user, 2026-12-16): SGLang's `max_delay_passes` and ATOM's `ttft_max_ticks` bound the
   same thing, the scheduler passes a prefill may be held. SGLang's 6/30/150 are the protocol's 200/1,000/5,000 ms at an
   assumed 33 ms a pass; ATOM's are 6 and 30, matched to SGLang's, and 200, its default, in place of the protocol's
   20/200/400. ATOM also releases on fill, on 10 passes without new work, on a chunked prefill held 100 passes and at 90%
-  KV, so its cap is reached less often: compare the arms by their REALIZED DELAY, not their caps. `small` compares each
+  KV, so its cap is reached less often, and its cap does not count the decode interval's passes: compare the arms by their
+  REALIZED DELAY, not their caps. `small` compares each
   delayer at its default, 30 passes against 200.
+- **ATOM's fill target at c = 64** (`sweep`'s `exclude`; user, 2026-12-16): 0.9 only. 86% of the workload's turns have
+  P ≥ 0.9 c there, so a replica with any prefill nearly always fills its chunk and 0.3 and 0.6 would repeat 0.9's runs
+  (P ≥ 0.9 c for 59% of turns at c = 512, 24% at 4,096).
 - **Context cap**: 100K (user, 2026-12-16), past the protocol's 32K-64K regime. It was 64K before: results from
   before the change are another workload, and a campaign resumes by engine and run name only, so move its old results
   directory away first. E1 measured up to K = 64K: past it, its fit extrapolates. The z-grid, whose fit gives w0
@@ -528,7 +552,7 @@ engine's cache hit, every token's time), the protocol's replay log, so a run can
 ### Not done yet
 
 - The GPU check of the work-aware arm's build (`native/p2_check.sh`, above).
-- ATOM's adaptive policy (phase 3) and its decode interval.
+- ATOM's adaptive policy (phase 3): the protocol sweeps `interval` and `adaptive`.
 - Three seeds per load.
 - The S-IND control.
 - The large models.

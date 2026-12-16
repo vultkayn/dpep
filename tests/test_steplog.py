@@ -271,7 +271,7 @@ class StepLogTest(unittest.TestCase):
                                   "prefillable": "mixed"})
 
     def test_atom_delayer_decisions(self):
-        delayer = SimpleNamespace(dp_size=4)
+        delayer = SimpleNamespace(dp_size=4, _stat_hold_decode_interval=0)
 
         def decide(allow: bool, ready: int, fired: str | None = None) -> None:
             if fired is not None:                              # _decide calls _fire inside should_allow_prefill
@@ -285,11 +285,15 @@ class StepLogTest(unittest.TestCase):
         decide(False, 1)                 # the fill release does not leak into the next decisions
         decide(True, 0)
         decide(True, 3, fired="ttft")
+        delayer._stat_hold_decode_interval += 1                # a pass held by the decode interval, then one that is not
+        decide(False, 2)
+        decide(False, 2)
         self.assertEqual([(record["record"], record["allow"], record["reason"], record["prefillable"])
                           for record in self.records()],
                          [("delayer_decision", True, "first", "mixed"), ("delayer_decision", False, "delay", "mixed"),
                           ("delayer_decision", True, "fill", "all"), ("delayer_decision", False, "delay", "mixed"),
-                          ("delayer_decision", True, "", "none"), ("delayer_decision", True, "ttft", "mixed")])
+                          ("delayer_decision", True, "", "none"), ("delayer_decision", True, "ttft", "mixed"),
+                          ("delayer_decision", False, "interval", "mixed"), ("delayer_decision", False, "delay", "mixed")])
 
 
 @unittest.skipUnless(importlib.util.find_spec("sglang"), "SGLang does not import here; runs on the pod")

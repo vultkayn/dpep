@@ -11,12 +11,15 @@
 #   d4-sep-atom-i4    ... ATOM's, --atom-prefill-delayer-decode-interval 4
 #   tp8-sep-atom-i4   TP 8 without attention DP, separate, ATOM's with interval 4: the delayer as a TP broadcast
 # These ATOM arms run without phase 2's DP prefill cost balancing (--atom-prefill-delayer-disable-cost-balance: the
-# pinned build has it, on by default); d4-<mixed|sep>-atom-w<N> balances with token weight N (p2_check.sh's arms, which
-# runs this script with ATOM_CHECK=p2).
+# pinned build has it, on by default), and so without the cost gate (ATOM's default, --atom-prefill-delayer-cost-gate
+# auto: on with balancing). d4-<mixed|sep>-atom-w<N> balances with token weight N; -g<N> runs the gate alone, its costs
+# at token weight N (p2_check.sh's arms, which runs this script with ATOM_CHECK=p2).
 # S-D4 has attention TP 2, so each DP rank's second TP rank is no leader and adds zeros to the delayer's all-reduce:
 # the port's deviation from ATOM, which attention TP 1 leaves untested. The decode interval arms only after a forward
 # that decoded nothing, which mixed batching seldom runs: its arms use separate batching. 4 passes is arbitrary: the
-# check is that it holds decode passes, not its tuning. Any <d4|tp8>-<mixed|sep>-<none|sglang|atom|atom-i<N>> is an arm.
+# check is that it holds decode passes, not its tuning. Any <d4|tp8>-<mixed|sep>-<none|sglang|atom|atom-i<N>> is an arm,
+# ATOM's with -q<ms> after it a limit on the oldest waiting request's age (atom[-i<N>]-q<ms>), and on d4
+# atom[-i<N>][-q<ms>]-<w|g><N>.
 # Each engine runs, with sglang.benchmark.serving (random-ids, 1K-8K prompt tokens, 64-512 output tokens, the same
 # requests in every arm, the cache flushed before each):
 #   c2     2 requests in flight, fewer than the 4 replicas: ranks without work beside ranks prefilling (32 requests)
@@ -52,7 +55,8 @@ URL=http://127.0.0.1:$PORT
 DEFAULT_ARMS=(d4-mixed-none d4-mixed-sglang d4-mixed-atom d4-sep-none d4-sep-atom-i4 tp8-sep-atom-i4)
 TOKEN_WEIGHT=5235                                  # p2's: e3.yaml's work_aware token_weight (its comment: the fit)
 [ "$CHECK" = p1 ] || DEFAULT_ARMS=(d4-sep-atom "d4-sep-atom-w$TOKEN_WEIGHT"
-                                    d4-mixed-atom "d4-mixed-atom-w$TOKEN_WEIGHT")
+                                    d4-mixed-atom "d4-mixed-atom-w$TOKEN_WEIGHT"
+                                    "d4-sep-atom-i4-q5000-g$TOKEN_WEIGHT")
 LOG_EVERY=200                                      # SGLANG_ATOM_PREFILL_DELAYER_LOG_EVERY: stats every 200 decisions
 READY_IDLE_TIMEOUT_S=${P1_READY_IDLE_TIMEOUT_S:-300}  # a start fails once server.log has not grown for this long
                                                     # (user, 2026-12-09): a server stuck before ready
@@ -81,7 +85,7 @@ EXPERIMENT_PROCESS='^[^ ]*python[0-9.]* -m agentic_prefill[.](e1|e1b|e2|e3|e4|zg
 
 # arm_spec <arm>: sets FLAGS (its launch_server flags after COMMON) and arm.env's values; fails on an unknown arm.
 arm_spec() {
-    local layout batching delayer
+    local layout batching delayer option
     IFS=- read -r layout batching delayer <<< "$1"
     FLAGS=()
     case $layout in
@@ -96,19 +100,24 @@ arm_spec() {
     esac
     INTERVAL=0
     BALANCE=off
+    GATE=off
     case $delayer in
         none) ;;
         sglang) FLAGS+=(--enable-prefill-delayer) ;;
-        atom) FLAGS+=(--enable-atom-prefill-delayer --atom-prefill-delayer-disable-cost-balance) ;;
-        atom-w[0-9]*)
-            BALANCE=${delayer#atom-w}
-            [[ $BALANCE =~ ^[0-9]+$ ]] && [ "$layout" = d4 ] || return 1   # it balances attention-DP ranks
-            FLAGS+=(--enable-atom-prefill-delayer --atom-prefill-delayer-balance-token-weight "$BALANCE") ;;
-        atom-i[1-9]*)
-            INTERVAL=${delayer#atom-i}
-            [[ $INTERVAL =~ ^[0-9]+$ ]] || return 1
-            FLAGS+=(--enable-atom-prefill-delayer --atom-prefill-delayer-disable-cost-balance
-                    --atom-prefill-delayer-decode-interval "$INTERVAL") ;;
+        atom | atom-*)
+            [[ $delayer =~ ^atom(-i([1-9][0-9]*))?(-q([1-9][0-9]*))?(-([wg])([0-9]+))?$ ]] || return 1
+            INTERVAL=${BASH_REMATCH[2]:-0}
+            option=${BASH_REMATCH[6]}
+            [ -z "$option" ] || [ "$layout" = d4 ] || return 1   # both weigh attention-DP ranks against each other
+            FLAGS+=(--enable-atom-prefill-delayer)
+            case $option in
+                w) BALANCE=${BASH_REMATCH[7]}; GATE=on ;;
+                g) GATE=on; FLAGS+=(--atom-prefill-delayer-disable-cost-balance --atom-prefill-delayer-cost-gate on) ;;
+                *) FLAGS+=(--atom-prefill-delayer-disable-cost-balance) ;;
+            esac
+            [ -z "$option" ] || FLAGS+=(--atom-prefill-delayer-balance-token-weight "${BASH_REMATCH[7]}")
+            [ -z "${BASH_REMATCH[4]}" ] || FLAGS+=(--atom-prefill-delayer-max-queue-ms "${BASH_REMATCH[4]}")
+            [ "$INTERVAL" = 0 ] || FLAGS+=(--atom-prefill-delayer-decode-interval "$INTERVAL") ;;
         *) return 1 ;;
     esac
     BATCHING=$batching
@@ -254,12 +263,13 @@ run_arm() {
     rm -rf -- "${OUT:?}/${arm:?}"   # unfinished: rerun whole (the clients append to their outputs)
     mkdir -p "$dir"
     printf '%s\n' "ARM=$arm" "LAYOUT=$LAYOUT" "TP_SIZE=8" "ATTN_DP_SIZE=$ATTN_DP" "BATCHING=$BATCHING" \
-        "DELAYER=$DELAYER" "DECODE_INTERVAL=$INTERVAL" "BALANCE=$BALANCE" "CHECK=$CHECK" "LOG_EVERY=$LOG_EVERY" \
+        "DELAYER=$DELAYER" "DECODE_INTERVAL=$INTERVAL" "BALANCE=$BALANCE" "GATE=$GATE" "CHECK=$CHECK" "LOG_EVERY=$LOG_EVERY" \
         "GSM8K_QUESTIONS=$GSM8K_QUESTIONS" \
         > "$dir/arm.env"
     what="$LAYOUT, $BATCHING batching, delayer $DELAYER"
     [ "$INTERVAL" = 0 ] || what+=", decode interval $INTERVAL"
     [ "$BALANCE" = off ] || what+=", cost balancing w $BALANCE"
+    [ "$GATE" = off ] || what+=", cost gate"
     echo "== $arm ($what): engine start $(date +%T), log $dir/server.log"
     if ! start_server "$dir"; then
         step "$dir" server_start 1 "$start" 0
@@ -286,11 +296,20 @@ run_arm() {
 check_arms() {
     local arm
     for arm in "$@"; do
-        arm_spec "$arm" || { echo "unknown arm '$arm': <d4|tp8>-<mixed|sep>-<none|sglang|atom|atom-i<N>>," \
-                                     "d4-<mixed|sep>-atom-w<N>" >&2; exit 2; }
+        arm_spec "$arm" || { echo "unknown arm '$arm': <d4|tp8>-<mixed|sep>-<none|sglang|atom[-i<N>][-q<ms>]>," \
+                                     "d4-<mixed|sep>-atom[-i<N>][-q<ms>]-<w|g><N>" >&2; exit 2; }
     done
     [[ $GSM8K_QUESTIONS =~ ^[1-9][0-9]*$ ]] \
         || { echo "P1_GSM8K_QUESTIONS='$GSM8K_QUESTIONS': a number of questions, 1 or more" >&2; exit 2; }
+}
+
+check_build() {   # fails if $OUT holds finished arms of another SGLang build, which `run` would skip and compare
+    local measured
+    [ -f "$OUT/meta.env" ] && compgen -G "$OUT/*/DONE" > /dev/null || return 0
+    measured=$(sed -n 's/^SGLANG_COMMIT=//p' "$OUT/meta.env")
+    [ "$measured" = "$IV_SGLANG_COMMIT" ] && return 0
+    echo "$OUT holds finished arms of SGLang ${measured:-?}, not the pinned $IV_SGLANG_COMMIT: move it away first" >&2
+    exit 1
 }
 
 summarize() {
@@ -330,6 +349,7 @@ case $ACTION in
         [ $# -gt 0 ] || set -- "${DEFAULT_ARMS[@]}"
         check_arms "$@"
         require_pinned_sglang
+        check_build
         # Only this user's processes: the host may run others'.
         if pgrep -u "$USER" -f "$DRIVER_PROCESS|$EXPERIMENT_PROCESS" > /dev/null; then
             echo "a P1 or P2 check or an experiment's driver of yours is already running: stop it first"; exit 1

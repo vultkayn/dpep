@@ -28,7 +28,7 @@ import yaml
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "e3.yaml"
 BATCHING_MODES = ("separate", "mixed")
 GRID_KEYS = ("layouts", "batching", "alignments", "chunk_tokens", "seeds", "loads")
-OPTIONAL_KEYS = ("arms", "pacing", "checks")
+OPTIONAL_KEYS = ("arms", "exclude", "pacing", "checks")
 PILOT_FILE = "pilot.json"
 
 
@@ -110,6 +110,7 @@ def campaign_config(config: dict, campaign: str) -> dict:
     resolved["pacing"].update(overrides.pop("pacing", {}))
     resolved["checks"] = overrides.pop("checks", {})
     resolved["arms"] = overrides.pop("arms", None)
+    resolved["exclude"] = overrides.pop("exclude", [])
     assert set(overrides) == set(GRID_KEYS), (campaign, sorted(overrides), "expected", sorted(GRID_KEYS))
     loads = overrides["loads"]
     assert sum(key in loads for key in ("rates", "knee_factors", "search")) == 1, (campaign, loads)
@@ -132,9 +133,17 @@ def alignment_flags(config: dict, alignment: str, setting: dict) -> dict:
     return {**entry["flags"], **{entry["setting_flags"][key]: value for key, value in setting.items()}}
 
 
+def excluded_by(spec: EngineSpec, entry: dict) -> bool:
+    """Whether an entry of a campaign's `exclude` names the engine: {key: [values]} on layout, batching, alignment,
+    chunk_tokens and the alignment's setting keys, the engine's value being listed for every one of them."""
+    values = {"layout": spec.layout, "batching": spec.batching, "alignment": spec.alignment,
+              "chunk_tokens": spec.chunk_tokens, **dict(spec.setting)}
+    return all(key in values and values[key] in listed for key, listed in entry.items())
+
+
 def engine_specs(config: dict) -> list[EngineSpec]:
     """The campaign's engines: per c, batching, alignment and setting, those of `arms` only if the campaign lists
-    some."""
+    some, without those its `exclude` names. Fails if an entry of `exclude` names none."""
     grid, engines = config["grid"], []
     for layout in grid["layouts"]:
         flags = config["layouts"][layout]
@@ -155,7 +164,9 @@ def engine_specs(config: dict) -> list[EngineSpec]:
                             alignment_flags=tuple(alignment_flags(config, alignment, setting).items()),
                             chunk_tokens=chunk_tokens))
     assert len({spec.name for spec in engines}) == len(engines), [spec.name for spec in engines]
-    return engines
+    for entry in config["exclude"]:
+        assert any(excluded_by(spec, entry) for spec in engines), (config["campaign"], entry, "excludes no engine")
+    return [spec for spec in engines if not any(excluded_by(spec, entry) for entry in config["exclude"])]
 
 
 def run_name(rate: float | None, load_factor: float | None, seed: int) -> str:

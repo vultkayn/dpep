@@ -113,17 +113,19 @@ DELAY_CAP_REASONS = {"wait_timeout", "ttft"}   # the release at SGLang's max_del
 def prefill_holds(decisions: list[dict]) -> list[dict]:
     """The holds in a delayer's decisions (the step log's delayer_decision records of one replica, every replica's being
     the same, one per scheduling pass, in order): each run of consecutive held passes, {start_ns, the first one's
-    decision; end_ns, the decision that ended it; passes, the held ones; reason, the ending decision's: what released
+    decision; end_ns, the decision that ended it; passes, the held ones; interval_passes, those of ATOM's decode interval,
+    which its tick cap does not count; reason, the ending decision's: what released
     the prefill, or "" if no replica had one left}. A hold the log ends in is left out."""
-    holds, start_ns, passes = [], None, 0
+    holds, start_ns, passes, interval_passes = [], None, 0, 0
     for decision in decisions:
         if not decision["allow"]:
             start_ns = decision["time_ns"] if start_ns is None else start_ns
             passes += 1
+            interval_passes += decision["reason"] == "interval"
         elif start_ns is not None:
             holds.append({"start_ns": start_ns, "end_ns": decision["time_ns"], "passes": passes,
-                          "reason": decision["reason"]})
-            start_ns, passes = None, 0
+                          "interval_passes": interval_passes, "reason": decision["reason"]})
+            start_ns, passes, interval_passes = None, 0, 0
     return holds
 
 
@@ -140,7 +142,7 @@ def overlap_ms(holds: list[dict], ends_ns: list[int], start_ns: float, end_ns: f
 def delay_metrics(decisions: list[dict], turns: list[dict], run: dict, first_chunk_ns: dict[str, int] | None) -> dict:
     """The realized delay of a run's delayer, over the holds begun in its measured window [warmup_end_ns,
     measured_end_ns): decisions, the window's passes; holds; hold_passes and hold_ms (five) per hold; ms_per_held_pass,
-    Σ ms / Σ passes; held_share of the window's time; released, {reason: holds}; cap_share, the holds that reached the
+    Σ ms / Σ passes; interval_share, the held passes that were ATOM's decode interval's; held_share of the window's time; released, {reason: holds}; cap_share, the holds that reached the
     policy's cap.
     turn_held_ms (five): per measured turn that completed, the time held between its issue and its first token, that is
     the delay the policy put in its TTFT (an upper bound: a replica without room would have kept it waiting anyway).
@@ -167,6 +169,7 @@ def delay_metrics(decisions: list[dict], turns: list[dict], run: dict, first_chu
         turn_held_ms.append(overlap_ms(every_hold, ends_ns, issue_ns, until_ns))
     return {"decisions": in_window, "holds": len(holds), "hold_passes": five(passes), "hold_ms": five(hold_ms),
             "ms_per_held_pass": sum(hold_ms) / sum(passes) if holds else None,
+            "interval_share": sum(hold["interval_passes"] for hold in holds) / sum(passes) if holds else None,
             "held_share": overlap_ms(every_hold, ends_ns, start_ns, end_ns) * 1e6 / (end_ns - start_ns),
             "released": dict(Counter(hold["reason"] or "none left" for hold in holds).most_common()),
             "cap_share": sum(hold["reason"] in DELAY_CAP_REASONS for hold in holds) / len(holds) if holds else None,

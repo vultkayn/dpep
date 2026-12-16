@@ -24,6 +24,7 @@ FAIL, per arm (then the verdict):
     ranks unless the decisions diverged);
   - with a decode interval under separate batching, hold_decode_interval still 0 at the last total (the prefill's
     execution notice did not arm the interval);
+  - the cost gate (arm.env's GATE): a rank whose "initialized" line says otherwise;
 - with the delayer not built, any "initialized" line;
 - cost balancing (arm.env's BALANCE: the token weight, or off):
   - off: any "[ATOMPrefillDelayer balance]" line;
@@ -35,7 +36,7 @@ FAIL, per arm (then the verdict):
     window's are its last line less the last one before it;
 - p2's skewed client: not run, failed, a turn on another replica, or a turn that found less than 90% of its context
   cached (there was then no skew to balance).
-WARN: under the skewed client, another replica above the target more often than the longest context's, or no balance
+WARN: the cost gate on and no prefill released by it (fire_cost 0 at the last total); under the skewed client, another replica above the target more often than the longest context's, or no balance
 line in its window; tracebacks in server.log; no stats line at all; ranks whose last totals differ (the last line of
 one rank may be lost at the stop); gsm8k not run, or its accuracy more than the tolerance below the reference arm's
 (the first arm without a delayer that ran gsm8k; without one, the first whose balancing is off): GSM8K_TOLERANCE at
@@ -57,6 +58,8 @@ TP_RANK = re.compile(r"\bTP(\d+)\b")
 BALANCE = re.compile(r"\[ATOMPrefillDelayer balance\] (steps=(\d+) mean_tokens=(\d+) own/target cost=\S+ "
                      r"shrunk=(\d+) mean_target=(\S+) .*?)\s*$")
 MIN_CACHED_SHARE = 0.9   # of a skewed turn's context
+COST_GATE = re.compile(r"\bcost_gate=(True|False)\b")
+FIRE_COST = re.compile(r"\bfire_cost=(\d+)")
 HOLD_INTERVAL = re.compile(r"\bhold_decode_interval=(\d+)")
 ACCURACY = re.compile(r"^Accuracy: ([0-9.]+)", re.MULTILINE)
 ALL_REDUCE_FAILED = "ATOMPrefillDelayer all_reduce failed"
@@ -119,7 +122,7 @@ def expected_delayer(env: dict) -> dict | None:
 def delayer_checks(log: str, env: dict) -> tuple[list[str], list[str], list[str]]:
     """The ATOM delayer's checks on server.log: (lines to print, failures, warnings)."""
     expected = expected_delayer(env)
-    inits, stats = {}, {}
+    inits, stats, gates = {}, {}, {}
     all_reduce_failed = 0
     for line in log.splitlines():
         if ALL_REDUCE_FAILED in line:
@@ -127,6 +130,8 @@ def delayer_checks(log: str, env: dict) -> tuple[list[str], list[str], list[str]
         match = INIT.search(line)
         if match:
             inits[tp_rank(line, match.start())] = (int(match.group(1)), int(match.group(2)), match.group(3) == "True")
+            gate = COST_GATE.search(line)
+            gates[tp_rank(line, match.start())] = "on" if gate and gate.group(1) == "True" else "off"
             continue
         match = STATS.search(line)
         if match:
@@ -145,6 +150,10 @@ def delayer_checks(log: str, env: dict) -> tuple[list[str], list[str], list[str]
         failures.append("init: " + "; ".join(wrong))
     init_text = (f"init {len(inits)}/{len(expected)} {'WRONG' if wrong else 'ok'} "
                  f"(dp_size {dp_size}, leaders TP{leaders})")
+    want_gate = env.get("GATE")   # absent before the pinned build had the gate
+    other_gate = sorted(tp for tp, gate in gates.items() if want_gate and gate != want_gate)
+    if other_gate:
+        failures.append(f"cost gate: not {want_gate} on TP{','.join(map(str, other_gate))}")
     if all_reduce_failed:
         failures.append(f"'all_reduce failed' {all_reduce_failed} times: the delayer admitted instead of deciding")
 
@@ -178,6 +187,9 @@ def delayer_checks(log: str, env: dict) -> tuple[list[str], list[str], list[str]
             if (int(env.get("DECODE_INTERVAL", 0)) > 0 and env.get("BATCHING") == "sep"
                     and held and int(held.group(1)) == 0):
                 failures.append("decode interval: hold_decode_interval=0 at the last total (never armed)")
+            released = FIRE_COST.search(last)
+            if want_gate == "on" and released and int(released.group(1)) == 0:
+                warnings.append("cost gate: on, but it released no prefill (fire_cost=0 at the last total)")
     return [f"delayer: {init_text}; all_reduce failed {all_reduce_failed}; {stats_text}"] + lines, failures, warnings
 
 

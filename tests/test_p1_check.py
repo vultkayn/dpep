@@ -211,6 +211,17 @@ class P2SummaryTest(unittest.TestCase):
         write_p2_arm(self.root, "d4-sep-atom", balance="off", before=balance_lines(50, (1, 1, 1, 1)))
         self.assertIn("FAIL d4-sep-atom: balance: lines on 8 ranks, but balancing is off", self.summary())
 
+    def test_cost_gate(self):
+        directory = write_p2_arm(self.root, "d4-sep-atom-i4-g5235", balance="off")
+        with (directory / "arm.env").open("a") as env:
+            env.write("GATE=on\n")
+        log, off = directory / "server.log", "\n".join(delayer_lines(8, 4, 0))
+        self.assertIn("FAIL d4-sep-atom-i4-g5235: cost gate: not on on TP0,1,2,3,4,5,6,7", self.summary())
+        log.write_text(log.read_text().replace(off, "\n".join(delayer_lines(8, 4, 0, gate=True))))
+        self.assertIn("VERDICT: PASSED (1 arms)", self.summary())
+        log.write_text(log.read_text().replace("fire_cost=7", "fire_cost=0"))
+        self.assertIn("WARN d4-sep-atom-i4-g5235: cost gate: on, but it released no prefill", self.summary())
+
     def test_lockstep(self):
         write_p2_arm(self.root, "d4-sep-atom-w1", before=balance_lines(50, (5, 6, 5, 6), other_target_tp=4))
         write_p2_arm(self.root, "d4-sep-atom-w2", before=balance_lines(50, (5, 6, 5, 6), other_tokens_tp=3))
@@ -331,32 +342,45 @@ exec "{sys.executable}" "$@"
 
     def test_phase_2(self):
         self.environment["P2_SKEW_S"] = "1"
-        arms = ("d4-sep-atom", "d4-mixed-atom-w5235")
+        arms = ("d4-sep-atom", "d4-mixed-atom-w5235", "d4-sep-atom-i4-q5000-g5235")
         done = self.run_script("run", "--foreground", *arms, script=P2_SCRIPT)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("VERDICT: PASSED (2 arms)", done.stdout)
+        self.assertIn("VERDICT: PASSED (3 arms)", done.stdout)
         self.assertFalse(self.results.exists())   # p1_check's
         results = self.results.parent / "p2_check"
         self.assertTrue((results / "summary.txt").read_text().startswith("P2 CHECK"))
         self.assertRegex((results / "summary.txt").read_text(), r"d4-mixed-atom-w5235 +skew, by context: .*; 64K \d+/\d+")
-        off, on = ((results / arm / "server_command.txt").read_text() for arm in arms)
+        off, on, atom = ((results / arm / "server_command.txt").read_text() for arm in arms)
         self.assertIn("--enable-atom-prefill-delayer --atom-prefill-delayer-disable-cost-balance", off)
         self.assertNotIn("token-weight", off)
         self.assertIn("--enable-atom-prefill-delayer --atom-prefill-delayer-balance-token-weight 5235", on)
         self.assertNotIn("disable-cost-balance", on)
+        self.assertNotIn("cost-gate", off + on)   # auto: ATOM's, on with balancing
+        # E3's atom arm: the same flags, whatever their order.
+        alignments = yaml.safe_load((REPOSITORY / "agentic_prefill" / "e3" / "e3.yaml").read_text())["alignments"]
+        for flag, value in alignments["atom"]["flags"].items():
+            self.assertIn(f"--{flag.replace('_', '-')}" + ("" if value is True else f" {value}"), atom)
+        # Another build's finished arms are not resumed beside this one's.
+        meta = results / "meta.env"
+        meta.write_text(re.sub("SGLANG_COMMIT=.*", "SGLANG_COMMIT=0123abc", meta.read_text()))
+        refused = self.run_script("run", "--foreground", *arms, script=P2_SCRIPT)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("holds finished arms of SGLang 0123abc", refused.stderr)
 
     def test_phase_2_commands(self):
         listed = self.run_script("commands", script=P2_SCRIPT)
         self.assertEqual(listed.returncode, 0, listed.stderr)
         self.assertEqual([line for line in listed.stdout.splitlines() if line.startswith("# d4")],
-                         ["# d4-sep-atom", "# d4-sep-atom-w5235", "# d4-mixed-atom", "# d4-mixed-atom-w5235"])
+                         ["# d4-sep-atom", "# d4-sep-atom-w5235", "# d4-mixed-atom", "# d4-mixed-atom-w5235",
+                          "# d4-sep-atom-i4-q5000-g5235"])
         self.assertIn("-m agentic_prefill.p2_skew --url", listed.stdout)
         # The weight the check runs is the one E3 runs.
         weight = yaml.safe_load((REPOSITORY / "agentic_prefill" / "e3" / "e3.yaml").read_text())[
             "campaigns"]["small"]["alignments"]["work_aware"][0]["token_weight"]
         self.assertIn(f"--atom-prefill-delayer-balance-token-weight {weight} ", listed.stdout)
-        refused = self.run_script("run", "tp8-sep-atom-w5235", script=P2_SCRIPT)   # no attention DP to balance
-        self.assertEqual(refused.returncode, 2)
+        for arm in ("tp8-sep-atom-w5235", "tp8-sep-atom-i4-g5235", "d4-sep-atom-g", "d4-sep-sglang-q", "d4-sep-atom-w5235-i4"):
+            refused = self.run_script("run", arm, script=P2_SCRIPT)   # no attention DP to weigh; not an arm
+            self.assertEqual(refused.returncode, 2, arm)
 
     def test_desync_fails_and_unknown_arm(self):
         self.environment["FAKE_P1_DESYNC_TP"] = "3"
