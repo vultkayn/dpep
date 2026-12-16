@@ -111,6 +111,7 @@ start check it against `native.yaml`; a new commit of the branch is a new pin th
 | 2 | `bash agentic_prefill/native/02_check_gpus.sh` | ~3 min | ends with `PASSED` |
 | 3 | `bash agentic_prefill/native/03_download_model.sh <hf endpoint>` | ~61 GB, 10-20 min, beside step 1 | every shard resolves offline |
 | 4 | `bash agentic_prefill/native/04_tune_moe.sh` | ~25 min (24.8 measured) | a config `E=16,N=768,device_name=NVIDIA_A100-SXM4-80GB.json` in `$IV_DATA/native/moe_configs` |
+| 5 | `bash agentic_prefill/native/05_install_mooncake.sh` | ~1 min, E4 only | ends with `its transfer engine loads` |
 
 E2 then runs as in "E2" below, through `native/`: `e2_run.sh smoke|full [--foreground]`, `e2_stop.sh`,
 `e2_summarize.sh <campaign> [--traces]`, `collect_results.sh e2/<campaign>`, with the results in
@@ -493,6 +494,104 @@ engine's cache hit, every token's time), the protocol's replay log, so a run can
 Tests: `tests/test_agentic_e3.py`. It runs the driver against `tests/fake_engine.py` with its prefix cache on (each
 turn's prompt the previous prompt and output, found cached, pinned; the same warm-up in both arms; resume; pilot.json
 → a campaign from the pilot; a failed hit check retried), plus the plans, the workload, the search and the bootstrap.
+
+## E4: prefill-pool variance
+
+PROTOCOL.md "E4" (H4), step 4 of its schedule: the small model, disaggregated. A configuration is a **cluster** of SGLang
+servers on the 8 GPUs, a prefill pool and a decode pool: 1P3D, 2P2D, 3P1D (every server (d, t, e) = (1, 2, 2)) and 2P-D4
+(two such prefill servers, one decode server (4, 1, 4)). Each is driven by E3's TraceLab sessions, replayed three ways.
+Two questions: does the prefill pool's queue Q_P(t) vary more under the closed loop than under a Poisson control, and what
+does each later turn cost in recomputed tokens and bytes sent. `e4/e4.yaml` holds the clusters, the campaigns and the
+analysis; `e4/plan.py` the servers and runs; `e4/run.py` the driver; `e4/metrics.py` (every definition) and
+`e4/summarize.py` the analysis; `ivsg/pd_log.py` logs each request's arrival and transfer on its prefill server.
+
+**The path of a turn.** The driver sends it to both servers of its session's pair at once, as SGLang's routers do (sessions
+are spread over the pairs round robin, no router). The decode server allocates the KV, the prefill server computes what its
+cache lacks and sends the KV, the decode server streams the output. The KV goes through **Mooncake's transfer engine over
+the node's NVLink** (`MC_INTRANODE_NVLINK`, SGLang's `INTRA_NODE_NVLINK` memory pool).
+
+From SGLang's source at the pinned commit, two of the protocol's "Checks before running":
+- decode servers keep no prefix cache between turns unless `--disaggregation-decode-enable-radix-cache` is given, so each
+  turn's whole context is sent again (the `decode_cache` campaign measures both);
+- the previous output never reaches the prefill server's cache, so each later turn computes it again, with its P new tokens.
+
+The third, whether the KV does go over NVLink, only the node tells. At every cluster start the **link probe** times a 96K
+context from each prefill server to each decode server, and refuses the cluster below 10 GiB/s per GPU
+(`engine.min_link_gb_s`).
+
+**The three replays** (the cache flushed before each; 3 min of warm-up, 5 min measured, then at most 3 min for the measured
+turns to end):
+- `closed`: E3's sessions. A turn is issued once the previous one's last token has arrived, plus its tool time.
+- `open`: the same sessions and arrivals, every turn at its original offset in the trace, whatever became of the previous
+  one (Crossflow's method). `e4/recorded_times.py` extracts the durations of the recorded calls; 235 of 138,068 turns
+  have none and take the median, 5.2 s.
+- `poisson`: the closed run's own requests as single turns: as many, in the same order, each with the context, the computed
+  tokens and the output length it had, on the same pair. Only the arrival times are redrawn, uniformly within the warm-up
+  and within the window, which is a Poisson process given its count. So the control differs from the closed loop by its
+  timing alone (the protocol's note under "Replay modes").
+
+| Campaign | What | Size (estimates) |
+|---|---|---|
+| `smoke` | 2P2D and 2P-D4, the three replays at λ 0.2 (30 s + 60 s); fails a run if < 90% of later turns find their previous prompt on the prefill server | 2 clusters, ~30 min |
+| `pilot` | 2P2D closed loop: λ doubled from 0.2/s until attainment (E3's strict target) drops below 0.95, then 2 bisections. Writes `pilot.json`, the knee | 1 cluster, ~30 min |
+| `small` | the protocol's grid: 4 clusters × λ = 0.6, 0.8, 1.0, 1.2 × the knee × 3 replays, seed 0 | 4 clusters, 48 runs, ~7.7 h |
+| `repeat` | `small` with seed 1 | 4 clusters, 48 runs, ~7.7 h |
+| `decode_cache` | 2P2D closed loop with and without the decode servers' prefix cache, at 0.6 and 1.0 × the knee | 2 clusters, 4 runs, ~50 min |
+
+| Command | What it does |
+|---|---|
+| `python3 -m agentic_prefill.e4.plan <campaign> [--pilot <pilot.json>]` | the servers, runs and time estimate (CPU only) |
+| `bash agentic_prefill/native/01_install_sglang.sh` | once, after this checkout is pulled: checks that `pd_log`'s hook targets exist in the installed SGLang (the wheel is not rebuilt) |
+| `bash agentic_prefill/native/05_install_mooncake.sh` | once: Mooncake in SGLang's venv; names the host libraries to install, if any |
+| `bash agentic_prefill/native/04_tune_moe.sh --ep-size 2` (then `4`) | optional, ~25 min each: the fused MoE's tuned config at E4's EP sizes; without it the MoE is slower and each server warns |
+| `bash agentic_prefill/native/e4_run.sh smoke` | **first**: every step of the driver, the links included |
+| `bash agentic_prefill/native/e4_run.sh pilot small` | the pilot, then the grid at its knee, detached; the same command resumes |
+| `bash agentic_prefill/native/e4_run.sh repeat decode_cache` | the second seed, the decode servers' cache |
+| `bash agentic_prefill/native/e4_stop.sh` | stops the driver and its servers; the run in progress is rerun on resume |
+| `bash agentic_prefill/native/e4_summarize.sh small repeat` | both campaigns as one: `runs.csv`, `summary.txt` in the first |
+
+Type back the whole `summary.txt` (`$IV_DATA/native/results/e4/<campaign>/`). It holds:
+- H4: per cluster, λ and seed, the CV of Q_P(t) closed / control, the protocol's verdict (falsified within 10%), and the
+  noise of that ratio (below);
+- QUEUE: Q_P(t) in tokens and in requests, every 100 ms: mean, CV, CV around the linear trend, p99/p50, share of time
+  empty, drift, autocorrelation at 1, 10 and 60 s;
+- ARRIVALS: D(w) at w = 1, 10, 60 s, and over what independent arrivals of the same sizes give (1 = Poisson);
+- DEMAND: r*(w), and the share of windows missed by more than 25%, by the cluster's own ratio and by the best static one;
+- ROUND TRIP: per later turn, tokens recomputed, GiB sent, transfer time;
+- STAGES, LATENCY, LINKS, the runs not measured and each failure.
+
+**Read the verdict with its noise.** The CV of a 5-minute queue is itself random. In a simple queue model fed with these
+sessions (two first-come-first-served prefill servers, 24 seeds), two Poisson controls of the same requests differ by more
+than 10% in 0, 7 and 18 cases of 24 at 0.3, 0.66 and 0.88 of the pool's capacity. So at the higher loads one run falls on
+either side of the protocol's 10% by chance. The summary gives each ratio its noise, from redrawing the control 40 times
+through such a model at the run's measured speed. If the noise is not well below 0.1 where it matters, more seeds or longer
+windows (`pacing.measured_s`) are needed, not another reading of the same runs.
+
+### Choices the protocol leaves open (change them in `e4/e4.yaml`)
+
+- **Q_P(t)** counts every token that has reached the prefill server and is not computed yet, the running chunk included,
+  and the requests waiting for their decode server to allocate KV (STAGES shows how many do): past its KV capacity, the
+  decode pool also fills the prefill queue.
+- **Chunk budget**: 8,192 per replica, SGLang's default. A later turn computes at most 4,000 + 4,096 tokens, one chunk.
+- **Knee**: 2P2D's under the closed loop; the other clusters run the same λ, so that they are compared at equal demand. 1P3D
+  may then be past its capacity, and its queue grow over the window: read `drift` and the detrended CV.
+- **r\*(w)** needs the GPU time per token of each pool: measured over the campaign's runs, for decode at its cheapest
+  run (the largest batches).
+- **Transfer**: Mooncake, SGLang's default backend. NIXL is the fallback (`transfer.backend: nixl`, not installed or tried).
+- **Expert routing and sessions**: E3's, with its 100K context cap.
+
+### Not done yet
+
+- Anything on a GPU. The driver and the analysis are tested against fake servers only. The smoke campaign tells whether
+  Mooncake uses NVLink on this driver, whether the staging buffer works over it (2P-D4, whose pools differ in attention
+  TP), and whether mock prefixes are sent like computed ones.
+- HiCache with the decode servers writing their KV to it (`--disaggregation-decode-enable-offload-kvcache`): the prefill server
+  would load the previous output instead of computing it again, which removes H4's recomputation. A later variant.
+- More than two seeds; the large models (L-PD).
+
+Tests: `tests/test_agentic_e4.py` (the plans, the metrics on cases worked by hand, the driver against fake prefill and
+decode servers in the three replays, resume, a pilot and a campaign from it, a slow link refused, a server that does not
+start) and `tests/test_pd_log.py`.
 
 ## Z-grid: is the pre-barrier latency bilinear in (context, chunk)?
 

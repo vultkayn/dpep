@@ -1,0 +1,122 @@
+# E4 of agentic_prefill/PROTOCOL.md, step 4 of its schedule: the variance of the prefill queue under disaggregation
+# (H4), and what each later turn costs in recomputed tokens and transferred bytes. Small model only. A configuration is
+# a prefill pool and a decode pool of SGLang servers on the 8 GPUs; each is driven by the same TraceLab sessions as E3,
+# replayed three ways (closed loop, open loop, single-turn Poisson control). Read by plan.py (the clusters and runs),
+# run.py (the driver), metrics.py and summarize.py. Units: tokens, seconds, sessions per second (λ) unless named.
+
+model_path: Qwen/Qwen3-Coder-30B-A3B-Instruct   # E1's to E3's; configs/engine.yaml's server_env sets
+                                                # SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1: the protocol's fake routing
+
+layouts:                 # PROTOCOL.md "Deployments", S-PD: each pool's servers, (d, t, e) = (attention-DP replicas,
+                         # attention TP per replica, EP), on 8 GPUs, the prefill servers first
+  1P3D: {prefill: {servers: 1, attn_dp_size: 1, tp_size: 2, ep_size: 2},
+         decode: {servers: 3, attn_dp_size: 1, tp_size: 2, ep_size: 2}}
+  2P2D: {prefill: {servers: 2, attn_dp_size: 1, tp_size: 2, ep_size: 2},
+         decode: {servers: 2, attn_dp_size: 1, tp_size: 2, ep_size: 2}}
+  3P1D: {prefill: {servers: 3, attn_dp_size: 1, tp_size: 2, ep_size: 2},
+         decode: {servers: 1, attn_dp_size: 1, tp_size: 2, ep_size: 2}}
+  2P-D4: {prefill: {servers: 2, attn_dp_size: 1, tp_size: 2, ep_size: 2},    # the decode pool (d, t, e) = (4, 1, 4)
+          decode: {servers: 1, attn_dp_size: 4, tp_size: 4, ep_size: 4}}
+
+transfer:                # how KV goes from a prefill server to a decode server
+  backend: mooncake      # Mooncake's transfer engine (native/05_install_mooncake.sh), SGLang's default backend
+  server_env:            # both roles: KV over NVLink between the node's GPUs (SGLang's pd_disaggregation docs, A100)
+    SGLANG_MOONCAKE_CUSTOM_MEM_POOL: INTRA_NODE_NVLINK
+  process_env:           # Mooncake's own variables: not SGLANG_*, so the readback cannot see them
+    MC_INTRANODE_NVLINK: "true"
+  unequal_tp_server_env: # both roles of a layout whose pools differ in attention TP (2P-D4: 2 to 1): SGLang then
+    SGLANG_DISAGG_STAGING_BUFFER: "1"   # reshapes the KV heads through a staging buffer on the GPU
+  bootstrap_port: 8998   # prefill server i's: bootstrap_port + i
+
+ports: {base: 30000, step: 500, nccl_base: 29600, nccl_step: 10}   # server i listens on base + i step, below Linux's
+                         # ephemeral range (32768)
+
+workload_from: agentic_prefill/e3/e3.yaml   # its `workload`: the sessions, the warm 32K prefix, P <= 4,000, K <= 100K,
+                                            # O <= 4,096, idle <= 300 s. Keys under `workload` here would override it
+open_loop:               # mode open: turn j of a session is issued at the session's arrival plus its original offset in
+                         # the trace, whether or not turn j - 1 has ended (Crossflow's method)
+  call_times_file: agentic_prefill/e4/workload/tracelab_v0.0.2.call_times.json.gz   # recorded_times.py's
+  max_call_s: 300        # a recorded model call counts at most this (99.9% are shorter; a few span hours)
+  unknown_call_s: 5.2    # a call without recorded times counts this, the trace's median (231 of 138,068 turns)
+
+campaigns:               # python -m agentic_prefill.e4.run <campaign> [<campaign> ...]; each sets the grid and its loads,
+                         # and may override `pacing`
+  smoke:                 # ~30 min (estimate): an equal-TP cluster and the one with the staging buffer, the three modes
+    layouts: [2P2D, 2P-D4]
+    decode_cache: [false]
+    modes: [closed, open, poisson]
+    seeds: [0]
+    loads: {rates: [0.2]}
+    pacing: {warmup_s: 30, measured_s: 60, drain_s: 60, engine_warmup_s: 20}
+    checks: {min_hit_share: 0.9}   # a run fails if fewer later turns find their previous prompt on the prefill server
+  pilot:                 # ~30 min (estimate): the knee of 2P2D under the closed loop: λ doubled (halved) from
+    layouts: [2P2D]      # search.start until the strict target's attainment crosses analysis.attainment, then
+    decode_cache: [false]             # bisection_steps geometric bisections. Writes pilot.json
+    modes: [closed]
+    seeds: [0]
+    loads: {search: {start: 0.2, factor: 2.0, min_rate: 0.0125, max_rate: 12.8, bisection_steps: 2}}
+    pacing: {warmup_s: 60, measured_s: 120, drain_s: 120}
+  small:                 # ~8 h (estimate): the protocol's grid, 4 clusters x 4 loads x 3 modes, one seed
+    layouts: [2P2D, 1P3D, 3P1D, 2P-D4]
+    decode_cache: [false]
+    modes: [closed, open, poisson]
+    seeds: [0]
+    loads: {knee_factors: [0.6, 0.8, 1.0, 1.2], from: pilot}   # λ = factor x pilot.json's knee, the same in every layout
+  repeat:                # ~8 h (estimate): small with a second seed (the two within the protocol's ~18 node-hours);
+    layouts: [2P2D, 1P3D, 3P1D, 2P-D4]   # summarize.py takes both campaigns together
+    decode_cache: [false]
+    modes: [closed, open, poisson]
+    seeds: [1]
+    loads: {knee_factors: [0.6, 0.8, 1.0, 1.2], from: pilot}
+  decode_cache:          # ~50 min (estimate): the round trip if the decode servers keep their prefix cache between turns
+    layouts: [2P2D]      # (SGLang's is off by default and experimental): fewer bytes sent, the same recomputation
+    decode_cache: [false, true]
+    modes: [closed]
+    seeds: [0]
+    loads: {knee_factors: [0.6, 1.0], from: pilot}
+
+pacing:
+  warmup_s: 180          # the protocol's 3 min warm-up: turns issued before it are not measured
+  measured_s: 300        # then 5 min measured
+  drain_s: 180           # then the replay goes on until every measured turn has ended, at most this long
+  reference_ttft_s: 0.5  # not used by E4's replays; pilot.json records the knee's timings under these names
+  reference_tpot_s: 0.04
+  engine_warmup_s: 60    # per cluster start: this long of sessions at the campaign's lowest λ, not measured
+  probe_output_tokens: 256    # per cluster start: T_dec, one request decoding alone after a mock prefix of
+  probe_context_tokens: 32768 # this many tokens (S_gap = gap_factor T_dec)
+  probe_skip_tokens: 16
+  link_probe_tokens: 98304    # per cluster start and (prefill server, decode server): a request whose context is all a
+                              # mock prefix but one token, so that its time is the transfer's (4.8 GB per GPU at t = 2)
+  start_lead_s: 1.0
+  poll_s: 0.5
+  engine_wait_timeout_s: 600
+  run_attempts: 2
+
+engine:                  # over configs/engine.yaml (its plugins, server_env and server_flags)
+  chunk_tokens: 8192     # --chunked-prefill-size per replica: SGLang's default on one replica. A later turn computes at
+                         # most P + the previous output <= 4,000 + 4,096 tokens, so it is one chunk
+  max_running_requests_per_replica: 128   # E3's
+  server_flags: {}
+  mem_fraction_static: null      # SGLang's own if null
+  mem_fraction_static_by_engine: {}       # by server, e.g. 2P2D-P0: 0.8
+  require_tuned_moe: false       # native/04_tune_moe.sh --ep-size 2 (and 4 for 2P-D4's decode server) tunes them
+  min_kv_tokens_per_replica: 220000       # E3's: two sessions at their largest (100K + 4K + 4K) and room
+  min_link_gb_s: 10      # GiB/s per GPU in the link probe, below which the cluster is refused: the KV then goes through
+                         # the host's network stack, not NVLink. A lower bound on the link: it includes one forward
+
+analysis:
+  sample_s: 0.1          # Q_P(t)'s sampling period (the protocol's 100 ms)
+  windows_s: [1, 10, 60] # w of D(w) and r*(w)
+  autocorrelation_lags_s: [1, 10, 60]
+  ratio_tolerance: 0.25  # a static ratio r misses window w if |r - r*(w)| > this x r*(w)
+  noise_draws: 40        # controls redrawn per closed run through a queue model, for the CV ratio's chance variation
+  falsified_within: 0.10 # H4 fails where the closed loop's CV is within this of the Poisson control's
+  targets:               # E3's (e3.yaml analysis.targets)
+    - {name: strict, ttft_base_s: 1.0, ttft_per_token_ms: 0.5, gap_factor: 5}
+    - {name: relaxed, ttft_base_s: 2.0, ttft_per_token_ms: 1.0, gap_factor: 10}
+    - {name: loose, ttft_base_s: 5.0, ttft_per_token_ms: 2.0, gap_factor: 25}
+  attainment: 0.95
+
+estimates:               # plan.py's time estimate only (estimates, not measurements)
+  engine_start_s: 300    # the cluster's servers start together
+  run_overhead_s: 60

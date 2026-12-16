@@ -25,8 +25,8 @@ done
 [ ${#CAMPAIGNS[@]} -gt 0 ] || { echo "campaigns of agentic_prefill/e3/e3.yaml: smoke, pilot, small (e.g. pilot small)"; exit 1; }
 require_pinned_sglang
 # Only this user's processes: the host may run others' (the bracketed patterns do not match pgrep itself).
-if pgrep -u "$USER" -f 'agentic_prefill[.](e1|e2|e3|zgrid)[.]run' > /dev/null; then
-    echo "an E1, E2, E3 or z-grid driver of yours is already running: stop it first (e1_stop.sh, e2_stop.sh, e3_stop.sh or zgrid_stop.sh)"; exit 1
+if pgrep -u "$USER" -f 'agentic_prefill[.](e1|e1b|e2|e3|e4|zgrid)[.]run' > /dev/null; then
+    echo "an agentic_prefill driver of yours is already running: stop it first (its native/*_stop.sh)"; exit 1
 fi
 if pgrep -u "$USER" -f 'sglang[.]launch_server|sglang::' > /dev/null; then
     echo "an SGLang server of yours is already running (MoE tuning? an old run?): stop it first"; exit 1

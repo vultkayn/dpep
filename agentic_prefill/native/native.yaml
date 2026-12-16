@@ -14,6 +14,9 @@ cuda_version: "13.0"      # the toolkit SGLang's JIT kernels compile with (nvcc;
                           # the image's 13.0.3. The wheels SGLang pins (torch 2.14.1, flashinfer and cutlass-dsl [cu13])
                           # are CUDA 13.0 builds; the node's driver 575.57.08 (kept as it is) runs them through a CUDA
                           # 13 libcuda (02_check_gpus.sh checks it; env.sh IV_CUDA_COMPAT_DIR if one must be named)
+mooncake_version: "0.3.14"
+                          # mooncake-transfer-engine-cuda13, the KV transfer between E4's prefill and decode servers
+                          # (05_install_mooncake.sh): PyPI's CUDA 13 build, which holds the intra-node NVLink transport
 flashinfer_cubin_index: https://flashinfer.ai/whl
                           # flashinfer-cubin, FlashInfer's precompiled kernels, which the image installs beside
                           # flashinfer (docker/Dockerfile, stage flashinfer_cache) at the installed flashinfer's version
