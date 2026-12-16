@@ -1,0 +1,217 @@
+"""agentic_prefill/native/overnight.sh, the node's night of E3, with stand-ins for the scripts it runs (the install, the
+GPU check, E3's driver and summary, the archives): the order of the steps, what ends the sequence and what does not,
+results of another build set aside, a pilot kept. CPU only; needs aiohttp, numpy and yaml; from the repository root:
+    python3 -m pytest -q tests/test_overnight.py
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import yaml
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+NATIVE = REPOSITORY / "agentic_prefill" / "native"
+E3_CONFIG = REPOSITORY / "agentic_prefill" / "e3" / "e3.yaml"
+COMMIT = re.search(r"^sglang_commit: *([0-9a-f]+)", (NATIVE / "native.yaml").read_text(), re.MULTILINE).group(1)
+VERSION = f"1.0.1.dev9+g{COMMIT[:9]}"
+STAND_IN = f'''#!{sys.executable}
+"""Writes what the script it stands for writes; FAKE_FAIL: the steps that fail, as <name> or <name>*<times>."""
+import json, os, shutil, sys, time
+from pathlib import Path
+name, arguments = Path(sys.argv[0]).stem, sys.argv[1:]
+results = Path(os.environ["IV_DATA"]) / "native" / "results"
+calls = Path(os.environ["FAKE_CALLS"])
+with calls.open("a") as output:
+    output.write(" ".join([name, *arguments]) + "\\n")
+def fails(step):
+    for entry in os.environ.get("FAKE_FAIL", "").split():
+        failing, _, times = entry.partition("*")
+        if failing == step:
+            return calls.read_text().count(f"e3_run {{step}} ") <= int(times or 99)
+    return False
+if name == "p2_check" and arguments[0] == "run":
+    (results / "p2_check").mkdir(parents=True, exist_ok=True)
+    verdict = "FAIL d4-sep-atom: lockstep\\nVERDICT: FAILED (d4-sep-atom)" if fails("p2_check") else "VERDICT: PASSED (3 arms)"
+    (results / "p2_check" / "summary.txt").write_text("P2 CHECK\\n" + verdict + "\\n")
+elif name == "e3_run":
+    campaign = arguments[0]
+    time.sleep(float(os.environ.get("FAKE_E3_S", 0)))
+    directory = results / "e3" / campaign
+    directory.mkdir(parents=True, exist_ok=True)
+    shutil.copy({str(E3_CONFIG)!r}, directory / "e3.yaml")
+    failed = fails(campaign)
+    if not failed:
+        with (directory / "steps.jsonl").open("a") as steps:
+            steps.write(json.dumps({{"engine": "E", "run": "r", "status": "finished", "engine_dir": "E-1"}}) + "\\n")
+    if campaign == "pilot":
+        (directory / "pilot.json").write_text(json.dumps(
+            {{"knee_rate": None if failed else 0.4, "search_outcome": {{"E": "running" if failed else "bracketed"}}}}))
+    print(f"12:00:00 campaign {{campaign}}: {{0 if failed else 2}} of 2 runs finished", flush=True)
+    sys.exit(int(failed))
+elif name == "collect_results":
+    print("-rw-r--r-- 1 u u 1M /data/" + arguments[0].replace("/", "_") + ".tar.gz")
+'''
+
+
+@unittest.skipUnless(all(shutil.which(tool) for tool in ("bash", "setsid", "pgrep", "pkill")), "the script's tools")
+class OvernightTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        scripts = self.root / "native"
+        scripts.mkdir()
+        self.script = scripts / "overnight.sh"
+        for name in ("overnight.sh", "env.sh"):
+            shutil.copy(NATIVE / name, scripts / name)
+        stand_in = self.root / "stand_in.py"
+        stand_in.write_text(STAND_IN)
+        for name in ("01_install_sglang", "p2_check", "e3_run", "e3_stop", "e3_summarize", "collect_results"):
+            (self.root / f"{name}.py").symlink_to(stand_in)
+            (scripts / f"{name}.sh").write_text(f'exec "{sys.executable}" "{self.root / name}.py" "$@"\n')
+        self.version = self.root / "version"
+        self.version.write_text(VERSION)
+        shim = self.root / "data" / "native" / "venv" / "bin" / "python"
+        shim.parent.mkdir(parents=True)
+        shim.write_text(f'#!/usr/bin/env bash\nif [ "${{1:-}}" = -c ]; then cat "{self.version}"; exit; fi\n'
+                        f'exec "{sys.executable}" "$@"\n')
+        shim.chmod(0o755)
+        self.results = self.root / "data" / "native" / "results"
+        self.calls = self.root / "calls"
+        self.environment = {**os.environ, "IV_DATA": str(self.root / "data"), "IV_REPO": str(REPOSITORY),
+                            "IV_CUDA_HOME": str(self.root), "IV_CUDA_COMPAT_DIR": str(self.root),
+                            "FAKE_CALLS": str(self.calls), "USER": os.environ.get("USER") or "test"}
+
+    def run_script(self, *arguments: str, **environment: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", str(self.script), *arguments], env={**self.environment, **environment},
+                              capture_output=True, text=True, timeout=120)
+
+    def steps(self) -> list[str]:
+        """The calls, without the summaries and archives."""
+        return [line for line in self.calls.read_text().splitlines()
+                if not line.startswith(("e3_summarize", "collect_results"))]
+
+    def report(self) -> str:
+        path, = (self.results / "overnight").glob("*/report.txt")
+        return path.read_text()
+
+    def finished_campaign(self, campaign: str, version: str, config: dict | None = None) -> Path:
+        directory = self.results / "e3" / campaign
+        (directory / "E-1").mkdir(parents=True)
+        (directory / "steps.jsonl").write_text(
+            json.dumps({"engine": "E", "run": "r", "status": "finished", "engine_dir": str(directory / "E-1")}) + "\n")
+        (directory / "E-1" / "readback.json").write_text(json.dumps({"server_info": {"version": version}}))
+        (directory / "e3.yaml").write_text(yaml.safe_dump(config or yaml.safe_load(E3_CONFIG.read_text())))
+        if campaign == "pilot":
+            (directory / "pilot.json").write_text(json.dumps({"knee_rate": 0.4, "search_outcome": {"E": "bracketed"}}))
+        return directory
+
+    def test_the_night(self):
+        done = self.run_script("run", "--foreground")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.steps(), [
+            "e3_run smoke --foreground", "e3_run smoke_work_aware --foreground",
+            "p2_check run --foreground d4-sep-atom-i4-q5000-g5235 d4-sep-atom-i4-q5000-w5235",
+            "e3_run pilot --foreground", "e3_run sweep --foreground"])
+        report = self.report()
+        for expected in ("smoke: finished", "p2_check VERDICT: PASSED (3 arms)", "campaign sweep: 2 of 2 runs finished",
+                         "archive: /data/e3_sweep.tar.gz", "the sequence ended"):
+            self.assertIn(expected, report)
+        self.assertNotIn("suspect", report)
+
+    def test_the_check_runs_e3s_arms(self):
+        self.run_script("run", "--foreground", "--small")
+        arms = self.steps()[2].split()[3:]
+        self.assertEqual(len(arms), 4)
+        commands = subprocess.run(["bash", str(NATIVE / "p2_check.sh"), "commands", *arms], env=self.environment,
+                                  capture_output=True, text=True, timeout=60).stdout.splitlines()
+        alignments = yaml.safe_load(E3_CONFIG.read_text())["alignments"]
+        for arm in arms:
+            command = commands[commands.index(f"# {arm}") + 1] + " "
+            flags = dict(alignments["atom" if "-g" in arm else "work_aware"]["flags"])
+            flags.setdefault("atom_prefill_delayer_balance_token_weight", 5235)   # work_aware's setting
+            if "-w" in arm:
+                flags.pop("atom_prefill_delayer_cost_gate")                       # its default with the balancing
+            for flag, value in flags.items():
+                self.assertIn(f"--{flag.replace('_', '-')} " + ("" if value is True else f"{value} "), command)
+            self.assertEqual("--enable-mixed-chunk" in command, "mixed" in arm)
+            self.assertEqual("--atom-prefill-delayer-disable-cost-balance" in command, "-g" in arm)
+
+    def test_small_without_the_check(self):
+        self.run_script("run", "--foreground", "--small", "--skip-check")
+        self.assertEqual([step.split()[1] for step in self.steps()],
+                         ["smoke", "smoke_work_aware", "pilot", "small", "sweep"])
+        self.assertIn("the delayer is not checked on this build", self.report())
+
+    def test_failures(self):
+        # A failed check and a failed smoke_work_aware are told, and end nothing; a failed pilot is tried again.
+        self.run_script("run", "--foreground", FAKE_FAIL="p2_check smoke_work_aware pilot*1")
+        self.assertEqual([step.split()[1] for step in self.steps()],
+                         ["smoke", "smoke_work_aware", "run", "pilot", "pilot", "sweep"])
+        report = self.report()
+        for expected in ("smoke_work_aware: FAILED (exit 1)", "FAIL d4-sep-atom: lockstep", "VERDICT: FAILED",
+                         "atom and workaware arms below are suspect", "pilot: again"):
+            self.assertIn(expected, report)
+
+    def test_what_ends_the_sequence(self):
+        self.run_script("run", "--foreground", FAKE_FAIL="pilot")
+        self.assertNotIn("e3_run sweep --foreground", self.steps())
+        self.assertIn("STOPPED: the pilot did not finish", self.report())
+        shutil.rmtree(self.results)
+        self.calls.unlink()
+        self.run_script("run", "--foreground", FAKE_FAIL="smoke")
+        self.assertEqual(self.steps(), ["e3_run smoke --foreground"])
+        self.assertIn("STOPPED: no run of smoke finished", self.report())
+
+    def test_another_builds_results(self):
+        self.finished_campaign("smoke", VERSION)
+        self.finished_campaign("sweep", "1.0.1.dev8+g3153ef0df")
+        self.finished_campaign("pilot", "1.0.1.dev8+g3153ef0df")   # no delayer in its engines: kept
+        check = self.results / "p2_check"
+        (check / "d4-sep-atom").mkdir(parents=True)
+        (check / "d4-sep-atom" / "DONE").touch()
+        (check / "meta.env").write_text("SGLANG_COMMIT=3153ef0dfb\n")
+        done = self.run_script("run", "--foreground")
+        self.assertEqual(sorted(re.sub(r"-set-aside-.*", "-set-aside", path.name) for path in
+                                [*self.results.iterdir(), *(self.results / "e3").iterdir()]),
+                         ["e3", "overnight", "p2_check", "p2_check-set-aside", "pilot", "smoke", "smoke_work_aware",
+                          "sweep", "sweep-set-aside"], done.stdout + done.stderr)
+        self.assertNotIn("e3_run pilot --foreground", self.steps())
+        self.assertIn("pilot: kept", self.report())
+
+    def test_a_pilot_of_other_settings(self):
+        config = yaml.safe_load(E3_CONFIG.read_text())
+        config["workload"]["max_cached_tokens"] = 65536
+        self.finished_campaign("pilot", VERSION, config)
+        self.run_script("run", "--foreground")
+        self.assertIn("e3_run pilot --foreground", self.steps())
+        self.assertEqual(len(list((self.results / "e3").glob("pilot-set-aside-*"))), 1)
+
+    def test_install(self):
+        self.version.write_text("1.0.1.dev8+g3153ef0df")
+        done = self.run_script("run", "--foreground")   # the stand-in installs nothing
+        self.assertEqual((done.returncode, self.steps()), (1, ["01_install_sglang"]))
+        self.assertFalse(self.results.exists())
+
+    def test_detached_then_stopped(self):
+        started = self.run_script("run", FAKE_E3_S="3")
+        self.assertIn("you can log out", started.stdout)
+        deadline = time.monotonic() + 20
+        while not self.calls.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        refused = self.run_script("run")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("already running", refused.stderr)
+        self.assertIn("the sequence is stopped", self.run_script("stop").stdout)
+        time.sleep(4)
+        self.assertEqual(self.steps(), ["e3_run smoke --foreground"])   # the next step never started
+
+
+if __name__ == "__main__":
+    unittest.main()

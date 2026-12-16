@@ -185,6 +185,7 @@ check. ~90 min (estimate). It refuses to resume beside another build's finished 
 | Command | What it does |
 |---|---|
 | `bash agentic_prefill/native/p2_check.sh run` | the five arms, detached; the same command resumes (finished arms skipped) |
+| `bash agentic_prefill/native/p2_check.sh run d4-sep-atom-i4-q5000-g5235 d4-sep-atom-i4-q5000-w5235` | after a p2_check that passed on 3153ef0dfb: E3's `atom` and `work_aware` arms only (~35 min). 83c3d06119 changes the delayer only where its cost gate is on |
 | `bash agentic_prefill/native/p2_check.sh stop`, `summary`, `commands` | as `p1_check.sh`'s |
 
 Type back `$IV_DATA/native/results/p2_check/summary.txt`, from `P2 CHECK` to `VERDICT`.
@@ -474,6 +475,7 @@ meeting the strict target crosses 0.95, per GPU.
 | Command | What it does |
 |---|---|
 | `python3 -m agentic_prefill.e3.plan <campaign> [--pilot <pilot.json>]` | the plan, flags, time estimate (CPU only) |
+| `bash agentic_prefill/native/overnight.sh run [--small] [--skip-check]` | all of it in one detached sequence, ~13 h: the install if needed, `smoke`, `smoke_work_aware`, p2_check on E3's two ATOM arms, `pilot` (unless one is valid already), `sweep`, the summaries and archives. Another build's results are set aside (renamed) first. `report.txt` in `$IV_DATA/native/results/overnight/<time>/` tells what happened; `overnight.sh stop` ends it |
 | `bash agentic_prefill/native/e3_run.sh smoke` | **first**, after E1: two engines, every step of the driver, detached (`--foreground` keeps it) |
 | `bash agentic_prefill/native/e3_summarize.sh smoke` | its summary |
 | `bash agentic_prefill/native/e3_run.sh pilot small` | the pilot, then the factorial at its knee, one detached driver; the same command resumes (finished runs and pilot steps are skipped) |
