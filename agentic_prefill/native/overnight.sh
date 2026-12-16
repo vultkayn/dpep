@@ -16,8 +16,10 @@
 #     sweep                     45 engines (~11 h)
 # ~13 h in all, ~19 h with --small. Only two failures end the sequence: no run of smoke finished (nothing would run),
 # no knee after two tries of the pilot (the sweep has no load). After any other the next step runs, and the report says
-# it: the GPUs would be idle, and every step resumes. A p2_check that FAILED makes the arms with ATOM's delayer (atom,
-# workaware) suspect, not the others.
+# it: the GPUs would be idle, and every step resumes. If p2_check does not pass, sweep_plain runs in place of sweep
+# (small_plain of small), its results apart: the same engines, but ATOM's delayer without its cost gate, decode interval
+# and queue limit, in atom and workaware. These are the settings of p2_check's other four arms, which passed on the
+# build before (user, 2026-12-16), and the pinned build decides as that one did without the gate.
 #     bash agentic_prefill/native/overnight.sh run [--small] [--skip-check] [--foreground]
 #     bash agentic_prefill/native/overnight.sh stop      the sequence, then the step it is in and its server
 # The same `run` resumes: finished runs, arms and pilot steps are skipped.
@@ -96,9 +98,32 @@ step() {
     return $status
 }
 
-campaign() {   # campaign <name>: an E3 campaign, its count of finished runs and its summary
+# plain_config <file>: e3.yaml with ATOM's delayer as p2_check's arms without the cost gate have it, and the campaigns
+# sweep_plain and small_plain, sweep's and small's engines with it.
+plain_config() {
+    (activate_runtime; cd "$IV_REPO" && python - "$1" <<'PYTHON'
+import sys
+from pathlib import Path
+
+import yaml
+
+from agentic_prefill.e3 import plan
+
+config = plan.read_config()
+for alignment in ("atom", "work_aware"):
+    flags = config["alignments"][alignment]["flags"]
+    del flags["atom_prefill_delayer_decode_interval"], flags["atom_prefill_delayer_max_queue_ms"]
+    flags["atom_prefill_delayer_cost_gate"] = "off"
+for campaign in ("small", "sweep"):
+    config["campaigns"][f"{campaign}_plain"] = config["campaigns"][campaign]
+Path(sys.argv[1]).write_text(yaml.safe_dump(config, sort_keys=False))
+PYTHON
+    )
+}
+
+campaign() {   # campaign <name> [<e3_run.sh option>...]: an E3 campaign, its count of finished runs and its summary
     local status=0 counts
-    step "$1" bash "$NATIVE/e3_run.sh" "$1" --foreground || status=$?
+    step "$1" bash "$NATIVE/e3_run.sh" "$@" --foreground || status=$?
     counts=$(grep -o "campaign $1: .*" "$RUN/$1.txt" | tail -n 1 | cut -c1-600)
     [ -z "$counts" ] || note "    $counts"
     if [ -d "$IV_RESULTS/e3/$1" ]; then
@@ -111,7 +136,7 @@ campaign() {   # campaign <name>: an E3 campaign, its count of finished runs and
 
 end() {   # end <what>: the archives to send back, then the report
     local directory
-    for directory in p2_check e3/pilot e3/small e3/sweep; do
+    for directory in p2_check e3/pilot e3/small e3/small_plain e3/sweep e3/sweep_plain; do
         [ -d "$IV_RESULTS/$directory" ] || continue
         bash "$NATIVE/collect_results.sh" "$directory" > "$RUN/collect.txt" 2>&1 \
             && note "archive: $(grep -o '/[^ ]*[.]tar[.]gz' "$RUN/collect.txt" | head -n 1)" \
@@ -122,7 +147,7 @@ end() {   # end <what>: the archives to send back, then the report
 }
 
 sequence() {
-    local finished verdict arms=("${SEPARATE_ARMS[@]}")
+    local finished verdict plain= options=() arms=("${SEPARATE_ARMS[@]}")
     note "SGLang $(installed_sglang_version), checkout $(git -C "$IV_REPO" rev-parse --short HEAD 2> /dev/null || echo unknown)"
     if ! campaign smoke; then
         finished=$(grep -c '"status": "finished"' "$IV_RESULTS/e3/smoke/steps.jsonl" 2> /dev/null)
@@ -137,16 +162,21 @@ sequence() {
         verdict=$(grep '^VERDICT' "$IV_RESULTS/p2_check/summary.txt" 2> /dev/null)
         grep -E '^(FAIL|WARN) ' "$IV_RESULTS/p2_check/summary.txt" 2> /dev/null | sed 's/^/    /' | tee -a "$REPORT"
         note "    p2_check ${verdict:-VERDICT: none}"
-        [[ $verdict == "VERDICT: PASSED"* ]] \
-            || note "    !! the atom and workaware arms below are suspect; none and sglang are not"
+        if [[ $verdict != "VERDICT: PASSED"* ]]; then
+            if plain_config "$RUN/e3_plain.yaml"; then
+                plain=_plain
+                options=(--config "$RUN/e3_plain.yaml")
+                note "    !! not passed: sweep_plain in place of sweep, ATOM's delayer without cost gate, interval, queue limit"
+            else note "    !! not passed, and no plain config: the sweep's atom and workaware arms are suspect"; fi
+        fi
     fi
     if [ "$(campaign_state pilot)" = keep ]; then note "pilot: kept ($IV_RESULTS/e3/pilot/pilot.json)"
     elif ! campaign pilot && ! { note "pilot: again, from where it stopped"; campaign pilot; }; then
         end "STOPPED: the pilot did not finish, so the sweep has no load"; return 1
     fi
     if [ "$(campaign_state pilot)" != keep ]; then end "STOPPED: the pilot found no knee"; return 1; fi
-    [ -z "$SMALL" ] || campaign small
-    campaign sweep
+    [ -z "$SMALL" ] || campaign "small$plain" ${options[@]+"${options[@]}"}
+    campaign "sweep$plain" ${options[@]+"${options[@]}"}
     end "the sequence ended"
 }
 
@@ -177,7 +207,7 @@ case $ACTION in
                 && ! grep -qx "SGLANG_COMMIT=$IV_SGLANG_COMMIT" "$IV_RESULTS/p2_check/meta.env"; then
             set_aside "$IV_RESULTS/p2_check" "another SGLang build's" || exit 1
         fi
-        for name in smoke smoke_work_aware pilot small sweep; do
+        for name in smoke smoke_work_aware pilot small small_plain sweep sweep_plain; do
             [ -d "$IV_RESULTS/e3/$name" ] || continue
             state=$(campaign_state "$name") || { echo "cannot read $IV_RESULTS/e3/$name" >&2; exit 1; }
             [ "$state" != aside ] || set_aside "$IV_RESULTS/e3/$name" "another SGLang build's, or other settings'" || exit 1

@@ -16,6 +16,8 @@ from pathlib import Path
 
 import yaml
 
+from agentic_prefill.e3 import plan as e3_plan
+
 REPOSITORY = Path(__file__).resolve().parents[1]
 NATIVE = REPOSITORY / "agentic_prefill" / "native"
 E3_CONFIG = REPOSITORY / "agentic_prefill" / "e3" / "e3.yaml"
@@ -45,7 +47,8 @@ elif name == "e3_run":
     time.sleep(float(os.environ.get("FAKE_E3_S", 0)))
     directory = results / "e3" / campaign
     directory.mkdir(parents=True, exist_ok=True)
-    shutil.copy({str(E3_CONFIG)!r}, directory / "e3.yaml")
+    config = arguments[arguments.index("--config") + 1] if "--config" in arguments else {str(E3_CONFIG)!r}
+    shutil.copy(config, directory / "e3.yaml")
     failed = fails(campaign)
     if not failed:
         with (directory / "steps.jsonl").open("a") as steps:
@@ -150,14 +153,29 @@ class OvernightTest(unittest.TestCase):
         self.assertIn("the delayer is not checked on this build", self.report())
 
     def test_failures(self):
-        # A failed check and a failed smoke_work_aware are told, and end nothing; a failed pilot is tried again.
+        # A failed check and a failed smoke_work_aware are told, and end nothing; a failed pilot is tried again. After
+        # the failed check, the sweep's engines run with the settings that passed before.
         self.run_script("run", "--foreground", FAKE_FAIL="p2_check smoke_work_aware pilot*1")
         self.assertEqual([step.split()[1] for step in self.steps()],
-                         ["smoke", "smoke_work_aware", "run", "pilot", "pilot", "sweep"])
+                         ["smoke", "smoke_work_aware", "run", "pilot", "pilot", "sweep_plain"])
         report = self.report()
         for expected in ("smoke_work_aware: FAILED (exit 1)", "FAIL d4-sep-atom: lockstep", "VERDICT: FAILED",
-                         "atom and workaware arms below are suspect", "pilot: again"):
+                         "sweep_plain in place of sweep", "pilot: again", "archive: /data/e3_sweep_plain.tar.gz"):
             self.assertIn(expected, report)
+        swept = e3_plan.plan(e3_plan.read_config(self.results / "e3" / "sweep_plain" / "e3.yaml"), "sweep_plain")
+        planned = e3_plan.plan(e3_plan.read_config(), "sweep")
+        self.assertEqual([spec.name for spec in swept.engines], [spec.name for spec in planned.engines])
+        for plain, gated in zip(swept.engines, planned.engines):
+            flags = gated.load_flags()
+            if plain.alignment in ("atom", "work_aware"):
+                del flags["atom_prefill_delayer_decode_interval"], flags["atom_prefill_delayer_max_queue_ms"]
+                flags["atom_prefill_delayer_cost_gate"] = "off"
+            self.assertEqual(plain.load_flags(), flags, plain.name)
+
+    def test_small_after_a_failed_check(self):
+        self.run_script("run", "--foreground", "--small", FAKE_FAIL="p2_check")
+        self.assertEqual([step.split()[1] for step in self.steps()],
+                         ["smoke", "smoke_work_aware", "run", "pilot", "small_plain", "sweep_plain"])
 
     def test_what_ends_the_sequence(self):
         self.run_script("run", "--foreground", FAKE_FAIL="pilot")

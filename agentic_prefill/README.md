@@ -475,7 +475,7 @@ meeting the strict target crosses 0.95, per GPU.
 | Command | What it does |
 |---|---|
 | `python3 -m agentic_prefill.e3.plan <campaign> [--pilot <pilot.json>]` | the plan, flags, time estimate (CPU only) |
-| `bash agentic_prefill/native/overnight.sh run [--small] [--skip-check]` | all of it in one detached sequence, ~13 h: the install if needed, `smoke`, `smoke_work_aware`, p2_check on E3's two ATOM arms, `pilot` (unless one is valid already), `sweep`, the summaries and archives. Another build's results are set aside (renamed) first. `report.txt` in `$IV_DATA/native/results/overnight/<time>/` tells what happened; `overnight.sh stop` ends it |
+| `bash agentic_prefill/native/overnight.sh run [--small] [--skip-check]` | all of it in one detached sequence, ~13 h: the install if needed, `smoke`, `smoke_work_aware`, p2_check on E3's two ATOM arms, `pilot` (unless one is valid already), `sweep`, the summaries and archives. If that p2_check does not pass, `sweep_plain` runs in place of `sweep`: the same engines with ATOM's delayer without cost gate, interval and queue limit, the settings p2_check passed on 3153ef0dfb. Another build's results are set aside (renamed) first. `report.txt` in `$IV_DATA/native/results/overnight/<time>/` tells what happened; `overnight.sh stop` ends it |
 | `bash agentic_prefill/native/e3_run.sh smoke` | **first**, after E1: two engines, every step of the driver, detached (`--foreground` keeps it) |
 | `bash agentic_prefill/native/e3_summarize.sh smoke` | its summary |
 | `bash agentic_prefill/native/e3_run.sh pilot small` | the pilot, then the factorial at its knee, one detached driver; the same command resumes (finished runs and pilot steps are skipped) |
