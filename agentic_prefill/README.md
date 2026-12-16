@@ -400,9 +400,10 @@ arrived plus its recorded tool time. `e3/e3.yaml` holds the arms, the workload, 
   are the same for every session of the source: the system prompt and tool schemas.
 - Turn j brings P = min(new tokens, 4,000) and O = min(output, 4,096). Its prompt is the previous prompt, the ids the
   engine returned, and P new ids, so the radix cache serves the whole previous turn.
-- A session ends before its first turn whose cached context passes 64K.
-- Result (`python3 -m agentic_prefill.e3.sessions`): 9.6 turns per session on average; P median 1,193, mean 1,811
-  (29% at the 4,000 cap, every first turn among them); K median 47K; O median 218, mean 425.
+- A session ends before its first turn whose cached context passes 100K (`max_cached_tokens`).
+- Result (`python3 -m agentic_prefill.e3.sessions`): 13.6 turns per session on average; P median 804, mean 1,548
+  (22% at the 4,000 cap, every first turn among them); K median 54K, p90 83K, 30% of turns past 64K; O median 212,
+  mean 456.
 - Session i of a run is pinned to replica i mod 4.
 - One seed gives the same sessions, arrivals (scaled by 1/λ) and token ids in every arm and at every λ, so comparisons
   are paired.
@@ -469,6 +470,9 @@ engine's cache hit, every token's time), the protocol's replay log, so a run can
   mixed replica with 64 decodes or more has no room for a chunk.
 - **Routing**: sessions pinned round robin, since SGLang's DP controller is not cache-aware.
 - **Knee**: the lower of the two unaligned engines', so that 1.2× the knee loads both.
+- **Context cap**: 100K (user, 2026-12-16), past the protocol's 32K-64K regime. It was 64K before: results from
+  before the change are another workload, and a campaign resumes by engine and run name only, so move its old results
+  directory away first. E1 measured up to K = 64K: past it, its fit (w0 in I_work) extrapolates.
 - **Turns within a session** replay prefix_valid's full reuse; resets and compactions (1% of the file's turns) are
   replayed as full reuse with their new tokens capped.
 

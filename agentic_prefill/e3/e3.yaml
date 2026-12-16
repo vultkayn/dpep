@@ -53,7 +53,8 @@ workload:                # sessions.py: TraceLab sessions as E3 replays them
                                # Code, 3,072 Codex) are the same in every session of the source, the system prompt and
                                # tool schemas
   max_new_tokens: 4000         # a turn's new tokens P = min(prompt - prefix_valid, this) (the regime's uncached <= 4,000)
-  max_cached_tokens: 65536     # a session ends before its first turn whose cached context K exceeds this (regime 32K-64K)
+  max_cached_tokens: 100000    # a session ends before its first turn whose cached context K exceeds this (user,
+                               # 2026-12-16; the protocol's regime is 32K-64K, 65,536 here before)
   max_output_tokens: 4096      # SGLang reserves at most 4,096 output tokens per request at admission
                                # (SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION): a longer output could be retracted
   max_idle_s: 300              # a tool gap's cap (the file splits sessions at longer ones already)
@@ -134,7 +135,7 @@ engine:                  # over configs/engine.yaml (its plugins, server_env and
   mem_fraction_static: null      # SGLang's own if null
   mem_fraction_static_by_engine: {}
   require_tuned_moe: false
-  min_kv_tokens_per_replica: 150000   # the readback fails below: two sessions at their largest (64K + 4K + 4K) and room
+  min_kv_tokens_per_replica: 220000   # the readback fails below: two sessions at their largest (100K + 4K + 4K) and room
 
 analysis:                # metrics.py and summarize.py
   targets:               # S_first(P) = ttft_base_s + ttft_per_token_ms P; S_gap = gap_factor T_dec. A turn meets a target
