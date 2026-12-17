@@ -26,8 +26,9 @@ def register_hooks() -> None:
     on PrefillAdder.add_one_req (which asks ivsg.admission_gate and ivsg.forward_gate first), the hooks of
     ivsg.steplog and ivsg.pd_log, and the AROUND hook of ivsg.dispatch_log on
     DataParallelController.total_tokens_scheduler; on a build with the port of ATOM's delayer, ivsg.steplog's hooks
-    on it too (SGLang would log an error for a target it lacks). Each acts only in the processes that call its
-    target: the schedulers, or the DP controller."""
+    on it too, and on one with sarathi-tcp-slo, ivsg.steplog's and ivsg.mock_prefix's on it (SGLang would log an error
+    for a target it lacks). Each acts only in the processes that call its target: the schedulers, or the DP
+    controller."""
     import importlib.util
 
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
@@ -44,3 +45,7 @@ def register_hooks() -> None:
     if importlib.util.find_spec(steplog.ATOM_DELAYER_MODULE) is not None:
         for target, hook in steplog.ATOM_AFTER_HOOKS.items():
             HookRegistry.register(target, hook, HookType.AFTER)
+    if importlib.util.find_spec(steplog.TCP_SLO_MODULE) is not None:
+        HookRegistry.register(mock_prefix.CACHED_PREFIX_TARGET, mock_prefix.around_cached_prefix, HookType.AROUND)
+        for target, hook in steplog.TCP_SLO_AROUND_HOOKS.items():
+            HookRegistry.register(target, hook, HookType.AROUND)

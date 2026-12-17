@@ -1,8 +1,10 @@
-"""A CPU stand-in for the SGLang commands agentic_prefill/native/p1_check.sh (and p2_check.sh) runs, for
+"""A CPU stand-in for the SGLang commands agentic_prefill/native/p1_check.sh (and p2_check.sh, tcpslo_check.sh) runs, for
 tests/test_p1_check.py:
     fake_p1_sglang.py server <launch_server flags>       /ready, /generate (streamed or not), /flush_cache, and the
                                                           ATOM delayer's log lines of every TP rank (init, two stats
-                                                          lines; balance lines at each streamed request, balancing on)
+                                                          lines; balance lines at each streamed request, balancing on);
+                                                          with ivsg loaded, its step log (fake_step_log.py), with the
+                                                          plans of sarathi-tcp-slo if it has that flag
     fake_p1_sglang.py bench <benchmark.serving flags>    one /generate, then a result line; the abort client sleeps
     fake_p1_sglang.py gsm8k <few_shot_gsm8k flags>       an accuracy line
 FAKE_P1_DESYNC_TP (server): a TP rank whose stats lines differ from the others' (a lockstep break).
@@ -18,6 +20,8 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from fake_step_log import draw_passes, simple_ms, write_step_log
 
 
 def log_line(tp: int, attn_dp: int, message: str) -> str:
@@ -121,7 +125,13 @@ def server(argv: list[str]) -> None:
     parser.add_argument("--atom-prefill-delayer-decode-interval", type=int, default=0)
     parser.add_argument("--atom-prefill-delayer-disable-cost-balance", action="store_true")
     parser.add_argument("--atom-prefill-delayer-cost-gate", choices=["auto", "on", "off"], default="auto")
+    parser.add_argument("--tcp-slo-cost-model", type=Path)
     args, _ = parser.parse_known_args(argv)
+    if os.environ["SGLANG_PLUGINS"] == "ivsg":
+        assert os.environ["SGLANG_ENABLE_METRICS_DEVICE_TIMER"] == "1"   # the step log needs it
+        assert args.tcp_slo_cost_model is None or args.tcp_slo_cost_model.is_file()
+        write_step_log(Path(os.environ["IVSG_LOG_DIR"]).parent, draw_passes(150, args.attn_dp_size),
+                       predicted_ms=simple_ms if args.tcp_slo_cost_model else None)
     if args.enable_atom_prefill_delayer:
         if args.attn_dp_size > 1 and not args.atom_prefill_delayer_disable_cost_balance:
             Handler.balancing = args.attn_dp_size

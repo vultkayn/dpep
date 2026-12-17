@@ -3,8 +3,8 @@
 # from this shell (setsid), so that the session can end while it runs. It prints the plans and their time estimates
 # first (smoke ~20 min; pilot ~1 h; small ~6 h, plus ~10 min of JIT compiles at the first engine start if E1 has not
 # compiled them). Several campaigns run one after the other: `pilot small` takes small's loads from the pilot's knee.
-#     bash agentic_prefill/native/e3_run.sh <campaign: smoke | smoke_work_aware | pilot | small | sweep> [...]
-#         [--config <e3.yaml>] [--foreground] [--accept-other-build]
+#     bash agentic_prefill/native/e3_run.sh <campaign: smoke | smoke_work_aware | pilot | small | sweep | smoke_tcp_slo
+#         | tcp_slo> [...] [--config <e3.yaml>] [--foreground] [--accept-other-build]
 # Its log: $IV_DATA/native/results/e3/driver-<time>.log; the results under $IV_DATA/native/results/e3/<campaign>/
 # (run.py's docstring), and sglang_pip_freeze.txt, the environment it ran. The same command resumes a stopped or failed
 # campaign: the finished runs are skipped (steps.jsonl); it refuses to mix runs of two SGLang builds in one campaign's

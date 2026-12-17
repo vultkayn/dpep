@@ -37,6 +37,13 @@ Log: <IVSG_LOG_DIR>/steplog/rank<attention-DP rank>.jsonl (ivsg.rank_log), recor
   decode after a prefill-only forward (its decode interval), and for a release what released it: fill, stall, cost, ttft (the tick cap), kv, partial, nodecode, queue_ms, or first (its first
   call always releases). ATOM_AFTER_HOOKS are registered only on a build that has the port (v0.5.22 has not),
   and are not in the hooks record.
+  sarathi-tcp-slo (SGLang's --tcp-slo-cost-model; TCP_SLO_AROUND_HOOKS, on a build that has it) writes the same record:
+  "delay" for a pass whose next chunks wait, "" for one without a chunk to plan, else why they ran: ski_rental,
+  deadline (a TTFT objective), no_wait, or idle (no replica decodes). Passes with nothing to run are left out, but for the
+  first in a row. Its further fields: forward_ct, the forward planned (of two records with the same one, the first launched
+  nothing); planned, this rank's chunks as [cached tokens, new tokens], to compare with the step's chunks; decode_kv, the
+  cached tokens of each of its decodes; predicted_ms, the pass's latency by the cost model; plan_ms, the time the plan
+  took; pass_ms, the same with the exchange of the ranks' states.
 """
 from __future__ import annotations
 
@@ -55,6 +62,8 @@ if TYPE_CHECKING:
     from sglang.srt.managers.prefill_delayer import PrefillDelayer, _NegotiateOutput
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.tcp_slo_planner import PassPlan, RankState, TCPSLOPlanner
+    from sglang.srt.managers.tcp_slo_prefill import TCPSLOPrefill
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.runner.decode_cuda_graph_runner import DecodeCudaGraphRunner
     from sglang.srt.model_executor.runner.eager_runner import EagerRunner
@@ -66,6 +75,9 @@ _forward_cts_awaiting_device_time: deque[int] = deque()   # launched, GPU time n
 _device_timer_reporter_added = False
 _atom_release_reason: str | None = None   # what released the ATOM delayer's hold in the decision being made
 _atom_interval_holds = 0                  # the passes the ATOM delayer's decode interval had held at its last decision
+_tcp_slo_planning: tuple[list[RankState], int] | None = None   # the ranks' states sarathi-tcp-slo last planned on, and
+                                                               # the plan's ns
+_tcp_slo_idle = False                     # whether its last plan had nothing to run
 
 
 def batch_contents(batch: ScheduleBatch) -> dict:
@@ -220,6 +232,43 @@ def after_atom_should_allow_prefill(decision: ATOMPrefillDecision, delayer: ATOM
         "prefillable": "none" if ready == 0 else "all" if ready == delayer.dp_size else "mixed"})
 
 
+def around_tcp_slo_plan(plan: Callable, planner: TCPSLOPlanner, clock: float, ranks: list[RankState],
+                        in_flight: bool = False) -> PassPlan:
+    """AROUND TCPSLOPlanner.plan (tcp_slo_planner.py), which TCPSLOPrefill.begin_pass calls on every rank with the same
+    states of all ranks: keeps them and the plan's time for around_tcp_slo_begin_pass."""
+    global _tcp_slo_planning
+    start_ns = time.monotonic_ns()
+    pass_plan = plan(planner, clock, ranks, in_flight)
+    _tcp_slo_planning = ranks, time.monotonic_ns() - start_ns
+    return pass_plan
+
+
+def around_tcp_slo_begin_pass(begin_pass: Callable, policy: TCPSLOPrefill, running_batch: ScheduleBatch) -> PassPlan:
+    """AROUND TCPSLOPrefill.begin_pass (tcp_slo_prefill.py), run once per scheduling pass on every rank, before
+    admission: writes the pass's delayer_decision record. The scheduler loops on passes with nothing to run while it has
+    no work: only the first is logged, which ends a hold whose request went away."""
+    from sglang.srt.managers.tcp_slo_planner import DECISIONS   # a module v0.5.22 has not
+    global _tcp_slo_idle
+    start_ns = time.monotonic_ns()
+    pass_plan = begin_pass(policy, running_batch)
+    end_ns = time.monotonic_ns()
+    was_idle, _tcp_slo_idle = _tcp_slo_idle, pass_plan.latency == 0
+    if was_idle and _tcp_slo_idle:
+        return pass_plan
+    ranks, plan_ns = _tcp_slo_planning
+    decision = DECISIONS[pass_plan.decision]
+    ready = sum(bool(state.prefills) for state in ranks)
+    write_rank_log_record("steplog", HOOK_TARGETS, {
+        "record": "delayer_decision", "time_ns": end_ns, "allow": decision != "held",
+        "reason": {"held": "delay", "none": ""}.get(decision, decision),
+        "prefillable": "none" if ready == 0 else "all" if ready == len(ranks) else "mixed",
+        "forward_ct": forward_gate.building_forward_ct(),
+        "planned": [[chunk.prefix, chunk.tokens] for chunk in pass_plan.chunks[policy.dp_rank]],
+        "decode_kv": ranks[policy.dp_rank].decode_kv, "predicted_ms": pass_plan.latency,
+        "plan_ms": plan_ns / 1e6, "pass_ms": (end_ns - start_ns) / 1e6})
+    return pass_plan
+
+
 AROUND_HOOKS = {"sglang.srt.managers.scheduler.Scheduler.run_batch": around_run_batch}
 AFTER_HOOKS = {
     "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.execute":
@@ -235,4 +284,9 @@ ATOM_DELAYER_MODULE = "sglang.srt.managers.atom_prefill_delayer"
 ATOM_AFTER_HOOKS = {
     f"{ATOM_DELAYER_MODULE}.ATOMPrefillDelayer._fire": after_atom_fire,
     f"{ATOM_DELAYER_MODULE}.ATOMPrefillDelayer.should_allow_prefill": after_atom_should_allow_prefill,
+}
+TCP_SLO_MODULE = "sglang.srt.managers.tcp_slo_prefill"
+TCP_SLO_AROUND_HOOKS = {
+    "sglang.srt.managers.tcp_slo_planner.TCPSLOPlanner.plan": around_tcp_slo_plan,
+    f"{TCP_SLO_MODULE}.TCPSLOPrefill.begin_pass": around_tcp_slo_begin_pass,
 }

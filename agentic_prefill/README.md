@@ -42,16 +42,18 @@ left out unless `--with-traces`).
 ## Node without Docker
 
 Docker is not needed: the driver starts SGLang as `<its own python> -m sglang.launch_server`, so any Python holding
-SGLang and the `ivsg` plugins runs E2. `native/` runs the steps above on the host, as its user, with the user's
-SGLang in place of the image: branch `atom-prefill-delayer-cost-gate` (upstream main 352956dc34 of 2026-11-30, and three
-commits, Python only: `--enable-atom-prefill-delayer`, a port of ATOM's PrefillDelayer; its DP prefill cost balancing,
-on by default with that flag; its cost gate, by default on with the balancing), pinned by its commit in
-`native/native.yaml` (before, until 2026-12-16: f434170b93, the first commit, then 3153ef0dfb, the first two). SGLang is installed from a wheel of that commit into a uv
-virtual environment of Python 3.12 (the image's); every dependency is a prebuilt wheel from PyPI. No published wheel holds the port (the newest
-release is v0.5.22, and SGLang publishes no wheel per commit), so step 1 builds the wheel once from a checkout of
-the branch (`IV_SGLANG_SRC`, default `~/sglang-atom-prefill-delayer`), or takes one built elsewhere. The wheel
-carries SGLang's Rust extensions (radix tree, server), compiled for CPython 3.12 and linked against the build host's
-glibc: build it on the node, or on a host with a glibc no newer than the node's (not this dev box: glibc 2.43).
+SGLang and the `ivsg` plugins runs E2. `native/` runs the steps above on the host, as its user, with the user's SGLang
+in place of the image: branch `sarathi-tcp-slo` (upstream main 352956dc34 of 2026-11-30, and four commits, Python only:
+`--enable-atom-prefill-delayer`, a port of ATOM's PrefillDelayer; its DP prefill cost balancing, on by default with
+that flag; its cost gate, by default on with the balancing; `--tcp-slo-cost-model`, the simulator's policy
+sarathi-tcp-slo), pinned by its commit in `native/native.yaml` (the pins before held the first commits: f434170b93 one,
+3153ef0dfb two until 2026-12-16, 83c3d06119 three until 2026-12-17). SGLang is installed from a wheel of that commit
+into a uv virtual environment of Python 3.12 (the image's); every dependency is a prebuilt wheel from PyPI. No
+published wheel holds the port (the newest release is v0.5.22, and SGLang publishes no wheel per commit), so step 1
+builds the wheel once from a checkout of the branch (`IV_SGLANG_SRC`, default `~/sglang-atom-prefill-delayer`), or
+takes one built elsewhere. The wheel carries SGLang's Rust extensions (radix tree, server), compiled for CPython 3.12
+and linked against the build host's glibc: build it on the node, or on a host with a glibc no newer than the node's
+(not this dev box: glibc 2.43).
 
 `native/env.sh` holds the layout: everything under `$IV_DATA/native/` (`venv/`, `wheels/`, JIT caches, tuned MoE
 configs, `results/`), apart from `node/`'s files (root's, and results of another SGLang); the weights stay in the
@@ -101,13 +103,14 @@ git -C ~/sglang-atom-prefill-delayer fetch ~/atom.bundle atom-prefill-delayer:at
 git -C ~/sglang-atom-prefill-delayer checkout atom-prefill-delayer
 ```
 
-A node whose checkout is at an earlier pin (f434170b93, 3153ef0dfb) needs the new commits and a new wheel (~10-20 min,
-estimate). Installing it replaces SGLang in the one venv every experiment uses: not while a driver runs. A checkout of
-this repository still pinned to the earlier one then refuses to start its engines.
+A node whose checkout is at an earlier pin (f434170b93, 3153ef0dfb, 83c3d06119) needs the new commits and a new wheel
+(~10-20 min, estimate). Installing it replaces SGLang in the one venv every experiment uses: not while a driver runs, and
+not before a campaign begun on the earlier pin has ended, since it could then not resume. A checkout of this repository
+still pinned to the earlier one refuses to start its engines.
 
 ```
-git -C ~/sglang-atom-prefill-delayer fetch https://github.com/<you>/<fork>.git atom-prefill-delayer-cost-gate
-git -C ~/sglang-atom-prefill-delayer checkout 83c3d061193d021e2c95ddce76496935424fe906
+git -C ~/sglang-atom-prefill-delayer fetch https://github.com/<you>/<fork>.git sarathi-tcp-slo
+git -C ~/sglang-atom-prefill-delayer checkout 5a1c0926baaac6616fd98f7b4da711973c60850d
 bash agentic_prefill/native/01_install_sglang.sh
 ```
 
@@ -189,6 +192,28 @@ check. ~90 min (estimate). It refuses to resume beside another build's finished 
 | `bash agentic_prefill/native/p2_check.sh stop`, `summary`, `commands` | as `p1_check.sh`'s |
 
 Type back `$IV_DATA/native/results/p2_check/summary.txt`, from `P2 CHECK` to `VERDICT`.
+
+### sarathi-tcp-slo check
+
+Before E3 runs its `tcp_slo` arms, `native/tcpslo_check.sh` checks the policy's port on S-D4 under mixed batching, 4,096
+tokens per replica (E3's), with phase 1's driver and clients and phase 2's skewed client. Three engines: no delayer (the
+reference); the policy with a TTFT objective of 5 s and no TBT cap (E3's arm); the same with its default TBT cap, 10
+decode-only passes. The ivsg step log is on, and `agentic_prefill/tcp_slo_log.py` reads every pass from it. Beside phase
+1's checks:
+- every replica planned the same pass (the policy itself stops the server if the ranks' plans differ);
+- no pass ran more than its plan, and at most 2% of those with chunks ran less (a warning past it);
+- accuracy against no delayer.
+
+It also prints how often each rule let the chunks run, the planning time, how busy the GPUs were, and the cost model's
+pass times over the measured ones. These are for information here: gsm8k needs the real expert routing, and the model
+describes balanced experts. E3's `smoke_tcp_slo` compares them under E3's routing. ~50 min (estimate).
+
+| Command | What it does |
+|---|---|
+| `bash agentic_prefill/native/tcpslo_check.sh run` | the three arms, detached; the same command resumes (finished arms skipped) |
+| `bash agentic_prefill/native/tcpslo_check.sh stop`, `summary`, `commands` | as `p1_check.sh`'s |
+
+Type back `$IV_DATA/native/results/tcpslo_check/summary.txt`, from `TCPSLO CHECK` to `VERDICT`.
 
 ## E2: controlled misalignment
 
@@ -471,6 +496,8 @@ meeting the strict target crosses 0.95, per GPU.
 | `smoke_work_aware` | smoke's short runs on separate- and mixed-workaware, after `native/p2_check.sh`, before `small` | 2 engines, ~15 min |
 | `small` | 8 arms (2 batchings × none, sglang-p30, atom-f0.9-t200, workaware-f0.9-t200-w5235), c = 512, λ = 0.6, 0.8, 1.0, 1.2 × the knee, seed 0; S_gap from the pilot's T_dec | 8 engines, 32 runs, ~5.6 h |
 | `sweep` | later: c ∈ {64, 512, 4096} × (separate-none, mixed-none, and under separate batching the delayers' sweeps: SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 6/30/200, fill 0.9 only at c = 64; work-aware fill 0.9 × ticks 6/30/200) at the knee; needs `pilot`, not `small` | 45 engines, ~11 h |
+| `smoke_tcp_slo` | `tcp_slo`'s engine with the 5 s objective, at its load (the knee), in short, after `native/tcpslo_check.sh`: the policy beside the mock prefixes, and its cost model's pass times against the node's. Past 10% (median), correct the model before `tcp_slo` (below) | 1 engine, ~10 min |
+| `tcp_slo` | sarathi-tcp-slo at the knee, c = 4,096, TTFT objectives of 5 s and 2 s, beside its references on the same build: mixed-none at c = 4,096 (the paired comparisons') and 512, separate-atom-f0.9-t200 at 4,096 | 5 engines, ~1.3 h |
 
 | Command | What it does |
 |---|---|
@@ -479,6 +506,7 @@ meeting the strict target crosses 0.95, per GPU.
 | `bash agentic_prefill/native/e3_run.sh smoke` | **first**, after E1: two engines, every step of the driver, detached (`--foreground` keeps it) |
 | `bash agentic_prefill/native/e3_summarize.sh smoke` | its summary |
 | `bash agentic_prefill/native/e3_run.sh pilot small` | the pilot, then the factorial at its knee, one detached driver; the same command resumes (finished runs and pilot steps are skipped) |
+| `bash agentic_prefill/native/e3_run.sh smoke_tcp_slo`, then `tcp_slo` | sarathi-tcp-slo, with the pilot's knee: the overnight sweep's pilot is kept across builds |
 | `tail -f $IV_DATA/native/results/e3/driver-*.log` | progress: per run, its measured turns, attainment, TTFT p90, TBT p99, hit share |
 | `bash agentic_prefill/native/e3_stop.sh` | stops the driver and its server; the run in progress is rerun on resume |
 | `bash agentic_prefill/native/e3_summarize.sh pilot` (then `small`) | `summary.txt`, `runs.csv`, and the agentic metrics' `thoughts.csv`, `trajectories.csv`, `thought_bins.csv` |
@@ -500,7 +528,11 @@ scripts refuse while E3 runs, too). Type back the whole `summary.txt`
   window held, what released them and how many reached the
   policy's cap, and per turn the ms held before its first token. An engine measured before the step log had ATOM's
   decisions shows "no decision logged";
-- PAIRED BOOTSTRAP: each arm against separate-none (Δ attainment, TTFT p90, TBT p99 with 95% intervals);
+- PLANS, per sarathi-tcp-slo arm, over every pass of the window (`tcp_slo_log.py`): whether the replicas planned the
+  same passes and ran the chunks planned, what let the chunks run, the planning time, the cost model's pass times over
+  the measured ones, and the factors that would fit the model (`refit`);
+- PAIRED BOOTSTRAP: each arm against separate-none, or the campaign's `reference_arm` (Δ attainment, TTFT p90, TBT p99
+  with 95% intervals);
 - TRAJECTORIES, THOUGHTS, PAIRED TRAJECTORIES: the agentic metrics (below);
 - the runs not measured and each failure.
 
@@ -536,6 +568,24 @@ views"), from the turn log alone, so they need no new run. A trajectory is a ses
   thought of a trajectory, the planned tool time for the others.
 - The simulator's tables are on other sessions (no cap on new tokens, up to 196K of context): compare the two only
   after simulating E3's workload.
+
+### sarathi-tcp-slo in E3
+
+The policy runs the decodes in every pass, as the mixed arms do, and plans the replicas' chunks together. It packs them
+into passes whose replicas cost the same, and lets such a pass wait until the total wait of its requests equals the stall
+it adds to the decodes (ski rental), or until a TTFT objective requires it. Every replica computes the same plan from the
+states they exchange at each pass; SGLang's admission still checks the KV. The code is the simulator's policy, checked
+pass by pass against it (thunderagent-replay, branch `tcp-slo-port`).
+
+- **Its cost model** (`e3/tcp_slo_costs.json`) holds the simulator's constants for this model on S-D4: measured on 4
+  GPUs, carried to 8 GPUs and attention TP 2 by the simulator's scaling rules. On the node, the z-grid's fit gives a
+  chunk's attention within 4% of them at E3's contexts; the MoE and the transfers over 8 GPUs are not measured.
+- **If `smoke_tcp_slo` warns** that the pass times are more than 10% off, its `refit` line has the factors that correct
+  each part of the model: `python3 -m agentic_prefill.tcp_slo_log scale agentic_prefill/e3/tcp_slo_costs.json
+  <new.json> latency=... prefill=... attention=... tokens=... moe=...`, the result in place of the file, then
+  `tcp_slo`. Type the line back, so that the corrected file is committed.
+- **Mock prefixes**: a session's first turn has its 32K prefix in the cache only from its admission, after the policy
+  planned it. `ivsg.mock_prefix` tells the policy that the prefix is cached, so it plans the turn's new tokens alone.
 
 ### Choices the protocol leaves open (change them in `e3/e3.yaml`)
 
@@ -573,6 +623,10 @@ views"), from the turn log alone, so they need no new run. A trajectory is a ses
 - **ATOM's fill target at c = 64** (`sweep`'s `exclude`; user, 2026-12-16): 0.9 only. 86% of the workload's turns have
   P ≥ 0.9 c there, so a replica with any prefill nearly always fills its chunk and 0.3 and 0.6 would repeat 0.9's runs
   (P ≥ 0.9 c for 59% of turns at c = 512, 24% at 4,096).
+- **sarathi-tcp-slo's settings** (`tcp_slo`): two TTFT objectives, 5 s (the simulator's runs) and 2 s (within the strict
+  target's S_first, 1 to 3 s); no TBT cap, as in the simulator's runs; c = 4,096, since the policy sizes its chunks by
+  cost and a small budget would do it in its place; a prefill predicted to miss its objective by more than 20% of it has
+  no deadline any more (`late_tolerance`, the simulator's default, not tuned), so that a backlog does not end every wait.
 - **Context cap**: 100K (user, 2026-12-16), past the protocol's 32K-64K regime. It was 64K before: results from
   before the change are another workload, and a campaign resumes by engine and run name only, so move its old results
   directory away first. E1 measured up to K = 64K: past it, the agentic metrics' f extrapolates its fit. The
@@ -584,7 +638,8 @@ views"), from the turn log alone, so they need no new run. A trajectory is a ses
 
 ### Not done yet
 
-- The GPU check of the work-aware arm's build (`native/p2_check.sh`, above).
+- The GPU check of the work-aware arm's build (`native/p2_check.sh`, above), and sarathi-tcp-slo's
+  (`native/tcpslo_check.sh`).
 - ATOM's adaptive policy (phase 3): the protocol sweeps `interval` and `adaptive`.
 - Three seeds per load.
 - The S-IND control.
@@ -596,6 +651,7 @@ views"), from the turn log alone, so they need no new run. A trajectory is a ses
 Tests: `tests/test_agentic_e3.py`. It runs the driver against `tests/fake_engine.py` with its prefix cache on (each
 turn's prompt the previous prompt and output, found cached, pinned; the same warm-up in both arms; resume; pilot.json
 → a campaign from the pilot; a failed hit check retried), plus the plans, the workload, the search and the bootstrap.
+`tests/test_tcp_slo_log.py` checks the analysis of sarathi-tcp-slo's plans and the refit on synthetic step logs.
 
 ## E4: prefill-pool variance
 

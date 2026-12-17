@@ -1,8 +1,8 @@
 """ivsg.mock_prefix (PLAN §5) against fake SGLang objects: the budget gate, one instantiation while
 the tree holds the prefix, a turned-away request never admitted, no lock taken by the plugin (the
 fake tree has no lock method); and ivsg.admission_gate, which it asks first: a held request until its
-release; and ivsg.forward_gate, asked next: a request held until its rank builds its forward. CPU only, no
-SGLang needed; from the repository root:
+release; and ivsg.forward_gate, asked next: a request held until its rank builds its forward; and what
+sarathi-tcp-slo is told of a prefix before admission. CPU only, no SGLang needed; from the repository root:
     PYTHONPATH=~/thunderagent-replay python3 -m unittest discover -s tests
 The hook's target and parameters are checked against the real SGLang where it imports (the pod).
 """
@@ -297,12 +297,49 @@ class AroundAddOneReqTest(unittest.TestCase):
             self.walk_pass(req)
 
 
+class AroundCachedPrefixTest(unittest.TestCase):
+    """sarathi-tcp-slo's lookup of a waiting request: (its cached tokens, those its admission locks)."""
+
+    def lookup(self, req: FakeReq, cached: int, locked: int, page_size: int = 1) -> tuple[int, int]:
+        policy = SimpleNamespace(scheduler=SimpleNamespace(page_size=page_size))
+
+        def cached_prefix(looked_up_by, looked_up):
+            self.assertEqual((looked_up_by, looked_up), (policy, req))
+            return cached, locked
+
+        return mock_prefix.around_cached_prefix(cached_prefix, policy, req)
+
+    def test_a_mock_prefix_counts_as_cached_before_admission_makes_it(self):
+        # None of it in the tree, then the first 200 tokens, 150 of them locked by nobody yet: the rest takes room too.
+        self.assertEqual(self.lookup(FakeReq("first", 610, prefix_tokens=600), 0, 0), (600, 600))
+        self.assertEqual(self.lookup(FakeReq("partly", 610, prefix_tokens=600), 200, 150), (600, 550))
+        self.assertEqual(self.lookup(FakeReq("paged", 610, prefix_tokens=600), 0, 0, page_size=16), (592, 592))
+
+    def test_a_lookup_that_finds_the_prefix_is_kept(self):
+        self.assertEqual(self.lookup(FakeReq("again", 610, prefix_tokens=600), 600, 0), (600, 0))
+        self.assertEqual(self.lookup(FakeReq("longer", 610, prefix_tokens=600), 605, 605), (605, 605))
+        self.assertEqual(self.lookup(FakeReq("later", 610, prefix_tokens=0), 400, 10), (400, 10))
+        self.assertEqual(self.lookup(FakeReq("plain", 610, prefix_tokens=None), 0, 0), (0, 0))
+
+    def test_an_aborted_request_is_untouched(self):
+        req = FakeReq("aborted", 610, prefix_tokens=600)
+        req.origin_input_ids, req.to_finish = [0], "FINISH_ABORT"
+        self.assertEqual(self.lookup(req, 0, 0), (0, 0))
+
+
 @unittest.skipUnless(importlib.util.find_spec("sglang"), "SGLang does not import here; runs on the pod")
 class HookTargetTest(unittest.TestCase):
     def test_target_resolves_with_the_hooks_parameters(self):
         target_parameters = list(inspect.signature(pkgutil.resolve_name(mock_prefix.ADD_ONE_REQ_TARGET)).parameters)
         hook_parameters = list(inspect.signature(mock_prefix.around_add_one_req).parameters)
         self.assertEqual(target_parameters[1:], hook_parameters[2:])   # after (self) and (original, self)
+
+    @unittest.skipUnless(importlib.util.find_spec("sglang")
+                         and importlib.util.find_spec("sglang.srt.managers.tcp_slo_prefill"), "a build without the policy")
+    def test_the_policys_lookup_resolves_with_the_hooks_parameters(self):
+        target = pkgutil.resolve_name(mock_prefix.CACHED_PREFIX_TARGET)
+        self.assertEqual(list(inspect.signature(target).parameters)[1:],
+                         list(inspect.signature(mock_prefix.around_cached_prefix).parameters)[2:])
 
 
 if __name__ == "__main__":

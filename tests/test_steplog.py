@@ -1,8 +1,8 @@
 """ivsg.steplog (PLAN §7.1) against fake SGLang objects: rows opened at launch and closed at their
 result in the overlap scheduler's order, the decode and chunk rows of DECODE, MIXED, converted,
 prefill-only and IDLE batches, each runner's graph and padding modes, GPU times paired with the
-forwards in launch order, the decisions of SGLang's PrefillDelayer and of the port of ATOM's. CPU only, no SGLang needed; from the
-repository root:
+forwards in launch order, the decisions of SGLang's PrefillDelayer and of the port of ATOM's, and the plans of
+sarathi-tcp-slo. CPU only, no SGLang needed; from the repository root:
     PYTHONPATH=~/thunderagent-replay python3 -m unittest discover -s tests
 The hook targets and parameters are checked against the real SGLang where it imports (the pod).
 """
@@ -72,6 +72,9 @@ FAKE_SGLANG |= {
     "sglang.srt.runtime_context": fake_module("runtime_context",
                                               get_parallel=lambda: SimpleNamespace(attn_dp_rank=1, attn_tp_rank=0)),
 }
+TCP_SLO_DECISIONS = {5: "idle", 7: "none", 8: "held", 10: "no_wait", 11: "ski_rental", 12: "deadline"}
+FAKE_TCP_SLO = {"sglang.srt.managers": fake_module("managers"),
+                "sglang.srt.managers.tcp_slo_planner": fake_module("tcp_slo_planner", DECISIONS=TCP_SLO_DECISIONS)}
 with mock.patch.dict(sys.modules, FAKE_SGLANG):
     for module_name in ("ivsg.rank_log", "ivsg.forward_gate", "ivsg.steplog"):
         sys.modules.pop(module_name, None)
@@ -85,6 +88,7 @@ def reset_steplog() -> None:
     steplog._launching_step = None
     steplog._forward_cts_awaiting_device_time.clear()
     steplog._device_timer_reporter_added = False
+    steplog._tcp_slo_planning, steplog._tcp_slo_idle = None, False
     steplog.forward_gate.note_launch(0)
     for log_file in rank_log._log_files.values():
         log_file.close()
@@ -295,6 +299,50 @@ class StepLogTest(unittest.TestCase):
                           ("delayer_decision", True, "", "none"), ("delayer_decision", True, "ttft", "mixed"),
                           ("delayer_decision", False, "interval", "mixed"), ("delayer_decision", False, "delay", "mixed")])
 
+    def test_tcp_slo_plans(self):
+        policy = SimpleNamespace(dp_rank=1)
+        planner = SimpleNamespace()
+
+        def schedule(decision: int, ranks: list, chunks: list, latency: float) -> None:
+            """One scheduling pass: begin_pass plans on every rank's state, as TCPSLOPrefill's does."""
+            states = [SimpleNamespace(prefills=prefills, decode_kv=decode_kv) for prefills, decode_kv in ranks]
+            plan = SimpleNamespace(decision=decision, latency=latency,
+                                   chunks=[[SimpleNamespace(tokens=new, prefix=cached) for cached, new in rank]
+                                           for rank in chunks])
+
+            def original_plan(self, clock, ranks, in_flight):
+                self_test.assertEqual((self, clock, ranks, in_flight), (planner, 12.5, states, True))
+                return plan
+
+            def begin_pass(self, running_batch):
+                self_test.assertEqual((self, running_batch), (policy, "batch"))
+                return steplog.around_tcp_slo_plan(original_plan, planner, 12.5, states, True)
+
+            self.assertIs(steplog.around_tcp_slo_begin_pass(begin_pass, policy, "batch"), plan)
+
+        self_test = self
+        steplog.forward_gate.note_launch(41)                                  # the pass builds forward 42
+        with mock.patch.dict(sys.modules, FAKE_SGLANG | FAKE_TCP_SLO):
+            schedule(8, [(["p"], []), ([], [900, 70])], [[], []], 31.25)      # held: the next chunks wait
+            schedule(11, [(["p"], []), (["q"], [901, 71])], [[(0, 512)], [(4096, 300), (0, 212)]], 63.5)
+            schedule(7, [([], [513]), ([], [902, 72])], [[], []], 31.5)       # decodes only
+            for _ in range(3):                                                # nothing left: only the first is logged
+                schedule(7, [([], []), ([], [])], [[], []], 0.0)
+            schedule(5, [(["r"], []), (["s"], [])], [[(0, 512)], [(0, 512)]], 47.0)
+        records = self.records()
+        for record in records:
+            self.assertGreater(record.pop("time_ns"), 0)
+            self.assertLessEqual(0, record.pop("plan_ms"))
+            self.assertLess(record.pop("pass_ms"), 1000)
+            self.assertEqual((record.pop("record"), record.pop("forward_ct")), ("delayer_decision", 42))
+        keys = ("allow", "reason", "prefillable", "planned", "decode_kv", "predicted_ms")
+        self.assertEqual([tuple(record[key] for key in keys) for record in records], [
+            (False, "delay", "mixed", [], [900, 70], 31.25),
+            (True, "ski_rental", "all", [[4096, 300], [0, 212]], [901, 71], 63.5),
+            (True, "", "none", [], [902, 72], 31.5),
+            (True, "", "none", [], [], 0.0),
+            (True, "idle", "all", [[0, 512]], [], 47.0)])
+
 
 @unittest.skipUnless(importlib.util.find_spec("sglang"), "SGLang does not import here; runs on the pod")
 class HookTargetTest(unittest.TestCase):
@@ -303,8 +351,10 @@ class HookTargetTest(unittest.TestCase):
         AROUND, the return value for AFTER), self and the required ones by position, the optional
         ones by name."""
         has_atom_delayer = importlib.util.find_spec(steplog.ATOM_DELAYER_MODULE) is not None
+        has_tcp_slo = importlib.util.find_spec(steplog.TCP_SLO_MODULE) is not None
         for target, hook in (steplog.AROUND_HOOKS | steplog.AFTER_HOOKS
-                             | (steplog.ATOM_AFTER_HOOKS if has_atom_delayer else {})).items():
+                             | (steplog.ATOM_AFTER_HOOKS if has_atom_delayer else {})
+                             | (steplog.TCP_SLO_AROUND_HOOKS if has_tcp_slo else {})).items():
             with self.subTest(target=target):
                 parameters = list(inspect.signature(pkgutil.resolve_name(target)).parameters.values())
                 required = [p for p in parameters if p.kind is p.POSITIONAL_OR_KEYWORD and p.default is p.empty]

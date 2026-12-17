@@ -51,6 +51,9 @@ CONFIG = {
                  "alignments": {"none": [{}], "atom": [{"target_fill": 0.9, "ttft_max_ticks": 200}]},
                  "arms": ["separate-none", "mixed-atom"], "chunk_tokens": [8], "seeds": [0],
                  "loads": {"rates": [12.0]}, "checks": {"min_hit_share": 0.9}},
+        "planned": {"layouts": ["T-D2"], "batching": ["mixed"],
+                    "alignments": {"none": [{}], "tcp_slo": [{"ttft_ms": 5000}]}, "chunk_tokens": [8], "seeds": [0],
+                    "loads": {"rates": [12.0]}, "reference_arm": "mixed-none"},
         "pilot": {"layouts": ["T-D2"], "batching": ["separate"], "alignments": {"none": [{}]}, "chunk_tokens": [8],
                   "seeds": [0], "loads": {"search": {"start": 4.0, "factor": 2.0, "min_rate": 1.0, "max_rate": 8.0,
                                                      "bisection_steps": 1}},
@@ -82,6 +85,7 @@ class FakeLauncher:
         command, _ = engine.build_server_command(engine_config, platform_config, load_name, run_dir)
         assert ("--enable-mixed-chunk" in command) == mixed, command
         assert ("--enable-atom-prefill-delayer" in command) == ("atom" in load_name), command
+        assert ("--tcp-slo-cost-model" in command) == ("tcpslo" in load_name), command
         fake = FakeEngine(run_dir / engine.PLUGIN_LOGS_SUBDIR, 2, ITERATION_S, self.gate_dir,
                           chunk_tokens=load["chunked_prefill_size"] // 2, separate_batching=not mixed,
                           prefix_cache=not self.fail_hits)
@@ -170,6 +174,36 @@ class E3PlanTest(unittest.TestCase):
                          {"sglang-p6", "sglang-p30", "sglang-p150",
                           *(f"atom-f{fill}-t{ticks}" for fill in (0.3, 0.6, 0.9) for ticks in (6, 30, 200)),
                           *(f"workaware-f0.9-t{ticks}-w5235" for ticks in (6, 30, 200))})
+
+
+    def test_the_tcp_slo_campaigns(self):
+        result = e3_plan.plan(REAL, "tcp_slo")
+        self.assertEqual([spec.name for spec in result.engines],
+                         ["S-D4-mixed-none-c512", "S-D4-separate-atom-f0.9-t200-c4096", "S-D4-mixed-none-c4096",
+                          "S-D4-mixed-tcpslo-s5000-c4096", "S-D4-mixed-tcpslo-s2000-c4096"])
+        costs = Path(e3_plan.__file__).resolve().parent / "tcp_slo_costs.json"
+        for spec, ttft_ms in zip(result.engines[3:], (5000, 2000)):
+            self.assertEqual(spec.load_flags(), {"chunked_prefill_size": 16384, "enable_mixed_chunk": True,
+                                                 "tcp_slo_cost_model": str(costs), "tcp_slo_tbt_ratio": 0,
+                                                 "tcp_slo_late_tolerance": 0.2, "tcp_slo_ttft_ms": ttft_ms})
+        # The same atom engine as sweep's at this chunk budget.
+        sweep = {spec.name: spec.load_flags() for spec in e3_plan.plan(REAL, "sweep").engines}
+        self.assertEqual(result.engines[1].load_flags()["atom_prefill_delayer_ttft_max_ticks"], 200)
+        self.assertEqual({key: value for key, value in result.engines[1].load_flags().items()
+                          if key != "chunked_prefill_size"},
+                         {key: value for key, value in sweep["S-D4-separate-atom-f0.9-t200-c512"].items()
+                          if key != "chunked_prefill_size"})
+        self.assertEqual([[run.name for run in runs] for runs in result.runs.values()], [["L1-s0"]] * 5)
+        # Paired with the campaign's own reference; another campaign with the analysis's.
+        self.assertEqual(result.config["analysis"]["reference_arm"], "mixed-none")
+        self.assertEqual(e3_plan.plan(REAL, "sweep").config["analysis"]["reference_arm"], "separate-none")
+        self.assertEqual(REAL["analysis"]["reference_arm"], "separate-none")
+        [smoke] = e3_plan.plan(REAL, "smoke_tcp_slo").engines
+        self.assertEqual((smoke.name, smoke.load_flags()), (result.engines[3].name, result.engines[3].load_flags()))
+        # The constants hold for the layout the arm runs on.
+        constants = json.loads(costs.read_text())["constants"]
+        self.assertEqual((constants["ep_size"], constants["attn_tp"], constants["ep_size"] // constants["attn_tp"]),
+                         (smoke.ep_size, smoke.attn_tp_size, smoke.attn_dp_size))
 
 
 class E3WorkloadTest(unittest.TestCase):
@@ -585,6 +619,48 @@ class E3RunTest(unittest.TestCase):
             by_arm = {row["arm"]: row for row in csv.DictReader(source)}
         self.assertEqual((by_arm["separate-none-c8"]["d_holds"], json.loads(
             by_arm["mixed-atom-f0.9-t200-c8"]["d_hold_passes"])["p99"]), ("", 2))
+
+    def test_sarathi_tcp_slo_end_to_end(self):
+        self.assertEqual(self.run_campaign("planned")["not_finished"], [])
+        campaign_dir = self.results / "planned"
+        write_fits(self.root / "e1" / "small" / "fits.csv", batching="mixed")
+        self.assertIn("T-D2-mixed-tcpslo-s5000-c8", [name for name, _ in self.launcher.fakes])
+        text = summarize.summarize_campaign(campaign_dir, work_weight=100.0)
+        self.assertRegex(text, r"mixed-tcpslo-s5000-c8 +12 s0: FAIL plans: no pass with every replica's plan")
+        # The fake engine plans nothing: the plans of the forwards it ran, held every fifth pass without a chunk, replica
+        # 1's other than replica 0's at two passes of the window.
+        engine_dir = campaign_dir / "T-D2-mixed-tcpslo-s5000-c8-1"
+        run = json.loads((engine_dir / "records.jsonl").read_text().splitlines()[-1])
+        paths = [engine_dir / "plugin_logs" / "steplog" / f"rank{rank}.jsonl" for rank in range(2)]
+        steps = [[row for row in map(json.loads, path.read_text().splitlines()) if row["record"] == "step"]
+                 for path in paths]
+        window = [step["forward_ct"] for step in steps[0]
+                  if run["warmup_end_ns"] <= step["launch_ns"] < run["measured_end_ns"]]
+        chunked = {step["forward_ct"] for rows in steps for step in rows if step["chunks"]}
+        for rank, path in enumerate(paths):
+            with path.open("a") as step_log:
+                for step in steps[rank]:
+                    forward = step["forward_ct"]
+                    held = forward % 5 == 0 and forward not in chunked
+                    step_log.write(json.dumps({
+                        "record": "delayer_decision", "time_ns": step["launch_ns"], "allow": not held,
+                        "reason": "delay" if held else "deadline" if forward in chunked else "", "prefillable": "mixed",
+                        "forward_ct": forward, "decode_kv": [100] * step["decodes"],
+                        "planned": [[chunk["prefix_tokens"], chunk["chunk_tokens"]] for chunk in step["chunks"]],
+                        "predicted_ms": 1e3 * ITERATION_S + (rank == 1 and forward in (window[3], window[8])),
+                        "plan_ms": 0.1, "pass_ms": 0.3}) + "\n")
+        text = summarize.summarize_campaign(campaign_dir, work_weight=100.0)
+        self.assertRegex(text, r"mixed-tcpslo-s5000-c8 +12 s0: \d+ holds, .*, cap \d+\.\d%, .*deadline \d+")
+        plans = text[text.index("PLANS ("):text.index("PAIRED BOOTSTRAP")]
+        self.assertRegex(plans, rf"mixed-tcpslo-s5000-c8 +12 s0: plans: {len(window)} passes, DIFFERENT on 2 "
+                                r"replicas; \d+ with chunks, 100\.0% run as planned")
+        self.assertRegex(plans, r" FAIL plans: the replicas' differ at 2 passes, first at forward "
+                                rf"{window[3]}\n")
+        self.assertRegex(plans, r" refit: not computed \(")
+        self.assertNotIn("mixed-none-c8", plans)
+        # The campaign's own reference arm.
+        self.assertIn("PAIRED BOOTSTRAP vs mixed-none ", text)
+        self.assertIn("PAIRED TRAJECTORIES vs mixed-none ", text)
 
     def check_trajectory_tables(self, campaign_dir: Path, turns_by_arm: dict[str, list[dict]]) -> None:
         """The agentic metrics' CSVs against the turn logs: every measured turn a thought, the trajectories those

@@ -2,7 +2,8 @@
 must catch (lockstep break, wrong leader, failed all-reduce, hang, short client, unarmed decode interval); and
 native/p1_check.sh itself, run in the foreground against tests/fake_p1_sglang.py behind a fake venv python: engines
 started and stopped per arm, the clients, the abort, gsm8k, the summary, and a resumed run that skips the arms done.
-The same for phase 2's p2_check.sh: the cost balancing's checks and the skewed client (p2_skew.py)."""
+The same for phase 2's p2_check.sh: the cost balancing's checks and the skewed client (p2_skew.py); and for
+tcpslo_check.sh: sarathi-tcp-slo's plans in the step log (tcp_slo_log.py)."""
 import json
 import os
 import re
@@ -19,12 +20,14 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fake_p1_sglang import balance_lines, delayer_lines, log_line  # noqa: E402
+from fake_step_log import draw_passes, simple_ms, write_step_log  # noqa: E402
 
 from agentic_prefill import p1_check  # noqa: E402
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 SCRIPT = REPOSITORY / "agentic_prefill" / "native" / "p1_check.sh"
 P2_SCRIPT = SCRIPT.with_name("p2_check.sh")
+TCPSLO_SCRIPT = SCRIPT.with_name("tcpslo_check.sh")
 FAKE = Path(__file__).resolve().parent / "fake_p1_sglang.py"
 CLIENT_PROMPTS = {"c2": 32, "c32": 192, "c128": 512}
 RESULT = {"request_throughput": 1.5, "output_throughput": 321.0, "median_ttft_ms": 110.0, "p99_ttft_ms": 520.0,
@@ -160,6 +163,17 @@ class SummaryTest(unittest.TestCase):
 SKEW_CONTEXTS = (2048, 16384, 32768, 65536)
 
 
+def write_skew_result(directory: Path, cached_share: float = 1.0, rc: int | None = 0) -> None:
+    """The skewed client's exit, in status.txt (None: not run), and its skew.json; cached_share: the 64K replica's."""
+    if rc is not None:
+        with (directory / "status.txt").open("a") as status:
+            status.write(f"step skew rc={rc} s=100 prompts=0\n")
+    (directory / "skew.json").write_text(json.dumps({"replicas": [
+        {"replica": rank, "context": context, "turns": 20 - rank, "ttft_ms": [800.0 + rank, 1500.0],
+         "itl_ms": [10.0, 95.0], "cached_share": cached_share if rank == 3 else 1.0, "wrong_rank": 0}
+        for rank, context in enumerate(SKEW_CONTEXTS)]}) + "\n")
+
+
 def write_p2_arm(root: Path, name: str, balance: str = "5235", before: list[str] | None = None,
                  during: list[str] | None = None, cached_share: float = 1.0, skew_rc: int | None = 0,
                  accuracy: float = 0.925) -> Path:
@@ -175,13 +189,7 @@ def write_p2_arm(root: Path, name: str, balance: str = "5235", before: list[str]
     window = "".join(line + "\n" for line in during)
     (directory / "server.log").write_text(head + window + "the end\n")
     (directory / "skew_window.txt").write_text(f"{len(head.encode())} {len((head + window).encode())}\n")
-    if skew_rc is not None:
-        with (directory / "status.txt").open("a") as status:
-            status.write(f"step skew rc={skew_rc} s=100 prompts=0\n")
-    (directory / "skew.json").write_text(json.dumps({"replicas": [
-        {"replica": rank, "context": context, "turns": 20 - rank, "ttft_ms": [800.0 + rank, 1500.0],
-         "itl_ms": [10.0, 95.0], "cached_share": cached_share if rank == 3 else 1.0, "wrong_rank": 0}
-        for rank, context in enumerate(SKEW_CONTEXTS)]}) + "\n")
+    write_skew_result(directory, cached_share, skew_rc)
     return directory
 
 
@@ -256,6 +264,51 @@ class P2SummaryTest(unittest.TestCase):
         write_p2_arm(self.root, "d4-sep-atom", balance="off", accuracy=0.93)
         write_p2_arm(self.root, "d4-sep-atom-w5235", accuracy=0.85)
         self.assertIn("WARN d4-sep-atom-w5235: gsm8k 0.850 < d4-sep-atom's 0.930 - 0.04", self.summary())
+
+
+class TCPSLOSummaryTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        (self.root / "meta.env").write_text("CHECK=tcpslo\nSGLANG_VERSION=1.0.1.dev8970+g5a1c0926b\nMODEL=test/model\n")
+
+    def write_arm(self, name: str, delayer: str = "tcpslo", accuracy: float = 0.925, **step_log) -> None:
+        directory = write_arm(self.root, name, delayer=delayer, accuracy=accuracy)
+        with (directory / "arm.env").open("a") as env:
+            env.write("CHECK=tcpslo\n")
+        write_skew_result(directory)
+        write_step_log(directory, draw_passes(300), predicted_ms=simple_ms if delayer == "tcpslo" else None, **step_log)
+
+    def test_passing_arms(self):
+        self.write_arm("d4-mixed-none", delayer="none")
+        self.write_arm("d4-mixed-tcpslo-s5000", measured_ms=lambda batches: 1.25 * simple_ms(batches))
+        text = p1_check.summarize(self.root)
+        self.assertTrue(text.startswith("TCPSLO CHECK  SGLang 1.0.1.dev8970+g5a1c0926b"))
+        self.assertIn("VERDICT: PASSED (2 arms)", text)   # 20% off under real expert routing: printed, no warning
+        self.assertRegex(text, r"d4-mixed-none +ok +0\.925/200 +300 passes; GPU busy 90%")
+        self.assertRegex(text, r"d4-mixed-tcpslo-s5000 +ok +0\.925/200 +plans: 300 passes, the same on 4 replicas; ")
+        self.assertRegex(text, r"d4-mixed-tcpslo-s5000 +pass time, .* decodes only 0\.80 ")
+        self.assertRegex(text, r"d4-mixed-tcpslo-s5000 +refit: not computed \(")
+        self.assertRegex(text, r"d4-mixed-tcpslo-s5000 +64K +17 +803/1500 +10/95")
+
+    def test_failures(self):
+        def other_plan(forward, rank, record):
+            return {**record, "predicted_ms": 1.0} if record["record"] == "delayer_decision" and (forward, rank) == (
+                20, 2) else record
+
+        def no_chunk(forward, rank, record):
+            return {**record, **({"chunks": []} if record["record"] == "step" else {"planned": []})}
+
+        self.write_arm("d4-mixed-none", delayer="none", accuracy=0.93)
+        self.write_arm("d4-mixed-tcpslo-s1", change=other_plan, accuracy=0.85)
+        self.write_arm("d4-mixed-tcpslo-s2", change=no_chunk)
+        self.write_arm("d4-mixed-tcpslo-s3", change=lambda forward, rank, record: None)
+        text = p1_check.summarize(self.root)
+        self.assertIn("FAIL d4-mixed-tcpslo-s1: plans: the replicas' differ at 1 passes, first at forward 20", text)
+        self.assertIn("WARN d4-mixed-tcpslo-s1: gsm8k 0.850 < d4-mixed-none's 0.930 - 0.04", text)
+        self.assertIn("FAIL d4-mixed-tcpslo-s2: plans: no pass with a chunk", text)
+        self.assertIn("FAIL d4-mixed-tcpslo-s3: plans: no pass with every replica's plan in the step log", text)
+        self.assertIn("VERDICT: FAILED (d4-mixed-tcpslo-s1, d4-mixed-tcpslo-s2, d4-mixed-tcpslo-s3)", text)
 
 
 def free_port() -> int:
@@ -381,6 +434,35 @@ exec "{sys.executable}" "$@"
         for arm in ("tp8-sep-atom-w5235", "tp8-sep-atom-i4-g5235", "d4-sep-atom-g", "d4-sep-sglang-q", "d4-sep-atom-w5235-i4"):
             refused = self.run_script("run", arm, script=P2_SCRIPT)   # no attention DP to weigh; not an arm
             self.assertEqual(refused.returncode, 2, arm)
+
+    def test_tcpslo(self):
+        self.environment["P2_SKEW_S"] = "1"
+        done = self.run_script("run", "--foreground", script=TCPSLO_SCRIPT)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("VERDICT: PASSED (3 arms)", done.stdout)
+        results = self.results.parent / "tcpslo_check"
+        summary = (results / "summary.txt").read_text()
+        self.assertTrue(summary.startswith("TCPSLO CHECK"))
+        self.assertIn("plans: 150 passes, the same on 4 replicas; 50 with chunks, 100.0% run as planned", summary)
+        none, slo, capped = ((results / arm / "server_command.txt").read_text() for arm in (
+            "d4-mixed-none", "d4-mixed-tcpslo-s5000", "d4-mixed-tcpslo-s5000-r10"))
+        for arm, command in (("d4-mixed-none", none), ("d4-mixed-tcpslo-s5000", slo)):
+            self.assertIn("SGLANG_PLUGINS=ivsg ", command)
+            self.assertIn(f"IVSG_LOG_DIR={results / arm / 'plugin_logs'} ", command)
+            self.assertNotIn("ROUND_ROBIN", command)   # real expert routing, for gsm8k
+            self.assertIn("--chunked-prefill-size 16384 ", command)
+            self.assertIn("--enable-mixed-chunk ", command)
+        self.assertNotIn("tcp-slo", none)
+        self.assertIn("--tcp-slo-ttft-ms 5000 --tcp-slo-tbt-ratio 10 ", capped)
+        # E3's tcp_slo arm: the same flags, whatever their order.
+        config = yaml.safe_load((REPOSITORY / "agentic_prefill" / "e3" / "e3.yaml").read_text())
+        for flag, value in config["alignments"]["tcp_slo"]["flags"].items():
+            value = REPOSITORY / value if flag == "tcp_slo_cost_model" else value
+            self.assertIn(f"--{flag.replace('_', '-')} {value} ", slo)
+        self.assertIn({"ttft_ms": 5000}, config["campaigns"]["tcp_slo"]["alignments"]["tcp_slo"])
+        self.assertIn("--tcp-slo-ttft-ms 5000 ", slo)
+        for arm in ("d4-sep-tcpslo-s5000", "tp8-mixed-tcpslo-s5000", "d4-mixed-tcpslo", "d4-mixed-tcpslo-s0"):
+            self.assertEqual(self.run_script("run", arm, script=TCPSLO_SCRIPT).returncode, 2, arm)
 
     def test_desync_fails_and_unknown_arm(self):
         self.environment["FAKE_P1_DESYNC_TP"] = "3"

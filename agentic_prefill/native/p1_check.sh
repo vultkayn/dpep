@@ -19,7 +19,9 @@
 # that decoded nothing, which mixed batching seldom runs: its arms use separate batching. 4 passes is arbitrary: the
 # check is that it holds decode passes, not its tuning. Any <d4|tp8>-<mixed|sep>-<none|sglang|atom|atom-i<N>> is an arm,
 # ATOM's with -q<ms> after it a limit on the oldest waiting request's age (atom[-i<N>]-q<ms>), and on d4
-# atom[-i<N>][-q<ms>]-<w|g><N>.
+# atom[-i<N>][-q<ms>]-<w|g><N>. d4-mixed-tcpslo-s<ms>[-r<N>] runs sarathi-tcp-slo in place of a delayer, its TTFT objective
+# <ms>, its TBT cap <N> decode-only passes (none without -r): tcpslo_check.sh's arms, which runs this script with
+# ATOM_CHECK=tcpslo, chunks of 16384 tokens (4096 per replica, E3's) and the ivsg step log on.
 # Each engine runs, with sglang.benchmark.serving (random-ids, 1K-8K prompt tokens, 64-512 output tokens, the same
 # requests in every arm, the cache flushed before each):
 #   c2     2 requests in flight, fewer than the 4 replicas: ranks without work beside ranks prefilling (32 requests)
@@ -44,8 +46,9 @@
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 SCRIPT=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
-CHECK=${ATOM_CHECK:-p1}                            # p2: p2_check.sh's arms, skewed client and results directory
-[[ $CHECK == p[12] ]] || { echo "ATOM_CHECK='$CHECK': p1 or p2" >&2; exit 2; }
+CHECK=${ATOM_CHECK:-p1}                            # p2, tcpslo: p2_check.sh's, tcpslo_check.sh's arms, skewed client and
+                                                   # results directory
+[[ $CHECK == p[12] || $CHECK == tcpslo ]] || { echo "ATOM_CHECK='$CHECK': p1, p2 or tcpslo" >&2; exit 2; }
 export ATOM_CHECK=$CHECK                           # the detached driver's, too
 COMMAND_NAME=agentic_prefill/native/${CHECK}_check.sh
 OUT=$IV_RESULTS/${CHECK}_check
@@ -54,9 +57,13 @@ PORT=${P1_PORT:-30000}
 URL=http://127.0.0.1:$PORT
 DEFAULT_ARMS=(d4-mixed-none d4-mixed-sglang d4-mixed-atom d4-sep-none d4-sep-atom-i4 tp8-sep-atom-i4)
 TOKEN_WEIGHT=5235                                  # p2's: e3.yaml's work_aware token_weight (its comment: the fit)
-[ "$CHECK" = p1 ] || DEFAULT_ARMS=(d4-sep-atom "d4-sep-atom-w$TOKEN_WEIGHT"
+[ "$CHECK" != p2 ] || DEFAULT_ARMS=(d4-sep-atom "d4-sep-atom-w$TOKEN_WEIGHT"
                                     d4-mixed-atom "d4-mixed-atom-w$TOKEN_WEIGHT"
                                     "d4-sep-atom-i4-q5000-g$TOKEN_WEIGHT")
+[ "$CHECK" != tcpslo ] || DEFAULT_ARMS=(d4-mixed-none d4-mixed-tcpslo-s5000 d4-mixed-tcpslo-s5000-r10)
+COST_MODEL=$IV_REPO/agentic_prefill/e3/tcp_slo_costs.json   # sarathi-tcp-slo's, E3's
+CHUNK_TOKENS=2048                                  # --chunked-prefill-size, over the replicas
+[ "$CHECK" != tcpslo ] || CHUNK_TOKENS=16384
 LOG_EVERY=200                                      # SGLANG_ATOM_PREFILL_DELAYER_LOG_EVERY: stats every 200 decisions
 READY_IDLE_TIMEOUT_S=${P1_READY_IDLE_TIMEOUT_S:-300}  # a start fails once server.log has not grown for this long
                                                     # (user, 2026-12-09): a server stuck before ready
@@ -71,7 +78,7 @@ GSM8K_QUESTIONS=${P1_GSM8K_QUESTIONS:-200}         # per arm; fewer if the file 
 # Every engine: configs/engine.yaml's server flags, less the client-side ones (skip_tokenizer_init: these clients send
 # text) and the context length (the model's own); the layout, batching and delayer are the arm's.
 COMMON=(--model-path "$MODEL" --host 127.0.0.1 --port "$PORT" --tp-size 8 --ep-size 8 --moe-a2a-backend none
-        --attention-backend flashinfer --max-running-requests 512 --chunked-prefill-size 2048)
+        --attention-backend flashinfer --max-running-requests 512 --chunked-prefill-size "$CHUNK_TOKENS")
 SERVER_PID=
 # This user's processes, by patterns anchored on the command line's start (pgrep -f reads the whole command line, so
 # an unanchored pattern also matches a shell, editor or grep that merely mentions it): SGLang's launcher and the
@@ -101,6 +108,8 @@ arm_spec() {
     INTERVAL=0
     BALANCE=off
     GATE=off
+    TTFT_MS=
+    TBT_RATIO=0
     case $delayer in
         none) ;;
         sglang) FLAGS+=(--enable-prefill-delayer) ;;
@@ -118,6 +127,13 @@ arm_spec() {
             [ -z "$option" ] || FLAGS+=(--atom-prefill-delayer-balance-token-weight "${BASH_REMATCH[7]}")
             [ -z "${BASH_REMATCH[4]}" ] || FLAGS+=(--atom-prefill-delayer-max-queue-ms "${BASH_REMATCH[4]}")
             [ "$INTERVAL" = 0 ] || FLAGS+=(--atom-prefill-delayer-decode-interval "$INTERVAL") ;;
+        tcpslo-*)
+            [[ $delayer =~ ^tcpslo-s([1-9][0-9]*)(-r([1-9][0-9]*))?$ ]] || return 1
+            [ "$layout-$batching" = d4-mixed ] || return 1   # the cost model's layout; its decodes run in every pass
+            TTFT_MS=${BASH_REMATCH[1]}
+            TBT_RATIO=${BASH_REMATCH[3]:-0}
+            FLAGS+=(--tcp-slo-cost-model "$COST_MODEL" --tcp-slo-ttft-ms "$TTFT_MS" --tcp-slo-tbt-ratio "$TBT_RATIO"
+                    --tcp-slo-late-tolerance 0.2) ;;
         *) return 1 ;;
     esac
     BATCHING=$batching
@@ -137,15 +153,19 @@ gsm8k_argv() {
            --num-shots 5 --parallel 128 --data-path "$GSM8K_DATA")
 }
 
-skew_argv() {   # skew_argv <arm dir>: sets SKEW, p2's client (agentic_prefill/p2_skew.py: what it sends)
+skew_argv() {   # skew_argv <arm dir>: sets SKEW, p2's and tcpslo's client (agentic_prefill/p2_skew.py: what it sends)
     SKEW=(python -m agentic_prefill.p2_skew --url "$URL" --output-file "$1/skew.json"
           --duration-s "${P2_SKEW_S:-90}")
 }
 
-server_env() {
+server_env() {   # server_env <arm dir>
     SERVER_ENV=(SGLANG_PLUGINS=none                 # an allow-list naming no plugin: ivsg is installed but not loaded
                 "SGLANG_MOE_CONFIG_DIR=$IV_MOE_CONFIGS"
                 "SGLANG_ATOM_PREFILL_DELAYER_LOG_EVERY=$LOG_EVERY")
+    [ "$CHECK" = tcpslo ] || return 0
+    # ivsg's step log, which needs the device timer: what each pass ran, beside its plan.
+    SERVER_ENV[0]=SGLANG_PLUGINS=ivsg
+    SERVER_ENV+=(SGLANG_ENABLE_METRICS_DEVICE_TIMER=1 "IVSG_LOG_DIR=$1/plugin_logs")
 }
 
 # Whether the server's launcher still runs (not a zombie awaiting this shell's wait).
@@ -165,7 +185,7 @@ server_group_running() {
 # /ready answers; fails if it exits first, or is not ready in time or before its log falls silent.
 start_server() {
     local dir=$1 deadline=$((SECONDS + READY_TIMEOUT_S)) log_size=-1 log_grew=$SECONDS size
-    server_env
+    server_env "$dir"
     printf '%q ' env "${SERVER_ENV[@]}" python -m sglang.launch_server "${COMMON[@]}" "${FLAGS[@]}" \
         > "$dir/server_command.txt"
     env "${SERVER_ENV[@]}" setsid python -m sglang.launch_server "${COMMON[@]}" "${FLAGS[@]}" \
@@ -234,7 +254,7 @@ abort_test() {   # abort_test <arm dir>: a client killed mid-run (its requests a
     step "$dir" abort_probe "$rc" "$start" 1
 }
 
-skew() {   # skew <arm dir>: p2's client, and the part of server.log it covers (skew_window.txt, in bytes)
+skew() {   # skew <arm dir>: the skewed client, and the part of server.log it covers (skew_window.txt, in bytes)
     local dir=$1 rc=0 start=$SECONDS from
     server_running || { step "$dir" skew down "$start" 0; return 0; }
     skew_argv "$dir"
@@ -264,12 +284,13 @@ run_arm() {
     mkdir -p "$dir"
     printf '%s\n' "ARM=$arm" "LAYOUT=$LAYOUT" "TP_SIZE=8" "ATTN_DP_SIZE=$ATTN_DP" "BATCHING=$BATCHING" \
         "DELAYER=$DELAYER" "DECODE_INTERVAL=$INTERVAL" "BALANCE=$BALANCE" "GATE=$GATE" "CHECK=$CHECK" "LOG_EVERY=$LOG_EVERY" \
-        "GSM8K_QUESTIONS=$GSM8K_QUESTIONS" \
+        "GSM8K_QUESTIONS=$GSM8K_QUESTIONS" "TTFT_MS=$TTFT_MS" "TBT_RATIO=$TBT_RATIO" \
         > "$dir/arm.env"
     what="$LAYOUT, $BATCHING batching, delayer $DELAYER"
     [ "$INTERVAL" = 0 ] || what+=", decode interval $INTERVAL"
     [ "$BALANCE" = off ] || what+=", cost balancing w $BALANCE"
     [ "$GATE" = off ] || what+=", cost gate"
+    [ -z "$TTFT_MS" ] || what+=", TTFT objective $TTFT_MS ms, TBT cap $TBT_RATIO (0: none)"
     echo "== $arm ($what): engine start $(date +%T), log $dir/server.log"
     if ! start_server "$dir"; then
         step "$dir" server_start 1 "$start" 0
@@ -297,7 +318,8 @@ check_arms() {
     local arm
     for arm in "$@"; do
         arm_spec "$arm" || { echo "unknown arm '$arm': <d4|tp8>-<mixed|sep>-<none|sglang|atom[-i<N>][-q<ms>]>," \
-                                     "d4-<mixed|sep>-atom[-i<N>][-q<ms>]-<w|g><N>" >&2; exit 2; }
+                                     "d4-<mixed|sep>-atom[-i<N>][-q<ms>]-<w|g><N>, d4-mixed-tcpslo-s<ms>[-r<N>]" >&2
+                              exit 2; }
     done
     [[ $GSM8K_QUESTIONS =~ ^[1-9][0-9]*$ ]] \
         || { echo "P1_GSM8K_QUESTIONS='$GSM8K_QUESTIONS': a number of questions, 1 or more" >&2; exit 2; }
@@ -352,7 +374,7 @@ case $ACTION in
         check_build
         # Only this user's processes: the host may run others'.
         if pgrep -u "$USER" -f "$DRIVER_PROCESS|$EXPERIMENT_PROCESS" > /dev/null; then
-            echo "a P1 or P2 check or an experiment's driver of yours is already running: stop it first"; exit 1
+            echo "a GPU check or an experiment's driver of yours is already running: stop it first"; exit 1
         fi
         if pgrep -u "$USER" -f "$SGLANG_PROCESSES" > /dev/null; then
             echo "an SGLang server of yours is already running (MoE tuning? an old run?): stop it first"; exit 1
@@ -381,7 +403,7 @@ case $ACTION in
         ;;
     stop)
         if pkill -TERM -u "$USER" -f "$DRIVER_PROCESS"; then echo "SIGTERM sent to the check's driver"
-        else echo "no P1 or P2 check running"; fi
+        else echo "no GPU check running"; fi
         # Its clients, so that it reaches its trap now (it stops its server there).
         pkill -INT -u "$USER" -f "$CLIENT_PROCESSES" || true
         PATTERN="$DRIVER_PROCESS|$SGLANG_PROCESSES"
@@ -400,9 +422,9 @@ case $ACTION in
     commands)
         [ $# -gt 0 ] || set -- "${DEFAULT_ARMS[@]}"
         check_arms "$@"
-        server_env
         for arm in "$@"; do
             arm_spec "$arm"
+            server_env "$OUT/$arm"
             echo "# $arm"
             printf '%q ' env "${SERVER_ENV[@]}" python -m sglang.launch_server "${COMMON[@]}" "${FLAGS[@]}"; echo
         done
@@ -412,7 +434,7 @@ case $ACTION in
             bench_argv "<dir>" "$name" "$concurrency" "$prompts" "$seed"
             printf '%q ' "${BENCH[@]}"; echo
         done
-        if [ "$CHECK" = p2 ]; then skew_argv "<dir>"; printf '%q ' "${SKEW[@]}"; echo; fi
+        if [ "$CHECK" != p1 ]; then skew_argv "<dir>"; printf '%q ' "${SKEW[@]}"; echo; fi
         gsm8k_argv
         printf '%q ' "${GSM8K[@]}"; echo
         ;;

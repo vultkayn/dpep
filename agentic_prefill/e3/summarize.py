@@ -23,12 +23,14 @@ measured_end_ns) (every forward of the window, not a sample), d replicas:
 The realized delay of the arms with a delayer (metrics.delay_metrics), from replica 0's delayer_decision records, the
 decision being the same on every replica: per hold its passes and ms, the ms per held pass, what released it and how
 often that was the policy's cap, the share of the window held, and per measured turn the time held before its first
-token.
+token. For sarathi-tcp-slo, a hold ends when the next planned pass runs; the section PLANS gives what tcp_slo_log.py says
+of its plans over the window: the same on every replica, run as planned, and the predicted against the measured times;
+and the cost model's refit, over all of the engine's passes.
 Goodput Γ per arm and target: metrics.crossing_rate over its λ (attainment pooled over seeds), per GPU. The paired
-bootstrap (metrics.paired_bootstrap): per λ and seed, each arm against analysis.reference_arm (same c), on the strict
-target. The agentic metrics (trajectories.py: each turn and session against its best effort, and each arm against the
-reference arm on the same sessions): sections TRAJECTORIES, THOUGHTS and PAIRED TRAJECTORIES, the same fits.csv giving
-a lone prefill's time.
+bootstrap (metrics.paired_bootstrap): per λ and seed, each arm against the reference arm (plan.reference_arm; same c),
+on the strict target. The agentic metrics (trajectories.py: each turn and session against its best effort, and each arm
+against the reference arm on the same sessions): sections TRAJECTORIES, THOUGHTS and PAIRED TRAJECTORIES, the same
+fits.csv giving a lone prefill's time.
 """
 import argparse
 import csv
@@ -39,6 +41,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
+from agentic_prefill import tcp_slo_log
 from agentic_prefill.e2.summarize import format_number, percentile, read_jsonl, write_csv
 from agentic_prefill.e3 import metrics
 from agentic_prefill.e3 import plan as e3_plan
@@ -187,13 +190,14 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
     config = e3_plan.read_config(campaign_dir / "e3.yaml")
     campaign = campaign_dir.name
     analysis = config["analysis"]
+    reference = e3_plan.reference_arm(config, campaign)
     targets = analysis["targets"]
     engines = {spec["name"]: spec for spec in plan_data["engines"]}
     fits_path = e1_fits or campaign_dir.parent.parent / "e1" / "small" / "fits.csv"
     weights = e1_work_weights(fits_path)
     configured = work_weight if work_weight is not None else analysis.get("work_weight_tokens")
     runs = latest_runs(campaign_dir)
-    rows, turns_by_run, step_cache, delay_cache = [], {}, {}, {}
+    rows, turns_by_run, step_cache, delay_cache, pass_cache = [], {}, {}, {}, {}
     for (engine_name, run_name), record in sorted(runs.items()):
         spec = engines[engine_name]
         turns = read_turns(record["engine_dir"] / "turns" / f"{run_name}.jsonl.gz")
@@ -213,6 +217,15 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
                     first_chunks_ns(step_cache[record["engine_dir"]]) if spec["alignment"] == "sglang" else None)
             decisions, first_chunk_ns = delay_cache[record["engine_dir"]]
             delay = metrics.delay_metrics(decisions, turns, record, first_chunk_ns)
+        plans = None
+        if spec["alignment"] == "tcp_slo":
+            if record["engine_dir"] not in pass_cache:
+                pass_cache[record["engine_dir"]] = tcp_slo_log.read_passes(
+                    record["engine_dir"], spec["attn_dp_size"], steps=step_cache[record["engine_dir"]])
+            passes = pass_cache[record["engine_dir"]]
+            plans = tcp_slo_log.plan_lines([one for one in passes if record["warmup_end_ns"] <= one["launch_ns"]
+                                            < record["measured_end_ns"]], spec["attn_dp_size"])
+            plans[0].append(tcp_slo_log.refit_line(passes))
         arm = engine_name[len(spec["layout"]) + 1:]
         rows.append({"engine": engine_name, "arm": arm, "batching": spec["batching"], "alignment": spec["alignment"],
                      "c": spec["chunk_tokens"], "run": run_name, "rate": record["rate"], "seed": record["seed"],
@@ -221,7 +234,7 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
                      "work_weight": weight, **{f"m_{key}": value for key, value in result.items()},
                      **{f"s_{key}": value for key, value in mech.items()},
                      **{f"d_{key}": value for key, value in (delay or {}).items()},
-                     "_metrics": result, "_mech": mech, "_delay": delay})
+                     "_metrics": result, "_mech": mech, "_delay": delay, "_plans": plans})
     csv_rows = [{key: (json.dumps(value) if isinstance(value, (dict, list)) else value)
                  for key, value in row.items() if not key.startswith("_")} for row in rows]
     if csv_rows:
@@ -320,7 +333,8 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
         lines += ["", "REALIZED DELAY (every scheduling pass of the measured window; mean/p50/p75/p99): holds begun in it; "
                       "passes held; ms held; ms per held pass; % of the held passes that were ATOM's decode interval's, "
                       "which its cap does not count; share of the window held; % of holds at the policy's cap "
-                      "(SGLang max_delay_passes, ATOM ttft_max_ticks); what released them; per completed turn, ms held "
+                      "(SGLang max_delay_passes, ATOM ttft_max_ticks, tcpslo's TTFT objective); what released them; per "
+                      "completed turn, ms held "
                       "between its issue and its first token (SGLang: its first chunk, later ones being never held)"]
     for row in delayed:
         delay, head = row["_delay"], f"{row['arm']:<32} {row['rate']:>7.4g} s{row['seed']}: "
@@ -336,7 +350,17 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
                          + " ".join(f"{reason} {count}" for reason, count in delay["released"].items())
                          + f"; turns {five_text(delay['turn_held_ms'])} ms")
 
-    reference = analysis["reference_arm"]
+    planned = [row for row in rows if row["_plans"] is not None]
+    if planned:
+        lines += ["", "PLANS (sarathi-tcp-slo, every pass of the measured window; tcp_slo_log.py): the replicas' plans, "
+                      "and the chunks run as planned; decisions; planning time; the cost model's pass times over the "
+                      "measured ones; the factors that fit it to all of the engine's passes"]
+    for row in planned:
+        head = f"{row['arm']:<32} {row['rate']:>7.4g} s{row['seed']}: "
+        texts, failures, warnings = row["_plans"]
+        lines += [head + text for text in [*texts, *(f"FAIL {failure}" for failure in failures),
+                                           *(f"WARN {warning}" for warning in warnings)]]
+
     comparisons = []
     for row in rows:
         reference_arm = f"{reference}-c{row['c']}"
@@ -387,7 +411,7 @@ def trajectory_lines(campaign_dir: Path, config: dict, rows: list[dict], runs: d
     for name, table in trajectories.tables(arm_runs).items():
         if table:
             write_csv(campaign_dir / f"{name}.csv", table)
-    return trajectories.summary_lines(arm_runs, effort, fit, analysis["reference_arm"],
+    return trajectories.summary_lines(arm_runs, effort, fit, e3_plan.reference_arm(config, campaign_dir.name),
                                       analysis["bootstrap_resamples"], analysis["bootstrap_seed"])
 
 

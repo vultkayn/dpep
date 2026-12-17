@@ -1,0 +1,54 @@
+{
+  "format": "tcp-slo-costs/1",
+  "source": {
+    "options": [
+      "--config",
+      "cost-calibration/qwen3_30b_a100_scaling.yaml",
+      "--workers",
+      "4",
+      "--attn-tp",
+      "2",
+      "--decode-graph-max-bs",
+      "128"
+    ],
+    "configs": {
+      "qwen3_30b_a100_4w.yaml": "d40257fd65ae37546eb405bca4916c6ca95d4bc9f94e14d0285ddc8eebd015cc",
+      "qwen3_30b_a100_ep.yaml": "a9b0181fc8639f6a5a1b40a60621f72de6b45144adb6306f1e914d59e287eccb",
+      "qwen3_30b_a100_attn_tp.yaml": "fc4a0c307eeefee4c1c32c7caf5a4c6c5148f9f946b4d3e3c03a28adc16fc9ad",
+      "qwen3_30b_a100_memory.yaml": "1436beec74e105746cb4c4e8be42d618588425cc584d798152e72e7cb03d9e23",
+      "qwen3_30b_a100_scaling.yaml": "c7a3c29b8a01018bbab1cce949ae711242d848a8171f2aaa9fac2189edda7483"
+    }
+  },
+  "constants": {
+    "alpha": 0.01306035,
+    "beta": 8e-06,
+    "beta_decode": 2.83522e-05,
+    "attn_scale": 1,
+    "gamma": 0.00635472,
+    "latency": 2.536868,
+    "latency_prefill": 2.28427,
+    "moe_intercept": 25.2924,
+    "moe_per_token": 0.0086923,
+    "moe_staircase_width": 2048,
+    "moe_per_unpadded_token": 0.0164004,
+    "moe_replicated_intercept": 1.00576,
+    "moe_replicated_per_token": 0.000256557,
+    "ep_transfer_intercept": 1.7826,
+    "ep_transfer_per_token": 0.0029497183333333336,
+    "prefill_graph_padding": true,
+    "decode_graph_padding": true,
+    "decode_graph_max_bs": 128,
+    "attn_tile_tokens": 16,
+    "attn_wave_slots": 108,
+    "attn_kv_heads": 2,
+    "beta_wave": 0.00165801,
+    "alpha_wave": 0.000796864,
+    "omega_wave": 0.458242,
+    "attn_split_tiles": 108,
+    "attn_min_kv_chunk": 128,
+    "attn_tp_transfer_intercept": 1.58,
+    "attn_tp_transfer_per_token": 0.00337,
+    "attn_tp": 2,
+    "ep_size": 8
+  }
+}

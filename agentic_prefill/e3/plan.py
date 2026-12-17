@@ -26,9 +26,11 @@ from pathlib import Path
 import yaml
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "e3.yaml"
+REPOSITORY = Path(__file__).resolve().parents[2]
+FILE_FLAGS = ("tcp_slo_cost_model",)   # launch flags naming a file, relative to the repository in e3.yaml
 BATCHING_MODES = ("separate", "mixed")
 GRID_KEYS = ("layouts", "batching", "alignments", "chunk_tokens", "seeds", "loads")
-OPTIONAL_KEYS = ("arms", "exclude", "pacing", "checks")
+OPTIONAL_KEYS = ("arms", "exclude", "pacing", "checks", "reference_arm")
 PILOT_FILE = "pilot.json"
 
 
@@ -41,7 +43,7 @@ class EngineSpec:
     tp_size: int
     ep_size: int
     batching: str
-    alignment: str                # none, sglang, atom, work_aware
+    alignment: str                # none, sglang, atom, work_aware, tcp_slo
     setting: tuple                # the alignment's setting, ((key, value), ...)
     alignment_flags: tuple        # its launch flags, ((flag, value), ...)
     chunk_tokens: int             # c, the per-replica chunk budget
@@ -103,7 +105,8 @@ def read_config(path: Path = DEFAULT_CONFIG) -> dict:
 
 
 def campaign_config(config: dict, campaign: str) -> dict:
-    """e3.yaml with the campaign's grid under `grid`, its pacing overrides applied and its checks under `checks`."""
+    """e3.yaml with the campaign's grid under `grid`, its pacing and reference arm in place of the general ones and its
+    checks under `checks`."""
     assert campaign in config["campaigns"], (campaign, "not in", list(config["campaigns"]))
     resolved = copy.deepcopy(config)
     overrides = copy.deepcopy(config["campaigns"][campaign])
@@ -111,6 +114,8 @@ def campaign_config(config: dict, campaign: str) -> dict:
     resolved["checks"] = overrides.pop("checks", {})
     resolved["arms"] = overrides.pop("arms", None)
     resolved["exclude"] = overrides.pop("exclude", [])
+    resolved["analysis"]["reference_arm"] = reference_arm(config, campaign)
+    overrides.pop("reference_arm", None)
     assert set(overrides) == set(GRID_KEYS), (campaign, sorted(overrides), "expected", sorted(GRID_KEYS))
     loads = overrides["loads"]
     assert sum(key in loads for key in ("rates", "knee_factors", "search")) == 1, (campaign, loads)
@@ -119,6 +124,11 @@ def campaign_config(config: dict, campaign: str) -> dict:
     resolved["grid"] = overrides
     resolved["campaign"] = campaign
     return resolved
+
+
+def reference_arm(config: dict, campaign: str) -> str:
+    """The arm the campaign's others are compared with: its own `reference_arm`, else the analysis's."""
+    return config["campaigns"].get(campaign, {}).get("reference_arm", config["analysis"]["reference_arm"])
 
 
 def alignment_label(config: dict, alignment: str, setting: dict) -> str:
@@ -130,7 +140,8 @@ def alignment_label(config: dict, alignment: str, setting: dict) -> str:
 
 def alignment_flags(config: dict, alignment: str, setting: dict) -> dict:
     entry = config["alignments"][alignment]
-    return {**entry["flags"], **{entry["setting_flags"][key]: value for key, value in setting.items()}}
+    flags = {**entry["flags"], **{entry["setting_flags"][key]: value for key, value in setting.items()}}
+    return {flag: str(REPOSITORY / value) if flag in FILE_FLAGS else value for flag, value in flags.items()}
 
 
 def excluded_by(spec: EngineSpec, entry: dict) -> bool:

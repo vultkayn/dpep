@@ -61,6 +61,17 @@ alignments:
       ttft_max_ticks: atom_prefill_delayer_ttft_max_ticks
       token_weight: atom_prefill_delayer_balance_token_weight
     label: {target_fill: f, ttft_max_ticks: t, token_weight: w}
+  # tcp_slo: sarathi-tcp-slo, the simulator's policy (thunderagent-replay policies/sarathi_tcp_slo.py), ported to SGLang.
+  # Decodes run in every pass; the replicas' chunks are planned together, packed into passes whose replicas cost the same,
+  # and such a pass waits until the total wait of its requests equals the stall it adds to the decodes (ski rental) or a
+  # TTFT objective requires it. Under mixed batching only. tcp_slo_cost_model: the cost model's constants at S-D4, written
+  # by thunderagent-replay's export_tcp_slo_costs.py (branch tcp-slo-port; its options are in the file), not measured at
+  # this layout: smoke_tcp_slo compares its pass times with the node's. As in the simulator's runs: no TBT cap (ratio 0),
+  # and a prefill predicted to miss its objective by more than 20% of it has no deadline any more (the default, not tuned).
+  tcp_slo:
+    flags: {tcp_slo_cost_model: agentic_prefill/e3/tcp_slo_costs.json, tcp_slo_tbt_ratio: 0, tcp_slo_late_tolerance: 0.2}
+    setting_flags: {ttft_ms: tcp_slo_ttft_ms}
+    label: {ttft_ms: s}
 
 workload:                # sessions.py: TraceLab sessions as E3 replays them
   sessions_file: agentic_prefill/e3/workload/tracelab_v0.0.2.json.gz
@@ -85,7 +96,7 @@ workload:                # sessions.py: TraceLab sessions as E3 replays them
                                # session's context (no cache-aware router here); the same in every run of a (seed, load)
 
 campaigns:               # python -m agentic_prefill.e3.run <campaign> [<campaign> ...]; each sets the grid, its loads, and
-                         # may override `pacing`
+                         # may override `pacing` and `reference_arm`
   smoke:                 # ~20 min (estimate): two engines, every step of the driver, one short run each
     layouts: [S-D4]
     batching: [separate, mixed]
@@ -154,6 +165,31 @@ campaigns:               # python -m agentic_prefill.e3.run <campaign> [<campaig
     seeds: [0]
     loads: {knee_factors: [1.0], from: pilot}
 
+  smoke_tcp_slo:         # ~10 min (estimate): tcp_slo's engine at a 5 s objective, at its load, in short: the policy beside
+    layouts: [S-D4]      # the ivsg plugins (a session's first turn is planned with its mock prefix cached:
+    batching: [mixed]    # ivsg.mock_prefix), and its cost model's pass times against the node's, with the factors that
+    alignments: {tcp_slo: [{ttft_ms: 5000}]}   # correct them (the summary's PLANS): past 10% (median), tcp_slo waits for
+    chunk_tokens: [4096]                       # tcp_slo_costs.json corrected by tcp_slo_log.py scale
+    seeds: [0]
+    loads: {knee_factors: [1.0], from: pilot}
+    pacing: {warmup_s: 60, measured_s: 60, drain_s: 60, engine_warmup_s: 20}
+    reference_arm: mixed-none
+    checks: {min_hit_share: 0.9}
+  tcp_slo:               # ~1.3 h (estimate): sarathi-tcp-slo at the knee beside its references on the same build: mixed
+    layouts: [S-D4]      # batching without a delayer at the same chunk budget and at 512, and ATOM's delayer as sweep
+    batching: [separate, mixed]       # runs it. Two TTFT objectives: 5 s, the simulator runs', and 2 s, within the
+    alignments:                       # strict target's S_first (1-3 s)
+      none: [{}]
+      atom: [{target_fill: 0.9, ttft_max_ticks: 200}]
+      tcp_slo: [{ttft_ms: 5000}, {ttft_ms: 2000}]
+    arms: [mixed-none, separate-atom, mixed-tcp_slo]
+    chunk_tokens: [512, 4096]
+    exclude:
+      - {chunk_tokens: [512], alignment: [atom, tcp_slo]}
+    seeds: [0]
+    loads: {knee_factors: [1.0], from: pilot}
+    reference_arm: mixed-none         # the paired comparisons' (analysis.reference_arm is separate-none, not run here)
+
 pacing:
   warmup_s: 180          # the protocol's 3 min warm-up: turns issued before it are not measured
   measured_s: 300        # then 5 min measured: the turns issued in [warmup_s, warmup_s + measured_s)
@@ -197,7 +233,7 @@ analysis:                # metrics.py, trajectories.py and summarize.py
     - {name: relaxed, ttft_base_s: 2.0, ttft_per_token_ms: 1.0, gap_factor: 10}
     - {name: loose, ttft_base_s: 5.0, ttft_per_token_ms: 2.0, gap_factor: 25}
   attainment: 0.95       # Γ: the largest λ at which attainment >= this (log-linear between the loads that bracket it)
-  reference_arm: separate-none   # the paired bootstrap's reference (SGLang's default)
+  reference_arm: separate-none   # the paired bootstrap's reference (SGLang's default), unless the campaign names one
   bootstrap_resamples: 1000
   bootstrap_seed: 0
   prefill_chunk_tokens: 512      # trajectories.py: the chunks of f, a turn's prefill served alone, the same for every

@@ -107,7 +107,8 @@ def run_metrics(turns: list[dict], run: dict, targets: list[dict], t_dec_s: floa
 # ----------------------------------------------------------------------------------------------- the delayers' holds
 
 
-DELAY_CAP_REASONS = {"wait_timeout", "ttft"}   # the release at SGLang's max_delay_passes, at ATOM's ttft_max_ticks
+# The release at SGLang's max_delay_passes, at ATOM's ttft_max_ticks, at sarathi-tcp-slo's TTFT objective.
+DELAY_CAP_REASONS = {"wait_timeout", "ttft", "deadline"}
 
 
 def prefill_holds(decisions: list[dict]) -> list[dict]:
@@ -147,8 +148,8 @@ def delay_metrics(decisions: list[dict], turns: list[dict], run: dict, first_chu
     turn_held_ms (five): per measured turn that completed, the time held between its issue and its first token, that is
     the delay the policy put in its TTFT (an upper bound: a replica without room would have kept it waiting anyway).
     first_chunk_ns, {rid: launch of its first chunk}, for SGLang's delayer: it holds admissions only, and a prefill
-    whose first chunk ran goes on whatever the decision, so its turn counts holds up to that launch. None for ATOM's,
-    which holds the next chunks too."""
+    whose first chunk ran goes on whatever the decision, so its turn counts holds up to that launch. None for ATOM's and
+    sarathi-tcp-slo, which hold the next chunks too."""
     start_ns, end_ns = run["warmup_end_ns"], run["measured_end_ns"]
     in_window = sum(start_ns <= decision["time_ns"] < end_ns for decision in decisions)
     every_hold = prefill_holds(decisions)

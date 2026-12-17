@@ -1,7 +1,8 @@
-"""The summary of agentic_prefill/native/p1_check.sh, the GPU check of phase 1 of the ATOM PrefillDelayer port, and of
-p2_check.sh, phase 2's (DP prefill cost balancing). Standard library only:
-    python3 -m agentic_prefill.p1_check <results>/p1_check      (or p2_check)
-Writes summary.txt into that directory and prints it: the lines to type back, from "P1 CHECK" (P2) to "VERDICT".
+"""The summary of agentic_prefill/native/p1_check.sh, the GPU check of phase 1 of the ATOM PrefillDelayer port, of
+p2_check.sh, phase 2's (DP prefill cost balancing), and of tcpslo_check.sh, sarathi-tcp-slo's. Standard library only, but
+for tcpslo_check's refit of the cost model (tcp_slo_log.py):
+    python3 -m agentic_prefill.p1_check <results>/p1_check      (or p2_check, tcpslo_check)
+Writes summary.txt into that directory and prints it: the lines to type back, from "P1 CHECK" (P2, TCPSLO) to "VERDICT".
 
 Every arm is one engine, its directory holding arm.env, status.txt (one line per step), server.log,
 bench_<client>.jsonl (sglang.benchmark.serving's result) and gsm8k.log. Samples: each client's statistics are
@@ -34,20 +35,27 @@ FAIL, per arm (then the verdict):
   - on, under p2's skewed client (p2_skew.py; server.log between skew_window.txt's offsets): the replica with the
     longest context never above the target. The counters are cumulative and logged every 50 balanced steps, so a
     window's are its last line less the last one before it;
-- p2's skewed client: not run, failed, a turn on another replica, or a turn that found less than 90% of its context
-  cached (there was then no skew to balance).
+- p2's and tcpslo's skewed client: not run, failed, a turn on another replica, or a turn that found less than 90% of its
+  context cached (there was then no skew to balance);
+- sarathi-tcp-slo (arm.env's DELAYER tcpslo; tcp_slo_log.py, over every pass of the step log): replicas whose plans
+  differ, a pass that ran more than its plan, no pass with a chunk.
 WARN: the cost gate on and no prefill released by it (fire_cost 0 at the last total); under the skewed client, another replica above the target more often than the longest context's, or no balance
 line in its window; tracebacks in server.log; no stats line at all; ranks whose last totals differ (the last line of
 one rank may be lost at the stop); gsm8k not run, or its accuracy more than the tolerance below the reference arm's
 (the first arm without a delayer that ran gsm8k; without one, the first whose balancing is off): GSM8K_TOLERANCE at
 GSM8K_QUESTIONS questions, times sqrt(GSM8K_QUESTIONS / n) at n, the fewer of the two arms' (a standard error scales as 1/sqrt(n)); gsm8k run on another number of questions
-than the reference arm's (a resumed run with another P1_GSM8K_QUESTIONS: not the same questions).
+than the reference arm's (a resumed run with another P1_GSM8K_QUESTIONS: not the same questions);
+sarathi-tcp-slo: more than 2% of its passes with chunks run with less than planned, or a pass with other decodes. Its
+cost model's pass times are printed beside the measured ones, without a check: the model describes balanced experts, and
+these engines route for real (gsm8k needs it). E3's smoke_tcp_slo checks them.
 """
 import json
 import math
 import re
 import sys
 from pathlib import Path
+
+from agentic_prefill import tcp_slo_log
 
 CLIENTS = ("c2", "c32", "c128")
 GSM8K_TOLERANCE = 0.04   # ~2 standard errors of an accuracy near 0.9 over GSM8K_QUESTIONS questions
@@ -360,7 +368,7 @@ def summarize_arm(directory: Path) -> dict:
         failures.append("the engine no longer ran after its clients (server.log)")
     log_bytes = (directory / "server.log").read_bytes() if (directory / "server.log").exists() else b""
     server_log = log_bytes.decode(errors="replace")
-    if env.get("CHECK") == "p2":
+    if env.get("CHECK") in ("p2", "tcpslo"):
         arm["skew"], skew_failures = skew_checks(directory, steps.get("skew"))
         failures += skew_failures
     tracebacks = server_log.count(TRACEBACK)
@@ -380,6 +388,18 @@ def summarize_arm(directory: Path) -> dict:
         arm["lines"] += lines
         failures += balance_failures
         warnings += balance_warnings
+    if env.get("CHECK") == "tcpslo":
+        dp_size = int(env.get("ATTN_DP_SIZE", 1))
+        planned = env.get("DELAYER") == "tcpslo"
+        passes = tcp_slo_log.read_passes(directory, dp_size, planned)
+        if planned:
+            lines, plan_failures, plan_warnings = tcp_slo_log.plan_lines(passes, dp_size, balanced_experts=False)
+            arm["lines"] += [*lines, tcp_slo_log.refit_line(passes)]
+            failures += plan_failures
+            warnings += plan_warnings
+        else:
+            busy = tcp_slo_log.gpu_busy(passes)
+            arm["lines"].append(f"{len(passes)} passes; GPU busy " + ("-" if busy is None else f"{busy:.0%}"))
     return arm
 
 

@@ -9,6 +9,9 @@ abort path needs a hook. A request that admission turns away leaves its prefix i
 ordinary evictable entry: the next pass matches it again, or instantiates it again if it was
 evicted meanwhile. Line numbers below are SGLang v0.5.22's.
 
+sarathi-tcp-slo (SGLang's --tcp-slo-cost-model) plans a request's chunks before its admission, so before its prefix
+is in the tree: around_cached_prefix, registered on a build that has the policy, tells it that the prefix is cached.
+
 Log: <IVSG_LOG_DIR>/mock_prefix/rank<attention-DP rank>.jsonl (ivsg.rank_log), records:
 - hooks: the targets below, written first;
 - mock_prefix: rid, prefix_tokens, start_ns and end_ns of the instantiation (host monotonic clock,
@@ -31,8 +34,10 @@ from ivsg.rank_log import write_rank_log_record
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.managers.schedule_policy import PrefillAdder
+    from sglang.srt.managers.tcp_slo_prefill import TCPSLOPrefill
 
 ADD_ONE_REQ_TARGET = "sglang.srt.managers.schedule_policy.PrefillAdder.add_one_req"
+CACHED_PREFIX_TARGET = "sglang.srt.managers.tcp_slo_prefill.TCPSLOPrefill.cached_prefix"
 
 
 def mock_prefix_tokens(req: Req) -> int:
@@ -104,3 +109,16 @@ def around_add_one_req(add_one_req: Callable, adder: PrefillAdder, req: Req, has
         if not instantiated:
             return AddReqResult.NO_TOKEN
     return add_one_req(adder, req, has_chunked_req, truncation_align_size)
+
+
+def around_cached_prefix(cached_prefix: Callable, policy: TCPSLOPrefill, req: Req) -> tuple[int, int]:
+    """AROUND TCPSLOPrefill.cached_prefix (tcp_slo_prefill.py), sarathi-tcp-slo's lookup of a waiting request in the tree:
+    (its cached tokens, those its admission takes from the KV room). A mock prefix counts as cached, as around_add_one_req
+    makes it at admission, and the part of it the tree does not hold yet as taken from the room. Without this the policy
+    would plan to compute it."""
+    cached, locked = cached_prefix(policy, req)
+    page_size = policy.scheduler.page_size
+    prefix_tokens = mock_prefix_tokens(req) // page_size * page_size
+    if req.to_finish is not None or cached >= prefix_tokens:
+        return cached, locked
+    return prefix_tokens, locked + prefix_tokens - cached
