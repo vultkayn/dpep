@@ -1,8 +1,9 @@
 """ivsg.mock_prefix (PLAN §5) against fake SGLang objects: the budget gate, one instantiation while
 the tree holds the prefix, a turned-away request never admitted, no lock taken by the plugin (the
 fake tree has no lock method); and ivsg.admission_gate, which it asks first: a held request until its
-release; and ivsg.forward_gate, asked next: a request held until its rank builds its forward. CPU only, no
-SGLang needed; from the repository root:
+release; and ivsg.forward_gate, asked next: a request held until its rank builds its forward. On a hybrid model,
+the mock state's slot too (tests/test_mock_state.py tests it on SGLang's own cache). CPU only, no SGLang needed;
+from the repository root:
     PYTHONPATH=~/thunderagent-replay python3 -m unittest discover -s tests
 The hook's target and parameters are checked against the real SGLang where it imports (the pod).
 """
@@ -44,6 +45,7 @@ class FakeRadixKey:
 class FakeInsertParams:
     key: FakeRadixKey
     value: list
+    mamba_value: int | None = None
 
 
 class FakeTreeCache:
@@ -54,6 +56,9 @@ class FakeTreeCache:
         self.prefixes: dict[tuple, list] = {}
         self.allocated_slots = 0
 
+    def supports_mamba(self) -> bool:
+        return False
+
     def insert(self, params: FakeInsertParams) -> None:
         assert len(params.value) == len(params.key.token_ids)
         self.prefixes[tuple(params.key.token_ids)] = params.value
@@ -62,6 +67,72 @@ class FakeTreeCache:
         """The longest held prefix of token_ids, at most max_prefix_len tokens."""
         return max((len(p) for p in self.prefixes if len(p) <= max_prefix_len and tuple(token_ids[:len(p)]) == p),
                    default=0)
+
+
+class FakeStateSlots:
+    """SGLang's MambaSlotAllocator: free slots, and those the waiting-queue walk set aside for its matches."""
+
+    def __init__(self, free: int, set_aside: int = 0):
+        self.free, self.set_aside = free, set_aside
+
+    def available_size(self) -> int:
+        return self.free
+
+    def alloc_group_end(self) -> None:
+        self.free, self.set_aside = self.free + self.set_aside, 0
+
+
+class FakeHybridTreeCache(FakeTreeCache):
+    """A hybrid model's tree: a prefix matches only if it holds a state slot. Cached states are evictable."""
+
+    def __init__(self, slots: FakeStateSlots, modes: dict | None = None):
+        super().__init__()
+        self.slots, self.states, self.req_to_token_pool = slots, {}, "table"
+        self.token_to_kv_pool_allocator = SimpleNamespace(
+            pools_share_memory=False, state_slots=slots,
+            state=SimpleNamespace(slots=slots, pending_request_slots=self.pending_request_slots))
+        self.components = {"MAMBA": SimpleNamespace(
+            **{"quantizes_checkpoints": False, "host_only_checkpoint": False, **(modes or {})},
+            _try_alloc_mamba_slot=self.take_state_slot, _free_mamba_value=self.free_state_slot)}
+
+    def supports_mamba(self) -> bool:
+        return True
+
+    def pending_request_slots(self, table: str, req: "FakeReq") -> int:
+        """Its working slot unless a match took it, and two tracking slots."""
+        assert table == self.req_to_token_pool
+        return 3 - req.holds_working_slot
+
+    def mamba_evictable_size(self) -> int:
+        return len(self.states)
+
+    def take_state_slot(self) -> str | None:
+        if self.slots.free == 0:
+            if not self.states:
+                return None
+            self.states.popitem()
+            self.slots.free += 1
+        self.slots.free -= 1
+        return "slot"
+
+    def free_state_slot(self, slot: str) -> None:
+        assert slot == "slot"
+        self.slots.free += 1
+
+    def insert(self, params: FakeInsertParams) -> SimpleNamespace:
+        super().insert(params)
+        assert params.mamba_value is not None   # commit_insert_component_data's
+        key = tuple(params.key.token_ids)
+        mamba_exist = key in self.states
+        self.states.setdefault(key, params.mamba_value)
+        return SimpleNamespace(mamba_exist=mamba_exist)
+
+    def matched_tokens(self, token_ids: list, max_prefix_len: int) -> int:
+        self.prefixes, kept = {p: s for p, s in self.prefixes.items() if p in self.states}, self.prefixes
+        try:
+            return super().matched_tokens(token_ids, max_prefix_len)
+        finally:
+            self.prefixes = kept
 
 
 def fake_alloc_token_slots(tree_cache: FakeTreeCache, num_tokens: int) -> list:
@@ -76,6 +147,7 @@ class FakeReq:
                  gate_id: str | None = None, release_forward_ct: int | None = None):
         self.rid, self.extra_key, self.cache_salt, self.prefix_len, self.to_finish = rid, None, None, 0, None
         self.origin_input_ids = list(range(n_tokens))   # one request per test, on a fresh tree
+        self.holds_working_slot = False                 # hybrid models
         self.kv_hints = None
         if prefix_tokens is not None:
             hints = requests.request_kv_hints(rid, prefix_tokens, gate_id, release_forward_ct)
@@ -85,6 +157,9 @@ class FakeReq:
     def init_next_round_input(self, tree_cache: FakeTreeCache) -> None:
         """As match_kv_cache: the longest held prefix, at most the input length - 1."""
         self.prefix_len = tree_cache.matched_tokens(self.origin_input_ids, len(self.origin_input_ids) - 1)
+        if tree_cache.supports_mamba() and self.prefix_len and not self.holds_working_slot:
+            assert tree_cache.take_state_slot() is not None   # finalize_match_result_in_cache's "Can not alloc"
+            self.holds_working_slot = True
 
 
 def fake_module(name: str, **attributes) -> types.ModuleType:
@@ -94,17 +169,19 @@ def fake_module(name: str, **attributes) -> types.ModuleType:
 
 
 FAKE_SGLANG = {name: fake_module(name) for name in ("sglang", "sglang.srt", "sglang.srt.managers",
-                                                     "sglang.srt.mem_cache")}
+                                                     "sglang.srt.mem_cache", "sglang.srt.mem_cache.unified_cache")}
 FAKE_SGLANG |= {
     "sglang.srt.managers.schedule_policy": fake_module("schedule_policy", AddReqResult=FakeAddReqResult),
     "sglang.srt.mem_cache.allocation": fake_module("allocation", alloc_token_slots=fake_alloc_token_slots),
     "sglang.srt.mem_cache.base_prefix_cache": fake_module("base_prefix_cache", InsertParams=FakeInsertParams),
     "sglang.srt.mem_cache.radix_cache": fake_module("radix_cache", RadixKey=FakeRadixKey),
+    "sglang.srt.mem_cache.unified_cache.component_type": fake_module("component_type",
+                                                                     ComponentType=SimpleNamespace(MAMBA="MAMBA")),
     "sglang.srt.runtime_context": fake_module("runtime_context",
                                               get_parallel=lambda: SimpleNamespace(attn_dp_rank=2, attn_tp_rank=0)),
 }
 with mock.patch.dict(sys.modules, FAKE_SGLANG):
-    for module_name in ("ivsg.rank_log", "ivsg.admission_gate", "ivsg.forward_gate", "ivsg.mock_prefix"):
+    for module_name in ("ivsg", "ivsg.rank_log", "ivsg.admission_gate", "ivsg.forward_gate", "ivsg.mock_prefix"):
         sys.modules.pop(module_name, None)
     mock_prefix = importlib.import_module("ivsg.mock_prefix")
     rank_log = sys.modules["ivsg.rank_log"]   # this file's instance, bound to the fakes above
@@ -295,6 +372,65 @@ class AroundAddOneReqTest(unittest.TestCase):
         req.kv_hints.actions[1].action_version = "2"
         with self.assertRaises(AssertionError):
             self.walk_pass(req)
+
+    def hybrid(self, slots: FakeStateSlots, **modes) -> FakeHybridTreeCache:
+        """The test's tree and adder for a hybrid model (tests/test_mock_state.py: the same on SGLang's own)."""
+        self.tree = FakeHybridTreeCache(slots, modes)
+        self.adder = SimpleNamespace(page_size=1, tree_cache=self.tree, rem_total_tokens=10 ** 6, can_run_list=[])
+        return self.tree
+
+    def test_a_hybrid_models_prefix_takes_one_state_slot(self):
+        slots = FakeStateSlots(free=10)
+        self.hybrid(slots)
+        req = FakeReq("hybrid", 610, prefix_tokens=600)
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.CONTINUE)
+        self.assertEqual(self.admissions, [(req, 600)])
+        self.assertEqual((self.tree.allocated_slots, len(self.tree.states), slots.free), (600, 1, 8))
+        self.walk_pass(req)   # the tree holds it, state included: nothing more
+        self.assertEqual((self.tree.allocated_slots, len(self.tree.states), slots.free), (600, 1, 8))
+        [record] = self.mock_prefix_records()
+        self.assertEqual((record["outcome"], record["free_state_slots"], "short_of" in record),
+                         ("instantiated", 8, False))
+
+    def test_a_hybrid_models_request_waits_for_state_slots(self):
+        slots = FakeStateSlots(free=1, set_aside=2)   # 3 of the 4 slots the mock state and the request take
+        self.hybrid(slots)
+        req = FakeReq("waits", 610, prefix_tokens=600)
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.NO_TOKEN)
+        self.assertEqual((self.admissions, self.tree.allocated_slots, self.tree.prefixes), ([], 0, {}))
+        self.assertEqual((self.mock_prefix_records()[0]["short_of"], slots.free), ("state_slots", 3))
+        slots.free += 1
+        self.assertEqual(self.walk_pass(req), FakeAddReqResult.CONTINUE)
+        self.assertEqual(self.admissions, [(req, 600)])
+        self.adder.can_run_list, other = [FakeReq("admitted", 610, prefix_tokens=600)], FakeReq("next", 620, 615)
+        slots.free = 6        # its own 4 and the admitted one's 3, less an evictable state: one too few
+        self.tree.states = {}
+        self.assertEqual(self.walk_pass(other), FakeAddReqResult.NO_TOKEN)
+
+    def test_a_hybrid_models_kv_shortage_is_named(self):
+        self.hybrid(FakeStateSlots(free=10))
+        self.adder.rem_total_tokens = 599
+        self.assertEqual(self.walk_pass(FakeReq("waits", 610, prefix_tokens=600)), FakeAddReqResult.NO_TOKEN)
+        self.assertEqual(self.mock_prefix_records()[0]["short_of"], "kv_tokens")
+
+    def test_a_state_evicted_alone_is_given_again(self):
+        slots = FakeStateSlots(free=10)
+        self.hybrid(slots)
+        self.walk_pass(FakeReq("first", 610, prefix_tokens=600))
+        self.tree.states.clear()          # the KV stays, which is no hit without its state
+        slots.free += 1
+        self.walk_pass(FakeReq("second", 610, prefix_tokens=600))
+        self.assertEqual([prefix_len for _, prefix_len in self.admissions], [600, 600])
+        self.assertEqual((len(self.tree.states), slots.free), (1, 10 - 1 - 2))   # the state, both working slots
+
+    def test_state_modes_without_plain_slots_fail(self):
+        for modes in ({"quantizes_checkpoints": True}, {"host_only_checkpoint": True}):
+            self.hybrid(FakeStateSlots(free=10), **modes)
+            with self.assertRaises(AssertionError):
+                self.walk_pass(FakeReq("mode", 610, prefix_tokens=600))
+        self.hybrid(FakeStateSlots(free=10)).token_to_kv_pool_allocator.pools_share_memory = True
+        with self.assertRaises(AssertionError):
+            self.walk_pass(FakeReq("mode", 610, prefix_tokens=600))
 
 
 @unittest.skipUnless(importlib.util.find_spec("sglang"), "SGLang does not import here; runs on the pod")
