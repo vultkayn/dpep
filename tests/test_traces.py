@@ -188,8 +188,8 @@ class MainCollectivesTest(unittest.TestCase):
                          [kernel["group"] for kernel in by_name])
 
 
-# A hybrid model's layers (Qwen3.5-35B-A3B), SGLang's kernel names at native.yaml's commit (from its source: no trace
-# yet): linear attention on a chunk and on decodes, full attention, and the MoE phase with its shared expert.
+# A hybrid model's layers (Qwen3.5-35B-A3B), SGLang's kernel names at native.yaml's commit (from its source; the shared
+# expert's gate from the census of E2's qwen35_smoke, 2026-12-17): linear attention on a chunk and on decodes, full attention, and the MoE phase with its shared expert.
 LINEAR_PREFILL_PART = ["rmsnorm", "gemm_in_proj", "fused_qkv_split_gdn_prefill_kernel", "_causal_conv1d_fwd_kernel",
                        "gdn_prefill_qkv_prepare_kernel", "l2norm_fwd_kernel", "fused_gdn_gating_kernel",
                        "chunk_local_cumsum_scalar_kernel", "chunk_gated_delta_rule_fwd_kkt_solve_kernel",
@@ -202,7 +202,7 @@ LINEAR_DECODE_PART = ["rmsnorm", "gemm_in_proj", "_fused_qkvzba_causal_conv1d_up
 FULL_PART = ["rmsnorm", "gemm_qkv", "_fused_qk_gemma_rmsnorm_gate_kernel", "BatchPrefillWithPagedKVCacheKernel",
              "_fused_sigmoid_mul_kernel", "gemm_o"]
 SHARED_EXPERT_PART = ["gemm_gate_up", "act_and_mul_kernel", "gemm_down", "gemm_gate",
-                      "at::native::vectorized_elementwise_kernel<...>"]   # the gate's sigmoid and product
+                      "_fused_gate_sigmoid_mul_add_kernel"]
 
 
 class HybridLayersTest(unittest.TestCase):
@@ -226,6 +226,22 @@ class HybridLayersTest(unittest.TestCase):
                                      [10 * len(linear_part)] * 2 + [10 * len(FULL_PART)])
                     self.assertAlmostEqual(group_ms[traces.ATTENTION], 5 / 1000 * (
                         3 * (len(linear_part) - 3) + len(FULL_PART) - 3))   # all but the norm and the two projections
+
+    def test_the_schedulers_kernels_mark_nothing(self):
+        # SGLang's scheduler writes the next batch's token positions beside the forward, anywhere in a layer: the split
+        # is the same as without it, also between the experts and the combine, where the shared expert runs.
+        kernel_classes = traces.load_kernel_classes(KERNEL_CLASSES_PATH)
+        for collective in ([AR], [RS, AG]):
+            layers = [[*part, *collective, *MOE_PART, *SHARED_EXPERT_PART, *collective]
+                      for part in (LINEAR_PREFILL_PART, LINEAR_DECODE_PART, LINEAR_DECODE_PART, FULL_PART)]
+            names = ["embedding", *sum(layers, []), "rmsnorm", "gemm_lm_head", LM_HEAD_AG, "argmax"] * 2
+            for position in range(len(names) + 1):
+                kernels = [kernel(name, 10 * index, 5) for index, name in enumerate(
+                    [*names[:position], "write_req_to_token_pool_triton", *names[position:]])]
+                for forward_kernels in traces.split_iterations(kernels, [0, 1], kernel_classes, 4).values():
+                    collectives = [kernel["name"] for kernel in forward_kernels
+                                   if kernel["group"] in (traces.GATHER, traces.COMBINE)]
+                    self.assertEqual(collectives, collective * 2 * 4, position)
 
 
 

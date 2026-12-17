@@ -42,6 +42,8 @@ GATHER, COMBINE = "moe_gather", "moe_combine"   # the collectives of kernel_clas
 ATTENTION, MOE_COMPUTE, OTHER = "attention", "moe_compute", "other"   # kernel_classes.yaml's groups
 PREFILL_ATTENTION_KERNELS = {"paged": "BatchPrefillWithPagedKVCacheKernel",
                              "ragged": "BatchPrefillWithRaggedKVCacheKernel"}   # name prefixes after "void flashinfer::"
+# The scheduler's own writes for the next batch, on another stream than the forward's: they land anywhere in a layer.
+SCHEDULER_KERNEL = re.compile("write_req_to_token")
 US_PER_MS = 1000
 
 
@@ -79,16 +81,18 @@ def label_collectives(kernels: list[dict]) -> list[dict]:
     a reduce-scatter and an all-gather each in MAX_LEN mode at attention TP > 1 (dp_attention.py
     _decode_sum_len_fits_custom_all_reduce, _dp_gather_via_all_gather, dp_reduce_scatter_tensor).
 
-    A MoE phase (moe_compute kernels with no collective between them) holds no collective. Between two MoE phases,
-    the combine is the collectives before the first attention or other kernel (the next layer's norm), the gather
-    those after the last attention kernel; any between them are the forward's own (at attention TP > 1 the
-    embedding's all-reduce and the LM head's all-gather) and count as other. Without an attention kernel between
+    The scheduler's kernels mark nothing: they run beside the forward. A MoE phase (moe_compute kernels with no
+    collective between them) holds no collective. Between two MoE phases, the combine is the collectives before the
+    first attention or other kernel (the next layer's norm), the gather those after the last attention kernel; any
+    between them are the forward's own (at attention TP > 1 the embedding's all-reduce and the LM head's all-gather) and count as other. Without an attention kernel between
     them (an idle rank), the first half is the combine and the second the gather; before the trace's first MoE
     phase they are all gathers, and after its last the combine is those before the final norm; a leftover is other.
     At v0.5.22 these positions give the names' groups."""
     labelled = [dict(kernel) for kernel in kernels]
     segments, collectives, stops, attention, after_moe = [], [], [], [], False
     for index, kernel in enumerate(labelled):
+        if SCHEDULER_KERNEL.search(kernel["name"]):
+            continue
         if kernel["group"] in (GATHER, COMBINE):
             collectives.append(index)
         elif kernel["group"] == MOE_COMPUTE:

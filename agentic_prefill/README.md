@@ -346,7 +346,7 @@ whole requests (W / T_dec per cell instead). E1b, below, measures the propagatio
 `e1/e1_qwen35.yaml` and `e2/e2_qwen35.yaml` repeat E1 and E2 on Qwen3.5-35B-A3B: 30 of its 40 layers are linear
 attention, whose cost does not depend on the context, 10 are full attention, and every layer has a MoE (256 experts).
 Grids, pacing and analysis are those of `e1.yaml` and `e2.yaml`, so the two models compare cell by cell. The results
-go to their own campaigns. Status: prepared and tested on CPU, not yet run on a GPU.
+go to their own campaigns. Status: E2's smoke ran on the node (2026-12-17).
 
 **The mock state.** SGLang's radix tree holds, for a hybrid model, KV per token and one recurrent state per cached
 prefix, and a prefix is a hit only with its state. `ivsg.mock_prefix` therefore gives a mock prefix of K tokens K KV
@@ -375,8 +375,9 @@ After the first smoke, check:
   is too small (it serves a fifth of its slots): raise `mem_fraction_static`;
 - `plugin_logs/mock_prefix/rank0.jsonl`: one `instantiated` record per decode, phantom and context, no `turned_away`, and
   `free_state_slots` far above 0;
-- the trace census: `configs/kernel_classes.yaml`'s names for the linear attention come from SGLang's source, not from
-  a trace.
+- the trace census, after a change of SGLang: `configs/kernel_classes.yaml`'s names for the linear attention come from
+  its source. The smoke of 2026-12-17 confirmed them: 36 forwards x 40 layers x 2 collectives, and no linear-attention
+  kernel unmatched.
 
 What differs from Qwen3-Coder besides the attention (from SGLang's source, not measured):
 - a state takes 64 MB per GPU at attention TP 1, 32 at TP 2, 16 at TP 4, and KV 20 KiB per token over the replica

@@ -14,14 +14,15 @@ moe_combine:          [ncclDevKernel_Reduce, ncclDevKernel_ReduceScatter]  # red
                                                                            # grouped (pynccl.py:254-271)
 attention:            [BatchPrefill, BatchDecode, MergeState, create_flashinfer_kv_indices, set_kv_buffer, rotary,
                        fused_rope, qk_norm, qknorm,                        # not flashinfer alone: its RMSNorm is other
-                       # Hybrid models (Qwen3.5), from SGLang's source at native.yaml's commit, not from a census yet:
-                       # run native/trace_census.sh on their first traces.
+                       # Hybrid models (Qwen3.5), from SGLang's source at native.yaml's commit. Checked by the census of
+                       # E2's qwen35_smoke (A100 node, 2026-12-17): it left no linear-attention kernel unmatched.
                        qk_gemma_rmsnorm, _fused_sigmoid_mul_kernel,        # full attention: QK norm, output gate
                        gated_delta_rule, recompute_w_u, chunk_local_cumsum, chunk_fwd_kernel_o, l2norm_fwd,   # linear attention
                        layer_norm_gated, _layer_norm_fwd_1pass, causal_conv1d, qkvzba, gdn,   # its norm, conv, projections
                        mamba_state, conv_window]                           # its states' writes and checkpoints
 moe_compute:          [fused_moe_kernel, topk, moe_align, act_and_mul, moe_sum_reduce, router_triton,
                        balanced_routing, expert_tokens,                    # the router; SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS
-                       route_warp]                                         # SGLang main's router (smoke census, 2026-12-09)
+                       route_warp,                                         # SGLang main's router (smoke census, 2026-12-09)
+                       _fused_gate_sigmoid_mul_add]                        # Qwen3.5's shared expert: its gate, added to the experts'
 other:                [rmsnorm, RMSNorm, embedding, sampling, argmax, ArgMax,       # greedy sampling: torch's ArgMaxOps reduce
                        position_kernel, write_req_to_token]                # the batch's positions and req_to_token rows
