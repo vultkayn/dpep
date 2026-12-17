@@ -157,7 +157,8 @@ def summarize_campaign(campaign_dir: Path, with_traces: bool) -> tuple[list[dict
     moe_layers = None
     if with_traces:
         import yaml
-        moe_layers = yaml.safe_load((campaign_dir / "engine.yaml").read_text())["moe_layers"]
+        moe_layers = (yaml.safe_load((campaign_dir / "e2.yaml").read_text()).get("moe_layers")   # another model's
+                      or yaml.safe_load((campaign_dir / "engine.yaml").read_text())["moe_layers"])
     run_rows = []
     for records_path in sorted(campaign_dir.glob(f"*/{RECORDS_FILE}")):
         records = read_jsonl(records_path)

@@ -188,6 +188,47 @@ class MainCollectivesTest(unittest.TestCase):
                          [kernel["group"] for kernel in by_name])
 
 
+# A hybrid model's layers (Qwen3.5-35B-A3B), SGLang's kernel names at native.yaml's commit (from its source: no trace
+# yet): linear attention on a chunk and on decodes, full attention, and the MoE phase with its shared expert.
+LINEAR_PREFILL_PART = ["rmsnorm", "gemm_in_proj", "fused_qkv_split_gdn_prefill_kernel", "_causal_conv1d_fwd_kernel",
+                       "gdn_prefill_qkv_prepare_kernel", "l2norm_fwd_kernel", "fused_gdn_gating_kernel",
+                       "chunk_local_cumsum_scalar_kernel", "chunk_gated_delta_rule_fwd_kkt_solve_kernel",
+                       "recompute_w_u_fwd_kernel", "chunk_gated_delta_rule_fwd_kernel_h_blockdim64", "chunk_fwd_kernel_o",
+                       "_gdn_track_ssm_kernel", "_gdn_track_conv_window_kernel", "_layer_norm_fwd_1pass_kernel",
+                       "gemm_out_proj"]
+LINEAR_DECODE_PART = ["rmsnorm", "gemm_in_proj", "_fused_qkvzba_causal_conv1d_update_contiguous_kernel",
+                      "fused_recurrent_gated_delta_rule_packed_decode_kernel", "layer_norm_gated_fwd_kernel",
+                      "gemm_out_proj"]
+FULL_PART = ["rmsnorm", "gemm_qkv", "_fused_qk_gemma_rmsnorm_gate_kernel", "BatchPrefillWithPagedKVCacheKernel",
+             "_fused_sigmoid_mul_kernel", "gemm_o"]
+SHARED_EXPERT_PART = ["gemm_gate_up", "act_and_mul_kernel", "gemm_down", "gemm_gate",
+                      "at::native::vectorized_elementwise_kernel<...>"]   # the gate's sigmoid and product
+
+
+class HybridLayersTest(unittest.TestCase):
+    def test_every_layers_collectives_are_found(self):
+        kernel_classes = traces.load_kernel_classes(KERNEL_CLASSES_PATH)
+        # [AR]: SUM_LEN; [RS, AG]: MAX_LEN at attention TP > 1. The chunk's layers differ from the decodes'.
+        for linear_part in (LINEAR_PREFILL_PART, LINEAR_DECODE_PART):
+            for collective in ([AR], [RS, AG]):
+                layers = [[*part, *collective, *MOE_PART, *SHARED_EXPERT_PART, *collective] * count
+                          for part, count in ((linear_part, 3), (FULL_PART, 1))]
+                forward = ["embedding", EMBEDDING_AR, *layers[0], *layers[1], "rmsnorm", "gemm_lm_head", LM_HEAD_AG, "argmax"]
+                kernels = [kernel(name, 10 * index, 5) for index, name in enumerate(forward * 2)]
+                for forward_kernels in traces.split_iterations(kernels, [0, 1], kernel_classes, 4).values():
+                    layer_costs, group_ms = traces.rank_layers(forward_kernels)
+                    self.assertEqual(len(layer_costs), 4)
+                    moe_kernels = len(MOE_PART) + len(SHARED_EXPERT_PART)
+                    self.assertEqual([layer[traces.COMBINE][0] - layer[traces.GATHER][1] for layer in layer_costs],
+                                     [10 * moe_kernels + 5] * 4)
+                    # A layer's own work: its attention, linear or full; layer 0's also the embedding and what precedes it.
+                    self.assertEqual([layer["own_us"] for layer in layer_costs[1:]],
+                                     [10 * len(linear_part)] * 2 + [10 * len(FULL_PART)])
+                    self.assertAlmostEqual(group_ms[traces.ATTENTION], 5 / 1000 * (
+                        3 * (len(linear_part) - 3) + len(FULL_PART) - 3))   # all but the norm and the two projections
+
+
+
 class KernelCensusTest(unittest.TestCase):
     def test_collectives_and_frequent_unmatched_kernels(self):
         from analysis import kernel_census

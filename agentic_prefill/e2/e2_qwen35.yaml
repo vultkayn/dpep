@@ -1,0 +1,83 @@
+# E2 (e2.yaml) on a hybrid model, Qwen3.5-35B-A3B: 30 of its 40 layers are linear attention (gated delta nets), whose
+# cost does not depend on the context, and 10 full attention. The layouts, the injections, the population, the grid and
+# the pacing are e2.yaml's, so that the two models compare cell by cell (tests/test_agentic_hybrid.py checks it); this
+# file changes the model, its layer count, the server flags below and the campaigns' names, under which the results
+# stay apart from Qwen3-Coder's.
+#     bash agentic_prefill/native/e2_run.sh qwen35_smoke --config agentic_prefill/e2/e2_qwen35.yaml
+#     bash agentic_prefill/native/e2_summarize.sh qwen35_smoke --traces
+# Natively only (agentic_prefill/README.md, "E1 and E2 on a hybrid model"): the Docker image's SGLang is too old.
+#
+# A cached context is a mock prefix (ivsg.mock_prefix): KV slots, which the 10 full-attention layers read, and one mock
+# recurrent state, which the 30 others continue from.
+
+model_path: Qwen/Qwen3.5-35B-A3B
+moe_layers: 40           # in place of configs/engine.yaml's 48: every layer, linear or full attention, has one MoE gather
+                         # and one combine, by which e2_summarize.sh --traces splits the traces
+
+layouts:
+  S-D2: {attn_dp_size: 2, tp_size: 8, ep_size: 8}    # (2, 4, 8)
+  S-D4: {attn_dp_size: 4, tp_size: 8, ep_size: 8}    # (4, 2, 8)
+  S-D8: {attn_dp_size: 8, tp_size: 8, ep_size: 8}    # (8, 1, 8)
+
+injection:               # e2.yaml's
+  new_tokens: 2000       # P
+  cached_tokens: 49152   # K
+
+population:              # e2.yaml's
+  decodes_per_gpu: 8
+  context_tokens: 16384
+
+campaigns:
+  qwen35_full:           # e2.yaml's full
+    layouts: [S-D2, S-D4, S-D8]
+    chunk_tokens: [64, 512, 4096]        # whole blocks of the linear attention's kernels (64 tokens)
+    interval_iterations: [8, 32, 128]
+    arms: [aligned, staggered]
+    batching: [mixed]
+    repeats: 3
+  qwen35_smoke:          # e2.yaml's smoke
+    layouts: [S-D4]
+    chunk_tokens: [512]
+    interval_iterations: [32]
+    arms: [aligned, staggered]
+    batching: [mixed]
+    repeats: 1
+    pacing: {measured_iterations: 256, min_measured_rounds: 4}
+
+pacing:                  # e2.yaml's
+  settle_iterations: 16
+  warmup_rounds: 2
+  measured_iterations: 1024
+  min_measured_rounds: 16
+  skip_saturated: true
+  send_lead_s: 0.4
+  min_send_lead_iterations: 6
+  max_late_fraction: 0.02
+  tail_iterations: 16
+  traced_repeats: [0]
+  max_traced_iterations: 132
+  server_warmup_rounds: 4
+  step_log_poll_s: 0.002
+  engine_wait_timeout_s: 600
+  run_attempts: 2
+
+engine:
+  server_flags:
+    max_running_requests: 256    # global, 256 / d per replica: half of e2.yaml's, as SGLang lowers the cap to a fifth of
+                                 # its state pool's slots (kv_cache_configurator.py resolve_max_num_reqs) and the
+                                 # readback fails on a lowered cap. Unlowered, it proves >= 5 x 256 / d slots per
+                                 # replica; a run needs at most 5 per decode and injection, 5 x (64 / d + 2)
+    language_model_only: true    # text only: no vision tower on the GPUs, 1-D positions
+  mem_fraction_static: null
+  mem_fraction_static_by_engine:   # e2.yaml's, for the same reserve. Per GPU at 0.5 (estimates): ~13 GB of weights, then
+                                   # ~14 GB of states, 220 slots of 64 MB for the 160 that the cap takes, and ~750K KV
+                                   # tokens of 20 KiB for a need of 204K. If the readback reports fewer than 32 running
+                                   # requests per replica, raise the fraction
+    S-D8-mixed-c4096: 0.5
+    S-D8-separate-c4096: 0.5
+  require_tuned_moe: false         # its tuned config: native/04_tune_moe.sh Qwen/Qwen3.5-35B-A3B (E=32, N=512)
+
+estimates:               # e2.yaml's, for Qwen3-Coder-30B-A3B: not measured on this model
+  iteration_s: 0.035
+  engine_start_s: 240
+  run_overhead_s: 20

@@ -124,7 +124,7 @@ start check it against `native.yaml`; a new commit of the branch is a new pin th
 | 4 | `bash agentic_prefill/native/04_tune_moe.sh` | ~25 min (24.8 measured) | a config `E=16,N=768,device_name=NVIDIA_A100-SXM4-80GB.json` in `$IV_DATA/native/moe_configs` |
 | 5 | `bash agentic_prefill/native/05_install_mooncake.sh` | ~1 min, E4 only | ends with `its transfer engine loads` |
 
-E2 then runs as in "E2" below, through `native/`: `e2_run.sh smoke|full [--foreground]`, `e2_stop.sh`,
+E2 then runs as in "E2" below, through `native/`: `e2_run.sh smoke|full [--config <e2.yaml>] [--foreground]`, `e2_stop.sh`,
 `e2_summarize.sh <campaign> [--traces]`, `collect_results.sh e2/<campaign>`, with the results in
 `$IV_DATA/native/results/e2/<campaign>/`, beside `sglang_pip_freeze.txt`. The driver is the same `e2/run.py`, given
 the native paths (`--moe-config-dir`) and the installed build's version (`--sglang-version`), which the readback
@@ -239,9 +239,7 @@ defines each metric and its sample.
 
 - **Model**: Qwen3-Coder-30B-A3B-Instruct first, in place of the protocol's Qwen3-30B-A3B-Instruct-2507 and with
   its architecture (48 full-attention layers, 128 experts, 4 key-value heads, so the same MoE tuning shape). The
-  protocol's row also lists Qwen3.5-35B-A3B, a hybrid model
-  (30 of 40 layers linear attention) whose recurrent state the mock prefixes do not build. The driver refuses hybrid
-  models until that is solved.
+  protocol's row also lists Qwen3.5-35B-A3B, a hybrid model: "E1 and E2 on a hybrid model" below.
 - **Population**: 8 decodes per GPU at 16K tokens, the same load per GPU at every d (H2's condition). E2 does not
   fix B or K_d.
 - **Batching**: mixed only. `batching: [mixed, separate]` adds SGLang's default prefill-only batches (E3 crosses
@@ -342,6 +340,52 @@ Type back the whole `summary.txt` (`$IV_DATA/native/results/e1/<campaign>/`; the
 Not done yet: the protocol's full grid (B up to 64, K_d = 48K, P from 500 to 4,000; B = 64 at K_d = 48K needs ~3.1M
 KV tokens, above a replica's pool), the large models, and PPD's comparison of time per output token averaged over
 whole requests (W / T_dec per cell instead). E1b, below, measures the propagation to the other replicas.
+
+## E1 and E2 on a hybrid model
+
+`e1/e1_qwen35.yaml` and `e2/e2_qwen35.yaml` repeat E1 and E2 on Qwen3.5-35B-A3B: 30 of its 40 layers are linear
+attention, whose cost does not depend on the context, 10 are full attention, and every layer has a MoE (256 experts).
+Grids, pacing and analysis are those of `e1.yaml` and `e2.yaml`, so the two models compare cell by cell. The results
+go to their own campaigns. Status: prepared and tested on CPU, not yet run on a GPU.
+
+**The mock state.** SGLang's radix tree holds, for a hybrid model, KV per token and one recurrent state per cached
+prefix, and a prefix is a hit only with its state. `ivsg.mock_prefix` therefore gives a mock prefix of K tokens K KV
+slots and one slot of SGLang's state pool, neither computed. Admission copies that state into the request's own slot,
+as for any hit, so every injection on a context shares its one mock state. A request waits while the pool cannot hold
+the mock state and what its batch takes (3 slots per request: its working state and two checkpoints), which SGLang's
+own admission does not count. The drivers check on the engine that each injection's first chunk starts at token K: a
+missing state would fail the run ("context not cached").
+
+On the node, natively only (the Docker image's v0.5.22 has another tree, and the drivers refuse it), with the SGLang
+of `native/native.yaml`:
+
+```
+bash agentic_prefill/native/03_download_model.sh https://huggingface.co Qwen/Qwen3.5-35B-A3B   # 72 GB, once
+bash agentic_prefill/native/04_tune_moe.sh Qwen/Qwen3.5-35B-A3B       # once, ~25 min: E=32,N=512; optional
+bash agentic_prefill/native/e1_run.sh qwen35_smoke --config agentic_prefill/e1/e1_qwen35.yaml
+bash agentic_prefill/native/e1_summarize.sh qwen35_smoke
+bash agentic_prefill/native/e2_run.sh qwen35_smoke --config agentic_prefill/e2/e2_qwen35.yaml
+bash agentic_prefill/native/e2_summarize.sh qwen35_smoke --traces
+bash agentic_prefill/native/trace_census.sh qwen35_smoke              # the kernel names, to check kernel_classes.yaml
+```
+
+then `qwen35_small` (E1, ~0.8 h) and `qwen35_full` (E2, ~3.5 h), both estimated with Qwen3-Coder's iteration times.
+After the first smoke, check:
+- `readback.json`: no failure. "N running requests at most" means that SGLang lowered its cap because the state pool
+  is too small (it serves a fifth of its slots): raise `mem_fraction_static`;
+- `plugin_logs/mock_prefix/rank0.jsonl`: one `instantiated` record per decode, phantom and context, no `turned_away`, and
+  `free_state_slots` far above 0;
+- the trace census: `configs/kernel_classes.yaml`'s names for the linear attention come from SGLang's source, not from
+  a trace.
+
+What differs from Qwen3-Coder besides the attention (from SGLang's source, not measured):
+- a state takes 64 MB per GPU at attention TP 1, 32 at TP 2, 16 at TP 4, and KV 20 KiB per token over the replica
+  (96 for Qwen3-Coder);
+- a decode copies its state every 256 tokens (`--mamba-track-interval`). A population's decodes start together, so they
+  all copy in the same forward: an iteration in 256 is longer. A chunk copies it once too;
+- the server runs text only (`--language-model-only`), so no vision tower takes memory.
+
+E1b, E3, E4 and the z-grid still refuse hybrid models: they have not been prepared for them.
 
 ## E1b: propagation to the other replicas
 

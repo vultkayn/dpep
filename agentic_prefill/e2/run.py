@@ -157,17 +157,41 @@ def readback_sglang(handle: EngineHandle, engine_config: dict, platform_config: 
     return report
 
 
-def check_full_attention_model(model_path: str) -> None:
-    """Fail on a hybrid model (linear-attention layers, e.g. Qwen3.5's): ivsg.mock_prefix gives a prefix KV slots
-    only, not the recurrent state those layers would need."""
+def model_layer_types(model_path: str) -> set[str]:
+    """The kinds of layers of a downloaded model, as its config.json names them (its text model's, if multimodal):
+    "full_attention", "linear_attention" (a hybrid model's, whose cache is a recurrent state, e.g. Qwen3.5's), ...;
+    full attention alone if it names none."""
     from huggingface_hub import snapshot_download
     config = json.loads((Path(snapshot_download(model_path, local_files_only=True)) / "config.json").read_text())
+    layer_types = {"full_attention"}
     for section in (config, config.get("text_config") or {}):
-        hybrid = "linear_attention" in (section.get("layer_types") or []) or "full_attention_interval" in section
-        assert not hybrid, (model_path, "has linear-attention layers: mock prefixes cannot build their state")
+        layer_types |= set(section.get("layer_types") or [])
+        if "full_attention_interval" in section:
+            layer_types.add("linear_attention")
+    return layer_types
 
 
-SGLANG = Launcher(start_sglang, readback_sglang, check_full_attention_model)
+def check_full_attention_model(model_path: str) -> None:
+    """Fail on a model with other layers than full attention, for the experiments prepared for those alone (E1b, E3,
+    E4, the z-grid): E1 and E2 take hybrid models (check_mock_prefix_model)."""
+    others = model_layer_types(model_path) - {"full_attention"}
+    assert not others, (model_path, "has layers this experiment is not prepared for", sorted(others))
+
+
+def check_mock_prefix_model(model_path: str) -> None:
+    """Fail on a model whose mock prefixes ivsg.mock_prefix cannot build: layers other than full attention (KV slots)
+    and linear attention (a recurrent state), or a hybrid model on an SGLang without the tree calls its state needs
+    (v0.5.22, the Docker image's)."""
+    layer_types = model_layer_types(model_path)
+    others = layer_types - {"full_attention", "linear_attention"}
+    assert not others, (model_path, "has layers whose cache ivsg.mock_prefix does not build", sorted(others))
+    if "linear_attention" in layer_types:
+        from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
+        assert hasattr(MambaComponent, "_try_alloc_mamba_slot"), (
+            model_path, "is a hybrid model: run it on native/native.yaml's SGLang (native/e1_run.sh, native/e2_run.sh)")
+
+
+SGLANG = Launcher(start_sglang, readback_sglang, check_mock_prefix_model)
 
 
 # ----------------------------------------------------------------------------------------------- one run

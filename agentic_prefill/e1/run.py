@@ -107,7 +107,7 @@ def readback_sglang(handle: e2_run.EngineHandle, engine_config: dict, platform_c
     return report
 
 
-SGLANG = e2_run.Launcher(e2_run.start_sglang, readback_sglang, e2_run.check_full_attention_model)
+SGLANG = e2_run.Launcher(e2_run.start_sglang, readback_sglang, e2_run.check_mock_prefix_model)
 
 
 # ----------------------------------------------------------------------------------------------- one run

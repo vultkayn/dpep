@@ -1,0 +1,147 @@
+"""agentic_prefill's E1 and E2 on a hybrid model (e1/e1_qwen35.yaml, e2/e2_qwen35.yaml): their plans against
+e1.yaml's and e2.yaml's, which they repeat on another model; the launch command; the model checks of the drivers, on
+fake Hugging Face snapshots and a fake SGLang; the layer count that the traces are split by. CPU only; from the
+repository root:
+    python3 -m unittest tests.test_agentic_hybrid
+The mock state itself: tests/test_mock_prefix.py, tests/test_mock_state.py.
+"""
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+from agentic_prefill.e1 import plan as e1_plan
+from agentic_prefill.e1 import run as e1_run
+from agentic_prefill.e2 import plan as e2_plan
+from agentic_prefill.e2 import run as e2_run
+from agentic_prefill.e2 import summarize as e2_summarize
+from client import engine
+
+REPOSITORY = Path(__file__).resolve().parent.parent
+E1_CONFIG, E2_CONFIG = (REPOSITORY / "agentic_prefill" / name for name in ("e1/e1_qwen35.yaml", "e2/e2_qwen35.yaml"))
+NODE = {"name": "test-node", "moe_config_dir": "/nonexistent/moe_configs"}
+SLOTS_PER_REQUEST = 5   # SGLang's state slots per running request with overlap scheduling: 3 + 2 tracking slots
+
+FULL, LINEAR, SLIDING = "full_attention", "linear_attention", "sliding_attention"
+QWEN35 = {"architectures": ["Qwen3_5MoeForConditionalGeneration"],
+          "text_config": {"num_hidden_layers": 40, "layer_types": [LINEAR, LINEAR, LINEAR, FULL] * 10}}
+QWEN3_CODER = {"architectures": ["Qwen3MoeForCausalLM"], "num_hidden_layers": 48}
+
+
+class ConfigsTest(unittest.TestCase):
+    def assert_repeats(self, hybrid: dict, base: dict, changed: set[str], campaigns: dict[str, str]) -> None:
+        """hybrid is base but for the keys in changed, its flags and its campaigns' names (hybrid's to base's)."""
+        self.assertEqual({key for key in {*hybrid, *base} if hybrid.get(key) != base.get(key)},
+                         changed | {"model_path", "engine", "campaigns"})
+        self.assertEqual({**hybrid["engine"], "server_flags": None}, {**base["engine"], "server_flags": None})
+        self.assertEqual(hybrid["engine"]["server_flags"], {"max_running_requests": 256, "language_model_only": True})
+        self.assertEqual({campaigns[name]: grid for name, grid in hybrid["campaigns"].items()}, base["campaigns"])
+
+    def test_they_repeat_the_small_models_experiments(self):
+        self.assert_repeats(e1_plan.read_config(E1_CONFIG), e1_plan.read_config(), set(),
+                            {"qwen35_smoke": "smoke", "qwen35_small": "small"})
+        self.assert_repeats(e2_plan.read_config(E2_CONFIG), e2_plan.read_config(), {"moe_layers"},
+                            {"qwen35_smoke": "smoke", "qwen35_full": "full"})
+
+    def test_the_running_request_cap_leaves_the_state_slots_the_runs_need(self):
+        # SGLang serves at most a fifth of its state slots' requests, and the readback requires the cap unlowered.
+        for plan, config_path, campaign in ((e1_plan.plan, E1_CONFIG, "qwen35_small"),
+                                            (e2_plan.plan, E2_CONFIG, "qwen35_full")):
+            result = plan(yaml.safe_load(config_path.read_text()), campaign)
+            for spec in result.engines:
+                cap = result.config["engine"]["server_flags"]["max_running_requests"] // spec.attn_dp_size
+                decodes = max(getattr(run, "decodes", spec.decodes_per_replica) for run in result.runs[spec.name])
+                self.assertGreaterEqual(SLOTS_PER_REQUEST * cap, SLOTS_PER_REQUEST * (decodes + 2), spec.name)
+
+    def test_the_launch_command(self):
+        for plan, config_path in ((e1_plan.plan, E1_CONFIG), (e2_plan.plan, E2_CONFIG)):
+            result = plan(yaml.safe_load(config_path.read_text()), "qwen35_smoke")
+            [spec] = result.engines
+            engine_config, platform_config = e2_run.engine_configs(result.config, spec, NODE)
+            command, environment = engine.build_server_command(engine_config, platform_config, spec.name, Path("/run"))
+            self.assertIn("--language-model-only", command)
+            self.assertEqual(command[command.index("--model-path") + 1], "Qwen/Qwen3.5-35B-A3B")
+            self.assertEqual(command[command.index("--max-running-requests") + 1], "256")
+            self.assertEqual(command[command.index("--chunked-prefill-size") + 1],
+                             str(4 * (512 + spec.decodes_per_replica)))
+            self.assertEqual(environment["SGLANG_PLUGINS"], "ivsg")
+
+
+class ModelChecksTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.snapshot = Path(directory.name)
+        hub = types.ModuleType("huggingface_hub")
+        hub.snapshot_download = lambda model_path, local_files_only: str(self.snapshot)
+        self.mamba = types.ModuleType("mamba")
+        self.mamba.MambaComponent = type("MambaComponent", (), {"_try_alloc_mamba_slot": None})
+        mamba_path = "sglang.srt.mem_cache.unified_cache.components.mamba"
+        parents = [mamba_path.rsplit(".", depth)[0] for depth in range(1, mamba_path.count(".") + 1)]
+        modules = mock.patch.dict(sys.modules, {"huggingface_hub": hub, mamba_path: self.mamba,
+                                                **{parent: types.ModuleType(parent) for parent in parents}})
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def write_config(self, config: dict) -> None:
+        (self.snapshot / "config.json").write_text(json.dumps(config))
+
+    def test_e1_and_e2_take_both_kinds_of_models(self):
+        for config in (QWEN35, QWEN3_CODER):
+            self.write_config(config)
+            for launcher in (e1_run.SGLANG, e2_run.SGLANG):
+                launcher.check_model("test/model")
+
+    def test_a_hybrid_model_needs_the_native_sglang(self):
+        del self.mamba.MambaComponent._try_alloc_mamba_slot   # v0.5.22's component
+        self.write_config(QWEN3_CODER)
+        e2_run.SGLANG.check_model("test/model")
+        self.write_config(QWEN35)
+        with self.assertRaisesRegex(AssertionError, "native.yaml"):
+            e2_run.SGLANG.check_model("test/model")
+
+    def test_layers_without_a_mock_cache_fail(self):
+        self.write_config({"text_config": {"layer_types": [FULL, SLIDING]}})
+        with self.assertRaisesRegex(AssertionError, SLIDING):
+            e2_run.SGLANG.check_model("test/model")
+
+    def test_the_other_experiments_still_refuse_hybrid_models(self):
+        from agentic_prefill.e1b import run as e1b_run
+        from agentic_prefill.e3 import run as e3_run
+        from agentic_prefill.e4 import run as e4_run
+        from agentic_prefill.zgrid import run as zgrid_run
+        for module in (e1b_run, e3_run, e4_run, zgrid_run):
+            self.write_config(QWEN3_CODER)
+            module.SGLANG.check_model("test/model")
+            for config in (QWEN35, {"full_attention_interval": 4}):
+                self.write_config(config)
+                with self.assertRaisesRegex(AssertionError, LINEAR):
+                    module.SGLANG.check_model("test/model")
+
+
+class LayerCountTest(unittest.TestCase):
+    def test_the_traces_are_split_by_the_campaigns_own_layer_count(self):
+        for own, expected in ({"moe_layers": 40}, 40), ({}, 48):
+            with tempfile.TemporaryDirectory() as directory:
+                campaign_dir = Path(directory)
+                (campaign_dir / "e2.yaml").write_text(yaml.safe_dump({"model_path": "test/model", **own}))
+                (campaign_dir / "engine.yaml").write_text((REPOSITORY / "configs" / "engine.yaml").read_text())
+                (campaign_dir / "engine-1").mkdir()
+                run = {"record": "run", "name": "M32-aligned-r0", "warmup": False}
+                (campaign_dir / "engine-1" / "records.jsonl").write_text("\n".join(map(json.dumps, [
+                    {"record": "engine", "attn_dp_size": 1}, run,
+                    {"record": "profile_window", "run": run["name"], "profile_id": "w"}])))
+                with mock.patch.multiple(e2_summarize, read_step_log=mock.Mock(return_value=({}, {})),
+                                         summarize_run=mock.Mock(return_value={"run": run["name"]}),
+                                         trace_imbalance=mock.Mock(return_value={}), summarize_cells=mock.Mock(return_value=[])):
+                    e2_summarize.summarize_campaign(campaign_dir, with_traces=True)
+                    self.assertEqual(e2_summarize.trace_imbalance.call_args.args[2], expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

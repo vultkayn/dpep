@@ -447,9 +447,10 @@ a request with a mock prefix of K − 1 tokens and 1 new token goes straight
 to decode. **Populations therefore cost no prefill at all**, which is what
 makes the controlled stage cheap.
 
-For Qwen3.5 later, the tree gains a Mamba component. Insert then needs a
-`mamba_value` (one slot from `mamba_allocator`), and each queued mock
-holds an extra state slot (`unified_cache/components/mamba.py:192-231, 506-513`).
+For hybrid models (Qwen3.5), the tree gains a Mamba component: the insert
+also takes one state slot (`mamba_value`), without compute. Done for
+agentic_prefill's E1 and E2 on its SGLang (agentic_prefill/README.md,
+"E1 and E2 on a hybrid model"), not for v0.5.22.
 
 ## 6. Experiments
 

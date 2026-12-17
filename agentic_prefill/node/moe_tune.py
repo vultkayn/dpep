@@ -31,7 +31,7 @@ def config_location(model_path: str, ep_size: int, moe_config_dir: Path) -> tupl
     import transformers
     import triton
     from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_triton_config import get_config_file_name
-    model = transformers.AutoConfig.from_pretrained(model_path)
+    model = transformers.AutoConfig.from_pretrained(model_path).get_text_config()   # a multimodal model's text model
     name = get_config_file_name(model.num_experts // ep_size, model.moe_intermediate_size, None)
     return name, moe_config_dir / "configs" / ("triton_" + triton.__version__.replace(".", "_"))
 
