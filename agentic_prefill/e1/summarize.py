@@ -19,10 +19,15 @@ Definitions, on the active rank, in ms:
 - Chunk j of an injection, at forward f_j, prefix K_j and size c_j (its record's chunks): if f_j's row has decodes > 0
   (mixed: the decodes ride along) Δ_j = interval(f_j) - T_dec, else (separate: the decodes wait the whole forward)
   Δ_j = interval(f_j); Δ_gpu_j likewise with GPU times (chunks.csv).
-- Per injection (injections.csv): n chunks, W = Σ Δ_j, TTFT = result_ns[f_last] - result_ns[f_first - 1] (also its
-  e2e latency and normalized latency: one output token, so no TPOT), Δ max and median; the population's gaps between
-  tokens (TBT) during it: between consecutive forwards with decodes > 0, those ending in [f_first, the first such
-  forward after f_last], and their max; late_forwards and expected_chunks (its record's).
+- SGLang's overlap loop launches a forward before it processes the result of the one before, so a slow launch (an eager
+  chunk forward's: ~100 ms on Qwen3.5) lengthens the interval of the forward before: the first chunk's falls on f_first
+  - 1, a decode-only forward. Δ_launch = interval(f_first - 1) - T_dec, about 0 when the launch is short (a graph's).
+  Inside an injection it moves part of Δ_j to Δ_{j-1}: their sum holds, and a chunk's own cost is its Δ_gpu_j.
+- Per injection (injections.csv): n chunks, W = Δ_launch + Σ Δ_j, TTFT = Δ_launch + result_ns[f_last] -
+  result_ns[f_first - 1] (also its e2e latency and normalized latency: one output token, so no TPOT), Δ max (Δ_launch
+  included) and median; chunk_graph_share, its chunk forwards that replayed a prefill graph (the others ran eagerly);
+  the population's gaps between tokens (TBT) during it: between consecutive forwards with decodes > 0, those ending in
+  [f_first - 1, the first such forward after f_last], and their max; late_forwards and expected_chunks (its record's).
 - Per cell (engine, B, K_d, P, K) (cells.csv): the medians over its injections of W, Δ max and Δ median; TTFT mean,
   p50, p75, p99; TBT pooled over its injections: mean, p50, p75, p99, max; T_dec (median over its runs); counts; late
   injections; whether every injection's chunks were plan.chunk_split's; W / T_dec, a stand-in for PPD's averaged-TPOT
@@ -35,7 +40,8 @@ Definitions, on the active rank, in ms:
   to unit norm, normal equations, Gaussian elimination with partial pivoting; skipped, the reason given, with fewer
   points than parameters or a singular system) (fits.csv). The W fit, the primary: one point per cell, y = its median
   W, the features summed over its first measured injection's chunks, [n, Σ c_j, Σ c_j (K_j + c_j/2), Σ K_j]. The chunk
-  fit: one point per cell and chunk index j, y = the median Δ_j over its injections, [1, c_j, c_j (K_j + c_j/2), K_j].
+  fit: one point per cell and chunk index j (Δ_launch left out), y = the median Δ_j over its injections, [1, c_j,
+  c_j (K_j + c_j/2), K_j].
   Reported: R², |relative error| median and max (over y != 0), n points; a [ms], γ [µs/token], δ [ns/token pair], η
   [ns/cached token].
 - H1 (h1.csv, test H1), per mixed group, (P, K) and ε of analysis.epsilons, T_dec the median of the group's cells':
@@ -196,19 +202,24 @@ def summarize_injection(record: dict, run: dict, log: ActiveRank, t_dec: dict, e
                        "forward_mode": row.get("forward_mode"), "graph_mode": row.get("graph_mode"),
                        "padded_tokens": row.get("padded_tokens")})
     first, last = chunks[0]["forward_ct"], chunks[-1]["forward_ct"]
-    log.check(first - 1, last, run["name"])
+    log.check(first - 2, last, run["name"])
     deltas = [chunk["delta_ms"] for chunk in chunks]
+    launch = log.interval_ms(first - 1) - t_dec["T_dec_ms"]
+    graph_modes = [chunk["graph_mode"] for chunk in chunks]
     deltas_gpu = [chunk["delta_gpu_ms"] for chunk in chunks]
-    gaps = population_gaps(log, run, first, last)
+    gaps = population_gaps(log, run, first - 1, last)
     row = {"engine_dir": engine_dir, **cell_fields(run), "run": run["name"], "index": record["index"],
            "rid": record["rid"], "n_chunks": len(chunks), "first_forward_ct": first, "last_forward_ct": last,
            "target_forward_ct": record["target_forward_ct"], "late_forwards": record["late_forwards"],
            "expected_chunks": record["expected_chunks"],
            "chunks_decodes_ride_along": sum(chunk["decodes_ride_along"] for chunk in chunks),
-           "T_dec_ms": t_dec["T_dec_ms"], "W_ms": sum(deltas),
+           "T_dec_ms": t_dec["T_dec_ms"], "W_ms": launch + sum(deltas), "delta_launch_ms": launch,
            "W_gpu_ms": sum(deltas_gpu) if all(value is not None for value in deltas_gpu) else None,
-           "delta_max_ms": max(deltas), "delta_median_ms": statistics.median(deltas),
-           "ttft_ms": log.span_ms(first - 1, last), "tbt_n": len(gaps), "tbt_max_ms": max(gaps) if gaps else None,
+           "delta_max_ms": max(launch, *deltas), "delta_median_ms": statistics.median(deltas),
+           "chunk_graph_share": (sum(mode == "prefill_graph" for mode in graph_modes) / len(graph_modes)
+                                 if all(mode is not None for mode in graph_modes) else None),
+           "ttft_ms": launch + log.span_ms(first - 1, last), "tbt_n": len(gaps),
+           "tbt_max_ms": max(gaps) if gaps else None,
            "sample": SAMPLE}
     return Injection(row, chunks, gaps)
 
@@ -267,6 +278,7 @@ def summarize_cells(injections: list[Injection], t_decs: dict[tuple[str, str], d
         ttft = [member.row["ttft_ms"] for member in members]
         gaps = [gap for member in members for gap in member.gaps]
         w = statistics.median(member.row["W_ms"] for member in members)
+        graph = [member.row["chunk_graph_share"] for member in members if member.row["chunk_graph_share"] is not None]
         w_gpu = [member.row["W_gpu_ms"] for member in members if member.row["W_gpu_ms"] is not None]
         row = {**{key: first[key] for key in ("engine", "batching", "c", "B", "K_d", "P", "K")},
                "runs": len(runs), "injections": len(members),
@@ -277,6 +289,8 @@ def summarize_cells(injections: list[Injection], t_decs: dict[tuple[str, str], d
                "delta_max_ms": statistics.median(member.row["delta_max_ms"] for member in members),
                "delta_median_ms": statistics.median(member.row["delta_median_ms"] for member in members),
                "W_over_T_dec": w / t_dec if t_dec else None,
+               "delta_launch_ms": statistics.median(member.row["delta_launch_ms"] for member in members),
+               "chunk_graph_share": statistics.fmean(graph) if len(graph) == len(members) else None,
                "ttft_ms_mean": statistics.fmean(ttft), "ttft_ms_p50": percentile(ttft, 50),
                "ttft_ms_p75": percentile(ttft, 75), "ttft_ms_p99": percentile(ttft, 99),
                "tbt_n": len(gaps), "tbt_ms_mean": statistics.fmean(gaps) if gaps else None,
@@ -719,11 +733,14 @@ def describe(summary: Summary) -> str:
                      f"max {max(drift):.1%} over {len(drift)} runs")
     if summary.cells:
         lines += ["", "per cell (medians over its injections; Δ_med, Δ_max an injection's median and max Δ_j, "
-                      "W = Σ Δ_j; TBT pooled; late: injections after their target forward):"]
-        columns = ["batching", "c", "B", "K_d", "P", "K", "n_inj", "n_chunks", "T_dec", "Δ_med", "Δ_max", "W",
-                   "W/T_dec", "TTFT_p50", "TBT_p99", "max_gap", "late"]
+                      "Δ_launch the first chunk's launch, in the forward before it, W = Δ_launch + Σ Δ_j, W_gpu from "
+                      "GPU times; graph: share of the chunk forwards on a prefill graph, the others eager; TBT pooled; "
+                      "late: injections after their target forward):"]
+        columns = ["batching", "c", "B", "K_d", "P", "K", "n_inj", "n_chunks", "T_dec", "Δ_med", "Δ_max",
+                   "Δ_launch", "W", "W_gpu", "graph", "W/T_dec", "TTFT_p50", "TBT_p99", "max_gap", "late"]
         keys = ["batching", "c", "B", "K_d", "P", "K", "injections", "chunk_forwards", "T_dec_ms", "delta_median_ms",
-                "delta_max_ms", "W_ms", "W_over_T_dec", "ttft_ms_p50", "tbt_ms_p99", "tbt_ms_max", "late_injections"]
+                "delta_max_ms", "delta_launch_ms", "W_ms", "W_gpu_ms", "chunk_graph_share", "W_over_T_dec",
+                "ttft_ms_p50", "tbt_ms_p99", "tbt_ms_max", "late_injections"]
         lines += table(columns, [[cell.row[key] for key in keys] for cell in summary.cells])
         unexpected = [cell.row for cell in summary.cells if not cell.row["expected_chunks"]]
         if unexpected:

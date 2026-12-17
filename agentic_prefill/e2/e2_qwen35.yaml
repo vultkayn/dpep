@@ -28,13 +28,16 @@ population:              # e2.yaml's
   context_tokens: 16384
 
 campaigns:
-  qwen35_full:           # e2.yaml's full
+  qwen35_full: &full     # e2.yaml's full
     layouts: [S-D2, S-D4, S-D8]
     chunk_tokens: [64, 512, 4096]        # whole blocks of the linear attention's kernels (64 tokens)
     interval_iterations: [8, 32, 128]
     arms: [aligned, staggered]
     batching: [mixed]
     repeats: 3
+  qwen35_full_eager:     # e2.yaml's full_eager: the fair comparison of the arms on this model
+    <<: *full
+    prefill_graph: none
   qwen35_smoke:          # e2.yaml's smoke
     layouts: [S-D4]
     chunk_tokens: [512]

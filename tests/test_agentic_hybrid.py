@@ -46,9 +46,9 @@ class ConfigsTest(unittest.TestCase):
 
     def test_they_repeat_the_small_models_experiments(self):
         self.assert_repeats(e1_plan.read_config(E1_CONFIG), e1_plan.read_config(), set(),
-                            {"qwen35_smoke": "smoke", "qwen35_small": "small"})
+                            {"qwen35_smoke": "smoke", "qwen35_small": "small", "qwen35_small_graphs": "small_graphs"})
         self.assert_repeats(e2_plan.read_config(E2_CONFIG), e2_plan.read_config(), {"moe_layers"},
-                            {"qwen35_smoke": "smoke", "qwen35_full": "full"})
+                            {"qwen35_smoke": "smoke", "qwen35_full": "full", "qwen35_full_eager": "full_eager"})
 
     def test_the_running_request_cap_leaves_the_state_slots_the_runs_need(self):
         # SGLang serves at most a fifth of its state slots' requests, and the readback requires the cap unlowered.
@@ -73,6 +73,44 @@ class ConfigsTest(unittest.TestCase):
             self.assertEqual(command[command.index("--chunked-prefill-size") + 1],
                              str(4 * (512 + spec.decodes_per_replica)))
             self.assertEqual(environment["SGLANG_PLUGINS"], "ivsg")
+
+
+class PrefillGraphsTest(unittest.TestCase):
+    """The campaigns that choose which chunk forwards replay a CUDA graph, on both models."""
+
+    def command(self, result, spec) -> list[str]:
+        engine_config, platform_config = e2_run.engine_configs(result.config, spec, NODE)
+        return engine.build_server_command(engine_config, platform_config, spec.name, Path("/run"))[0]
+
+    def test_e1_captures_the_chunk_forwards_own_sizes(self):
+        # P = 2000 and 4000 in chunks of c, plus the 8 decodes that ride along when mixed.
+        expected = {"S-D4-mixed-c64-B8": [24, 40, 72], "S-D4-mixed-c512-B8": [424, 472, 520],
+                    "S-D4-mixed-c2048-B8": [1960, 2008, 2056], "S-D4-separate-c64": [16, 32, 64],
+                    "S-D4-separate-c512": [416, 464, 512], "S-D4-separate-c2048": [1952, 2000, 2048]}
+        for config_path, campaign in ((E1_CONFIG, "qwen35_small_graphs"), (e1_plan.DEFAULT_CONFIG, "small_graphs")):
+            result = e1_plan.plan(e1_plan.read_config(config_path), campaign)
+            self.assertEqual({spec.name for spec in result.engines}, set(expected))
+            for spec in result.engines:
+                command, sizes = self.command(result, spec), [str(size) for size in expected[spec.name]]
+                first = command.index("--cuda-graph-bs-prefill") + 1
+                self.assertEqual(command[first:first + len(sizes)], sizes)
+                self.assertTrue(len(command) == first + len(sizes) or command[first + len(sizes)].startswith("--"))
+                self.assertEqual(max(expected[spec.name]), spec.chunk_budget_per_replica)
+
+    def test_e2_runs_both_arms_without_prefill_graphs(self):
+        for config_path, campaign in ((E2_CONFIG, "qwen35_full_eager"), (e2_plan.DEFAULT_CONFIG, "full_eager")):
+            result = e2_plan.plan(e2_plan.read_config(config_path), campaign)
+            self.assertEqual(len(result.engines), 9)
+            for spec in result.engines:
+                self.assertIn("--disable-prefill-cuda-graph", self.command(result, spec))
+
+    def test_the_other_campaigns_keep_sglangs_graphs(self):
+        for plan, config_path, campaigns in ((e1_plan, E1_CONFIG, ("qwen35_smoke", "qwen35_small")),
+                                             (e2_plan, E2_CONFIG, ("qwen35_smoke", "qwen35_full"))):
+            for campaign in campaigns:
+                result = plan.plan(plan.read_config(config_path), campaign)
+                for spec in result.engines:
+                    self.assertFalse([token for token in self.command(result, spec) if "cuda-graph" in token])
 
 
 class SglangTakesTheCommandTest(unittest.TestCase):

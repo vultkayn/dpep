@@ -84,7 +84,8 @@ def build_server_command(engine_config: dict, platform_config: dict, load_name: 
     single rank), the load's overrides; then the platform's KV pool per rank (--max-total-tokens, which
     caps each rank's own capacity, mem_cache/kv_cache_configurator.py:2777) and its
     mem_fraction_static if set, unless the load sets pin_kv_pool: false. A flag set to true is passed
-    bare, one set to false is left out (both kinds are store_true flags).
+    bare, one set to false is left out (both kinds are store_true flags), one set to a list is passed
+    with its values as separate arguments.
     Environment: this process's, engine.yaml's server_env, the platform's tuned MoE configs
     (SGLANG_MOE_CONFIG_DIR), the run directory's trace and plugin-log directories, and the admission
     gates' directory (IVSG_GATE_DIR, engine.yaml admission_gate_dir).
@@ -101,7 +102,8 @@ def build_server_command(engine_config: dict, platform_config: dict, load_name: 
     command = [sys.executable, "-m", "sglang.launch_server"]
     for name, value in flags.items():
         if value is not False:
-            command += ["--" + name.replace("_", "-")] + ([] if value is True else [str(value)])
+            command += ["--" + name.replace("_", "-")] + (
+                [] if value is True else [str(item) for item in value] if isinstance(value, list) else [str(value)])
     environment = {**os.environ, **engine_config["server_env"],
                    "SGLANG_MOE_CONFIG_DIR": platform_config["moe_config_dir"],
                    "SGLANG_TORCH_PROFILER_DIR": str(run_dir / TRACES_SUBDIR),

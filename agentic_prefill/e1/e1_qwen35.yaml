@@ -28,7 +28,7 @@ campaigns:
     phantom_cached_tokens: [49152]
     injections_per_run: 2
     pacing: {phantoms_per_run: 1}
-  qwen35_small:          # e1.yaml's small
+  qwen35_small: &small   # e1.yaml's small
     layouts: [S-D4]
     batching: [mixed, separate]
     chunk_tokens: [64, 512, 2048]        # whole blocks of the linear attention's kernels (64 tokens)
@@ -38,6 +38,9 @@ campaigns:
     cached_tokens: [0, 16384, 32768, 65536]
     phantom_cached_tokens: [16384, 32768, 65536]
     injections_per_run: 3
+  qwen35_small_graphs:   # e1.yaml's small_graphs
+    <<: *small
+    prefill_graph: chunks
 
 pacing:                  # e1.yaml's
   settle_iterations: 16

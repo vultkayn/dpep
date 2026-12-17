@@ -223,12 +223,12 @@ class E1RunTest(unittest.TestCase):
             row = injection.row
             if row["batching"] == "mixed":
                 self.assertAlmostEqual(row["ttft_ms"], row["n_chunks"] * row["T_dec_ms"] + row["W_ms"], places=6)
-                self.assertEqual(row["tbt_n"], row["n_chunks"] + 1)   # each chunk forward's, then the next
+                self.assertEqual(row["tbt_n"], row["n_chunks"] + 2)   # the forward before, each chunk's, the next
                 self.assertEqual(row["chunks_decodes_ride_along"], row["n_chunks"])
                 self.assertAlmostEqual(row["W_gpu_ms"], 0.0)          # the fake's GPU time is 1 ms per forward
             else:
                 self.assertAlmostEqual(row["ttft_ms"], row["W_ms"], places=6)
-                self.assertEqual(row["tbt_n"], 1)                     # the decodes wait out the whole prefill
+                self.assertEqual(row["tbt_n"], 2)                     # the forward before, then the whole prefill
                 self.assertGreater(row["tbt_max_ms"], row["ttft_ms"])
                 self.assertEqual(row["chunks_decodes_ride_along"], 0)
                 self.assertAlmostEqual(row["W_gpu_ms"], row["n_chunks"] * 1.0)
@@ -464,10 +464,10 @@ class E1SummarizeTest(unittest.TestCase):
                 self.assertClose(injection.row["W_ms"], sum(deltas))
                 self.assertClose(injection.row["ttft_ms"], ttft)
                 self.assertClose(injection.row["delta_max_ms"], max(deltas))
-                # TBT: mixed, each chunk forward's interval then the next forward's; separate, one gap over the
-                # whole prefill and the next forward.
-                expected_gaps = ([T_DEC + delta for delta in deltas] + [T_DEC + AFTER_EVENT_MS] if mixed
-                                 else [sum(deltas) + T_DEC + AFTER_EVENT_MS])
+                # TBT: the forward before's interval; then, mixed, each chunk forward's and the next forward's;
+                # separate, one gap over the whole prefill and the next forward.
+                expected_gaps = [T_DEC] + ([T_DEC + delta for delta in deltas] + [T_DEC + AFTER_EVENT_MS] if mixed
+                                           else [sum(deltas) + T_DEC + AFTER_EVENT_MS])
                 self.assertEqual(len(injection.gaps), len(expected_gaps))
                 for gap, expected in zip(injection.gaps, expected_gaps):
                     self.assertClose(gap, expected)
@@ -477,6 +477,30 @@ class E1SummarizeTest(unittest.TestCase):
             self.assertTrue(cell.row["expected_chunks"])
         self.assertEqual(self.cell(*LATE[:1], 2000, 32768).row["late_injections"], 1)
         self.assertEqual(sum(cell.row["late_injections"] for cell in self.summary.cells), 1)
+
+    def test_an_eager_first_chunks_launch_counts_in_its_injection(self):
+        # Qwen3.5's smoke (node, 2026-12-17, K = 0): the forward before the injection waits for the launch of its
+        # first chunk, which runs eagerly as the next two do; the last one replays a graph.
+        t_dec, launch, chunks = 13.7, 126.6, [118.9, 120.9, 50.8, 7.0]
+        result_ns, rows = 10 ** 12, {}
+        for forward, interval in enumerate([t_dec, t_dec, launch, *chunks, t_dec, t_dec]):
+            result_ns += round(interval * 1e6)
+            rows[forward] = {"result_ns": result_ns, "decodes": 8, "graph_mode": "decode_graph"}
+        for forward, mode in zip(range(3, 7), ["eager", "eager", "eager", "prefill_graph"]):
+            rows[forward]["graph_mode"] = mode
+        run = {"engine": "e", "name": "r", "batching": "mixed", "chunk_tokens": 512, "decodes": 8,
+               "decode_context_tokens": 16384, "new_tokens": 2000, "cached_tokens": 0, "settled_forward_ct": 0,
+               "last_forward_ct": 8}
+        record = {"rid": "x", "index": 0, "target_forward_ct": 3, "late_forwards": 0, "expected_chunks": True,
+                  "chunks": [[3, 0, 512], [4, 512, 512], [5, 1024, 512], [6, 1536, 464]]}
+        injection = summarize.summarize_injection(record, run, summarize.ActiveRank(rows, {}),
+                                                  {"T_dec_ms": t_dec, "T_dec_gpu_ms": None}, "d")
+        self.assertClose(injection.row["delta_launch_ms"], launch - t_dec)
+        self.assertClose(injection.row["W_ms"], launch + sum(chunks) - 5 * t_dec)
+        self.assertClose(injection.row["ttft_ms"], launch - t_dec + sum(chunks))
+        self.assertClose(injection.row["delta_max_ms"], launch - t_dec)
+        self.assertClose(max(injection.gaps), launch)
+        self.assertEqual(injection.row["chunk_graph_share"], 0.25)
 
     def test_fits_recover_the_cost_model(self):
         for group, coefficients in ((("mixed", 8, 16384), TRUE), (("separate", 8, 16384), SEPARATE)):

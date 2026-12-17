@@ -71,11 +71,15 @@ def read_config(path: Path = DEFAULT_CONFIG) -> dict:
 
 
 def campaign_config(config: dict, campaign: str) -> dict:
-    """e1.yaml with the campaign's grid under `grid` and its pacing overrides applied."""
+    """e1.yaml with the campaign's grid under `grid`, its pacing overrides applied and its prefill_graph: absent,
+    SGLang's own graphs, the largest of which is below a full mixed chunk's c + B tokens, so that every full chunk runs
+    eagerly; `chunks`, a graph for each token count that the campaign's chunk forwards run (chunk_forward_tokens)."""
     assert campaign in config["campaigns"], (campaign, "not in", list(config["campaigns"]))
     resolved = copy.deepcopy(config)
     overrides = copy.deepcopy(config["campaigns"][campaign])
     resolved["pacing"].update(overrides.pop("pacing", {}))
+    resolved["prefill_graph"] = overrides.pop("prefill_graph", None)
+    assert resolved["prefill_graph"] in (None, "chunks"), (campaign, resolved["prefill_graph"])
     assert set(overrides) == set(GRID_KEYS), (campaign, sorted(overrides), "expected", sorted(GRID_KEYS))
     resolved["grid"] = overrides
     resolved["campaign"] = campaign
@@ -85,6 +89,13 @@ def campaign_config(config: dict, campaign: str) -> dict:
 def chunk_split(new_tokens: int, chunk_tokens: int) -> list[int]:
     """The chunks of a prefill of new_tokens at a budget of chunk_tokens: full chunks, then the rest."""
     return [min(chunk_tokens, new_tokens - start) for start in range(0, new_tokens, chunk_tokens)]
+
+
+def chunk_forward_tokens(config: dict, chunk_tokens: int, ride_along: int) -> tuple[int, ...]:
+    """The token counts of the active replica's chunk forwards over the grid's P: each chunk and the decodes that ride
+    along with it (B in a mixed engine, 0 in a separate one)."""
+    return tuple(sorted({size + ride_along for new_tokens in config["grid"]["new_tokens"]
+                         for size in chunk_split(new_tokens, chunk_tokens)}))
 
 
 def engine_name(layout: str, batching: str, chunk_tokens: int, decodes: int) -> str:
@@ -107,7 +118,9 @@ def engine_specs(config: dict) -> list[EngineSpec]:
                     engines.append(EngineSpec(
                         name=engine_name(layout, batching, chunk_tokens, decodes), layout=layout,
                         attn_dp_size=flags["attn_dp_size"], tp_size=flags["tp_size"], ep_size=flags["ep_size"],
-                        batching=batching, chunk_tokens=chunk_tokens, decodes_per_replica=decodes))
+                        batching=batching, chunk_tokens=chunk_tokens, decodes_per_replica=decodes,
+                        prefill_graph_tokens=(chunk_forward_tokens(config, chunk_tokens, decodes)
+                                              if config["prefill_graph"] == "chunks" else None)))
     return engines
 
 

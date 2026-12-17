@@ -43,6 +43,8 @@ class EngineSpec:
     batching: str
     chunk_tokens: int          # c: the prefill tokens of one chunk
     decodes_per_replica: int   # B_r
+    prefill_graph_tokens: tuple[int, ...] | None = None   # the token counts whose prefill CUDA graph SGLang captures:
+                               # None: SGLang's own list; empty: no prefill graph, every chunk forward runs eagerly
 
     @property
     def attn_tp_size(self) -> int:
@@ -58,8 +60,13 @@ class EngineSpec:
     def load_flags(self) -> dict:
         """The launch flags of this engine over e2.yaml's engine.server_flags: --chunked-prefill-size is global and
         divided by attn_dp_size per replica (arg_groups/parallel_hook.py:314-323)."""
-        return {"chunked_prefill_size": self.attn_dp_size * self.chunk_budget_per_replica,
-                "enable_mixed_chunk": self.batching == "mixed"}
+        flags = {"chunked_prefill_size": self.attn_dp_size * self.chunk_budget_per_replica,
+                 "enable_mixed_chunk": self.batching == "mixed"}
+        if self.prefill_graph_tokens:
+            flags["cuda_graph_bs_prefill"] = list(self.prefill_graph_tokens)
+        elif self.prefill_graph_tokens is not None:
+            flags["disable_prefill_cuda_graph"] = True
+        return flags
 
 
 @dataclass(frozen=True)
@@ -117,11 +124,17 @@ def read_config(path: Path = DEFAULT_CONFIG) -> dict:
 
 
 def campaign_config(config: dict, campaign: str) -> dict:
-    """e2.yaml with the campaign's grid under `grid` and its pacing overrides applied."""
+    """e2.yaml with the campaign's grid under `grid`, its pacing overrides applied and its prefill_graph: absent,
+    SGLang's own graphs; `none`, every chunk forward eager in both arms. SGLang's own do not treat the arms alike on
+    a model with recurrent states: a replica that only decodes while another runs a chunk refuses the prefill graph
+    there (dp_attn.py _local_prefill_cuda_graph_vote), so the staggered arm's chunks are all eager while the aligned
+    arm's can replay a graph."""
     assert campaign in config["campaigns"], (campaign, "not in", list(config["campaigns"]))
     resolved = copy.deepcopy(config)
     overrides = copy.deepcopy(config["campaigns"][campaign])
     resolved["pacing"].update(overrides.pop("pacing", {}))
+    resolved["prefill_graph"] = overrides.pop("prefill_graph", None)
+    assert resolved["prefill_graph"] in (None, "none"), (campaign, resolved["prefill_graph"])
     assert set(overrides) == set(GRID_KEYS), (campaign, sorted(overrides), "expected", sorted(GRID_KEYS))
     resolved["grid"] = overrides
     resolved["campaign"] = campaign
@@ -155,7 +168,8 @@ def engine_specs(config: dict) -> list[EngineSpec]:
                     name=f"{layout}-{batching}-c{chunk_tokens}", layout=layout,
                     attn_dp_size=flags["attn_dp_size"], tp_size=flags["tp_size"], ep_size=flags["ep_size"],
                     batching=batching, chunk_tokens=chunk_tokens,
-                    decodes_per_replica=population["decodes_per_gpu"] * attn_tp_size))
+                    decodes_per_replica=population["decodes_per_gpu"] * attn_tp_size,
+                    prefill_graph_tokens=() if config["prefill_graph"] == "none" else None))
     return engines
 
 

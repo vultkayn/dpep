@@ -346,7 +346,7 @@ whole requests (W / T_dec per cell instead). E1b, below, measures the propagatio
 `e1/e1_qwen35.yaml` and `e2/e2_qwen35.yaml` repeat E1 and E2 on Qwen3.5-35B-A3B: 30 of its 40 layers are linear
 attention, whose cost does not depend on the context, 10 are full attention, and every layer has a MoE (256 experts).
 Grids, pacing and analysis are those of `e1.yaml` and `e2.yaml`, so the two models compare cell by cell. The results
-go to their own campaigns. Status: E2's smoke ran on the node (2026-12-17).
+go to their own campaigns. Status: both smokes ran on the node (2026-12-17).
 
 **The mock state.** SGLang's radix tree holds, for a hybrid model, KV per token and one recurrent state per cached
 prefix, and a prefix is a hit only with its state. `ivsg.mock_prefix` therefore gives a mock prefix of K tokens K KV
@@ -369,7 +369,24 @@ bash agentic_prefill/native/e2_summarize.sh qwen35_smoke --traces
 bash agentic_prefill/native/trace_census.sh qwen35_smoke              # the kernel names, to check kernel_classes.yaml
 ```
 
-then `qwen35_small` (E1, ~0.8 h) and `qwen35_full` (E2, ~3.5 h), both estimated with Qwen3-Coder's iteration times.
+then `qwen35_small_graphs` (E1, ~0.8 h) and `qwen35_full_eager` (E2, ~3.5 h), both estimated with Qwen3-Coder's
+iteration times; `small_graphs` (`e1.yaml`) and `full_eager` (`e2.yaml`) are the same on Qwen3-Coder.
+
+**Why not `qwen35_small` and `qwen35_full`**, which repeat Qwen3-Coder's `small` and `full` as they are: they leave
+SGLang to choose which chunk forwards replay a prefill CUDA graph, and the smokes show that this choice decides the
+result.
+- E1: SGLang captures no graph for a full mixed chunk (c + B tokens), so it runs eagerly. At c = 512 its GPU time is
+  111 ms at K = 0 and at K = 48K, the CPU launch hiding the context's cost, while the last chunk (464 tokens, on a
+  graph) takes 45 and 58 ms. `small_graphs` captures a graph for every size that the chunk forwards run
+  (`--cuda-graph-bs-prefill`). A graph pads every replica to the chunk's rows, idle ones too.
+- E2: on a model with recurrent states, a replica that only decodes while another runs a chunk refuses the prefill
+  graph (SGLang's `dp_attn.py`, `_local_prefill_cuda_graph_vote`). Every staggered chunk is then eager, while the
+  aligned arm replays graphs where the size fits (c = 64 at S-D2 and S-D4, and the last chunk of c = 512), so the arms
+  differ by more than the placement. `full_eager` turns the prefill graphs off in both (`--disable-prefill-cuda-graph`).
+
+`chunk_graph_share` (E1's `cells.csv`, E2's `runs.csv`, both summaries) gives the share of chunk forwards on a graph:
+1 in `small_graphs`, 0 in `full_eager`.
+
 After the first smoke, check:
 - `readback.json`: no failure. "N running requests at most" means that SGLang lowered its cap because the state pool
   is too small (it serves a fifth of its slots): raise `mem_fraction_static`;
