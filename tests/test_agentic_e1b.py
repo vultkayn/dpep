@@ -3,7 +3,7 @@ campaign against tests/fake_engine.py on one layout of 2 replicas, both decoding
 both batchings, each run's last injection traced, a rerun that starts no engine, and its summary end to end; the
 reduction of a window's traces (synthetic kernel traces, test_traces.py's); the summary on a synthetic campaign of 4
 replicas whose step rows and trace costs follow a known model, which the propagation, the barrier split and the fits
-must recover. CPU only; needs aiohttp and yaml; from the repository root:
+must recover; the runs of m aligned prefills (plan, fake engine, summary) and the MoE phase's table. CPU only; needs aiohttp and yaml; from the repository root:
     python3 -m pytest -q tests/test_agentic_e1b.py
 """
 import contextlib
@@ -25,7 +25,7 @@ from fake_engine import FakeEngine  # noqa: E402
 
 from agentic_prefill.e1b import plan as e1b_plan  # noqa: E402
 from agentic_prefill.e1b import run as e1b_run  # noqa: E402
-from agentic_prefill.e1b import summarize, windows  # noqa: E402
+from agentic_prefill.e1b import moe_phase, summarize, windows  # noqa: E402
 from agentic_prefill.e2 import run as e2_run  # noqa: E402
 from analysis import traces  # noqa: E402
 from client import engine  # noqa: E402
@@ -140,6 +140,26 @@ class E1bPlanTest(unittest.TestCase):
             for run in runs:
                 self.assertLessEqual(run.population_max_new_tokens, 4096)
         self.assertIn("27 measured runs (27 traced)", e1b_plan.describe(small))
+
+    def test_the_moe_campaign(self):
+        moe = e1b_plan.plan(e1b_plan.read_config(), "moe")
+        self.assertEqual(len(moe.engines), 2 * 6)
+        for spec in moe.engines:
+            runs = moe.runs[spec.name]
+            counts = [1, 2, 4] if spec.attn_dp_size == 4 else [1, 2, 4, 8]   # up to the layout's replicas
+            self.assertEqual([run.aligned_prefills for run in runs], [max(counts), *counts])   # the warm-up: every one
+            stem = f"P4096-K32768-B{spec.decodes_per_replica}-Kd16384"
+            self.assertEqual([run.name for run in runs], ["warmup", stem, *[f"{stem}-m{count}" for count in counts[1:]]])
+            # Every chunk is full: c divides P.
+            self.assertEqual(set(e1b_plan.chunk_split(4096, spec.chunk_tokens)), {spec.chunk_tokens})
+            for run in runs:
+                self.assertLessEqual(run.population_max_new_tokens, 4096)
+        self.assertEqual(e1b_plan.active_ranks({"active_rank": 3}, 4, 2), [3, 0])
+        self.assertIn("42 measured runs (42 traced)", e1b_plan.describe(moe))
+        # The other campaigns' runs keep their names: their finished runs still count.
+        small = e1b_plan.plan(e1b_plan.read_config(), "small")
+        self.assertTrue(all(run.aligned_prefills == 1 and "-m" not in run.name
+                            for runs in small.runs.values() for run in runs))
 
     def test_the_pacing_must_trace_a_clean_baseline(self):
         for pacing, campaign in (({"trace_lead_iterations": 5}, {}), ({}, {"injections_per_run": 1})):
@@ -287,6 +307,52 @@ class E1bRunTest(unittest.TestCase):
         self.assertNotIn("not measured:", text)
 
 
+class E1bAlignedRunTest(unittest.TestCase):
+    def test_aligned_prefills(self):
+        config = copy.deepcopy(CONFIG)
+        config["active_rank"] = 1
+        config["campaigns"]["test"].update(layouts=["T-D4"], batching=["mixed"], chunk_tokens=[5], cached_tokens=[100],
+                                           aligned_prefills=[1, 2, 4, 8])
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            (directory / "gates").mkdir()
+            (directory / "e1b.yaml").write_text(yaml.safe_dump(config))
+            campaign_plan = e1b_plan.plan(config, "test")
+            launcher = FakeLauncher(campaign_plan, directory / "gates")
+            outcome = e1b_run.run_campaign("test", directory / "e1b.yaml", directory / "results", launcher.launcher(), NODE)
+            self.assertEqual(outcome, {"finished": 3, "total": 3, "not_finished": []})   # m = 8 > 4 replicas: no run
+            self.assertEqual(len(launcher.fakes), 1)
+            engine_dir = directory / "results" / "test" / f"{campaign_plan.engines[0].name}-1"
+            records = read_records(engine_dir / e1b_run.RECORDS_FILE)
+            expected_ranks = {1: [1], 2: [1, 2], 4: [1, 2, 3, 0]}
+            runs = [record for record in records if record["record"] == "run"]
+            self.assertEqual([run["aligned_prefills"] for run in runs], [4, 1, 2, 4])
+            for run in runs:
+                m = run["aligned_prefills"]
+                self.assertEqual(run["active_ranks"], expected_ranks[m])
+                injections = [record for record in records if record["record"] == "injection"
+                              and record["run"] == run["name"]]
+                self.assertEqual([(record["index"], record["rank"]) for record in injections],
+                                 [(index, rank) for index in range(run["events"]) for rank in expected_ranks[m]])
+                for record in injections:   # the m prefills run chunk by chunk on the same forwards
+                    self.assertEqual([chunk[0] for chunk in record["chunks"]],
+                                     [run["base_forward_ct"] + record["index"] * run["period"] + j for j in range(4)])
+                if run["kind"] != "warmup":
+                    window = next(record for record in records if record["record"] == "profile_window"
+                                  and record["run"] == run["name"])
+                    traced = [record for record in injections if record["traced"]]
+                    self.assertEqual([record["index"] for record in traced], [window["injection"]] * m)
+                    self.assertEqual(window["rid"], traced[0]["rid"])
+                    self.assertTrue(all(record["chunks_traced"] == 4 for record in traced))
+            # The fake's traces do not split: the step log's columns alone, and the other tables over m = 1.
+            summary = summarize.summarize_campaign(directory / "results" / "test")
+            self.assertEqual(summary.problems, [])
+            self.assertEqual([(cell["m"], cell["iterations"], cell["prefills"], cell["traced_forwards"])
+                              for cell in summary.moe_cells], [(0, 3, 0, 0), (1, 4, 1, 0), (2, 4, 2, 0), (4, 4, 4, 0)])
+            self.assertEqual({injection.row["run"] for injection in summary.injections}, {"P20-K100-B2-Kd50"})
+            self.assertIn("over the m = 1 runs only", summarize.describe(summary))
+
+
 class E1bWindowsTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -336,6 +402,7 @@ OVERHEAD = 1.1          # the profiler's: every traced forward's interval scaled
 TRACE_WRITE_MS = 500.0  # the forward after a window
 BUCKET = 64             # the prefill graph's capture sizes: the chunk forward's rows padded to a multiple
 OWN, WAIT, MOE, TRANSFER = 10.0, 0.4, 0.5, 0.1   # a decode-only forward's trace components, every rank
+ROUTER_SHARE, EXPERTS_SHARE = 0.25, 0.625   # of the MoE phase, the rest the copy, the norm and the gaps
 GRAPH = 1.5             # a decode rank's own work in a chunk forward over its decode-only one
 SYNTH_DECODES = 4       # B_r: 2 per GPU at attention TP 2
 SYNTH = {"layouts": ["T-D4"], "batching": ["mixed"], "chunk_tokens": [64, 512], "new_tokens": [1000],
@@ -364,6 +431,8 @@ def padded_rows(size: int) -> int:
 
 def rank_costs(own: float, wait: float, moe: float, transfer: float) -> dict:
     return {"worker_cost_ms": own, "gather_wait_ms": 0.75 * wait, "combine_wait_ms": 0.25 * wait, "moe_ms": moe,
+            "router_ms": ROUTER_SHARE * moe, "experts_ms": EXPERTS_SHARE * moe, "simulated_routing_ms": 0.07,
+            "pre_barrier_router_ms": 0.0,
             "transfer_ms": transfer, "kernel_group_ms": {}, "prefill_attention": {}}
 
 
@@ -412,9 +481,10 @@ class SyntheticLogs:
 def synthetic_run(logs: SyntheticLogs, config: dict, spec, run: e1b_plan.RunSpec,
                   window_failed: bool) -> tuple[list[dict], list[dict], int]:
     """One run's forwards on the logs and its records (run.py's), and its trace costs (windows.py's rows): every rank
-    decodes SYNTH_DECODES; a chunk forward at T_DEC + true_delta on every rank. Returns the records, the cost rows and
+    decodes SYNTH_DECODES; a chunk forward at T_DEC + true_delta on every rank, its chunk on the run's first
+    aligned_prefills ranks. Returns the records, the cost rows and
     the run's count of clean decode-only forwards."""
-    first_forward_ct = logs.forward_ct + 1
+    first_forward_ct, m = logs.forward_ct + 1, run.aligned_prefills
     admission = {rank: [{"rid": f"population-{rank}-{index}", "prefix_tokens": run.decode_context_tokens - 1,
                          "chunk_tokens": 1} for index in range(SYNTH_DECODES)] for rank in range(logs.RANKS)}
     logs.forward(T_DEC, [0] * logs.RANKS, admission, "eager", [SYNTH_DECODES] * logs.RANKS, [SYNTH_DECODES] * logs.RANKS)
@@ -437,26 +507,28 @@ def synthetic_run(logs: SyntheticLogs, config: dict, spec, run: e1b_plan.RunSpec
         target = base + index * run.period
         while logs.forward_ct < target - 1:
             logs.decode()
-        rid = f"{run.name}-{index:08d}"
+        rids = [f"{run.name}-{index:08d}-{rank}" for rank in range(m)]
         chunks, prefix = [], run.cached_tokens
         for size in e1b_plan.chunk_split(run.new_tokens, spec.chunk_tokens):
             rows = padded_rows(size)
             forward = logs.forward(T_DEC + true_delta(size, prefix), [SYNTH_DECODES] * logs.RANKS,
-                                   {0: [{"rid": rid, "prefix_tokens": prefix, "chunk_tokens": size}]}, "prefill_graph",
-                                   [size + SYNTH_DECODES] + [SYNTH_DECODES] * (logs.RANKS - 1), [rows] * logs.RANKS)
+                                   {rank: [{"rid": rids[rank], "prefix_tokens": prefix, "chunk_tokens": size}]
+                                    for rank in range(m)}, "prefill_graph",
+                                   [size + SYNTH_DECODES] * m + [SYNTH_DECODES] * (logs.RANKS - m), [rows] * logs.RANKS)
             chunks.append([forward, prefix, size])
             chunk_forwards[forward] = (size, prefix)
             prefix += size
         logs.after_event = 2
-        events.append({"record": "injection", "run": run.name, "index": index, "rank": 0, "rid": rid,
-                       "cached_tokens": run.cached_tokens, "new_tokens": run.new_tokens, "target_forward_ct": target,
-                       "send_forward_ct": target - 6, "send_ns": 0, "response_ns": 0,
-                       "meta_info": {"completion_tokens": 1, "num_retractions": 0}, "chunks": chunks,
-                       "expected_chunks": True, "late_forwards": 0,
-                       "traced": traced and index == run.events - 1})
+        events += [{"record": "injection", "run": run.name, "index": index, "rank": rank, "rid": rids[rank],
+                    "cached_tokens": run.cached_tokens, "new_tokens": run.new_tokens, "target_forward_ct": target,
+                    "send_forward_ct": target - 6, "send_ns": 0, "response_ns": 0,
+                    "meta_info": {"completion_tokens": 1, "num_retractions": 0}, "chunks": chunks,
+                    "expected_chunks": True, "late_forwards": 0, "traced": traced and index == run.events - 1}
+                   for rank in range(m)]
     if window:
-        window["rid"] = events[-1]["rid"]
-        events[-1]["chunks_traced"] = len(events[-1]["chunks"])
+        window["rid"] = events[-m]["rid"]
+        for record in events[-m:]:
+            record["chunks_traced"] = len(record["chunks"])
         while logs.forward_ct < window["last_forward_ct"]:
             logs.decode()
         logs.decode(TRACE_WRITE_MS)
@@ -477,8 +549,8 @@ def synthetic_run(logs: SyntheticLogs, config: dict, spec, run: e1b_plan.RunSpec
             if forward in chunk_forwards:
                 size, prefix = chunk_forwards[forward]
                 extra, (moe, transfer) = z_extra(size, prefix), expert(size)
-                ranks = [rank_costs(OWN + extra, WAIT, MOE + moe, TRANSFER + transfer)] + [
-                    rank_costs(OWN + GRAPH, WAIT + extra - GRAPH, MOE + moe, TRANSFER + transfer)] * (logs.RANKS - 1)
+                ranks = [rank_costs(OWN + extra, WAIT, MOE + moe, TRANSFER + transfer)] * m + [
+                    rank_costs(OWN + GRAPH, WAIT + extra - GRAPH, MOE + moe, TRANSFER + transfer)] * (logs.RANKS - m)
             else:
                 ranks = [rank_costs(OWN, WAIT, MOE, TRANSFER)] * logs.RANKS
             costs.append({"profile_id": window["profile_id"], "forward_ct": forward, "transfer_ms": 0, "moe_ms": 0,
@@ -487,11 +559,11 @@ def synthetic_run(logs: SyntheticLogs, config: dict, spec, run: e1b_plan.RunSpec
     return [*events, *([window] if window else []), run_record], costs, logs.clean
 
 
-def write_synthetic_campaign(results_dir: Path) -> tuple[Path, dict[tuple[str, str], int]]:
-    """A campaign "synth" as run.py writes it, every run synthetic (synthetic_run): FAILED_WINDOW's window did not
-    reduce, MISSING failed. Returns its directory and each measured run's count of clean decode-only forwards."""
+def write_synthetic_campaign(results_dir: Path, grid: dict = SYNTH) -> tuple[Path, dict[tuple[str, str], int]]:
+    """A campaign "synth" of the grid as run.py writes it, every run synthetic (synthetic_run): FAILED_WINDOW's window
+    did not reduce, MISSING failed. Returns its directory and each measured run's count of clean decode-only forwards."""
     config = {**CONFIG, "population": {"decodes_per_gpu": 2, "context_tokens": DECODE_CONTEXT},
-              "campaigns": {"synth": SYNTH}}
+              "campaigns": {"synth": grid}}
     campaign_plan = e1b_plan.plan(config, "synth")
     campaign_dir = results_dir / "synth"
     campaign_dir.mkdir(parents=True)
@@ -658,6 +730,111 @@ class E1bSummarizeTest(unittest.TestCase):
                             ("barrier.csv", 3 * 18), ("fits.csv", 2)):
             lines = (self.campaign_dir / name).read_text().splitlines()
             self.assertEqual(len(lines), count + 1, name)
+
+
+class E1bMoePhaseTest(unittest.TestCase):
+    GRID = {**SYNTH, "chunk_tokens": [64, 256], "new_tokens": [1000], "cached_tokens": [4096], "aligned_prefills": [1, 2, 4]}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.campaign_dir, _ = write_synthetic_campaign(Path(cls.directory.name), cls.GRID)
+        cls.summary = summarize.summarize_campaign(cls.campaign_dir)
+        cls.text = summarize.write_outputs(cls.summary)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    def test_cells(self):
+        self.assertEqual(self.summary.problems, [])
+        cells = {(cell["c"], cell["m"]): cell for cell in self.summary.moe_cells}
+        self.assertEqual(list(cells), [(None, 0), *[(c, m) for c in (64, 256) for m in (1, 2, 4)]])
+        lead = PACING["trace_lead_iterations"] - 1   # the window's first forward left out
+        decode = cells[(None, 0)]
+        self.assertEqual((decode["traced_forwards"], decode["iterations"], decode["prefills"]), (6 * lead, 6, 0))
+        self.assertAlmostEqual(decode["router_ms"], ROUTER_SHARE * MOE)
+        self.assertAlmostEqual(decode["pre_barrier_decode_ms"], OWN)
+        self.assertIsNone(decode["pre_barrier_prefill_ms"])
+        self.assertAlmostEqual(decode["iteration_ms"], T_DEC, places=5)
+        for (size, m), cell in cells.items():
+            if m == 0:
+                continue
+            full = 1000 // size   # the last chunk of 1,000 tokens is partial: not the cell's c
+            prefixes = [4096 + size * index for index in range(full)]
+            self.assertEqual((cell["traced_forwards"], cell["iterations"], cell["prefills"]), (full, 2 * full, 2 * m))
+            # The real rows grow with m; the gathered ones, padded to the largest replica's, do not.
+            self.assertEqual((cell["rows"], cell["gathered_rows"], cell["padding_mode"]),
+                             (m * size + 4 * SYNTH_DECODES, 4 * padded_rows(size), "MAX_LEN"))
+            moe = MOE + expert(size)[0]
+            self.assertAlmostEqual(cell["moe_ms"], (1 - ROUTER_SHARE) * moe)   # without the router
+            self.assertAlmostEqual(cell["moe_phase_ms"], moe)
+            self.assertAlmostEqual(cell["router_ms"], ROUTER_SHARE * moe)
+            self.assertAlmostEqual(cell["experts_ms"], EXPERTS_SHARE * moe)
+            self.assertAlmostEqual(cell["transfer_ms"], TRANSFER + expert(size)[1])
+            middle = (z_extra(size, prefixes[(full - 1) // 2]) + z_extra(size, prefixes[full // 2])) / 2
+            self.assertAlmostEqual(cell["pre_barrier_prefill_ms"], OWN + middle)
+            if m == 4:
+                self.assertIsNone(cell["pre_barrier_decode_ms"])   # every replica prefills
+            else:
+                self.assertAlmostEqual(cell["pre_barrier_decode_ms"], OWN + GRAPH)
+            middle = (true_delta(size, prefixes[(full - 1) // 2]) + true_delta(size, prefixes[full // 2])) / 2
+            self.assertAlmostEqual(cell["iteration_ms"], T_DEC + middle, places=4)   # untraced: no OVERHEAD
+            e2e, prefix = 0.0, 4096
+            for chunk in e1b_plan.chunk_split(1000, size):
+                e2e += T_DEC + true_delta(chunk, prefix)
+                prefix += chunk
+            for key in ("mean", "p50", "p75", "p99"):
+                self.assertAlmostEqual(cell[f"e2e_ms_{key}"], e2e, places=3)
+
+    def test_the_other_tables_are_over_one_prefilling_replica(self):
+        self.assertEqual(len(self.summary.cells), 2)
+        self.assertTrue(all(cell.row["injections"] == 2 for cell in self.summary.cells))
+        self.assertTrue(all("-m" not in row["run"] for row in self.summary.barrier))
+        self.assertEqual(self.summary.windows["counts"], {"windows": 6, "reduced": 6})
+        self.assertIn("6 of 6 planned measured runs summarized", self.text)
+
+    def test_text_and_csvs(self):
+        self.assertIn("the router is after the barrier: router kernels before a gather in 0 of ", self.text)
+        self.assertNotIn("pre_pf-r", self.text)
+        self.assertNotIn("no router split", self.text)
+        self.assertIn("the gate's matrix product and the top-k ran in every layer of 66 of 66 traced forwards", self.text)
+        self.assertIn("overwrites their choice: 0.07 ms per forward", self.text)
+        for name, count in (("moe.csv", 7), ("moe_forwards.csv", 3 * (15 + 3) + 12)):
+            self.assertEqual(len((self.campaign_dir / name).read_text().splitlines()), count + 1, name)
+
+    def test_a_router_before_the_barrier_is_reported_apart(self):
+        samples = moe_phase.Samples([{**row} for row in self.summary.moe_samples.forwards])
+        for row in samples.forwards:
+            row |= {"router_before_gather": True, "pre_barrier_prefill_no_router_ms": 5.0,
+                    "pre_barrier_decode_no_router_ms": 4.0}
+        cells = moe_phase.cell_rows(samples, [])
+        text = "\n".join(moe_phase.describe(samples, cells, summarize.e1_summary.table))
+        self.assertIn("NOT all after the barrier", text)
+        self.assertIn("pre_pf-r", text)
+        self.assertTrue(all(cell["pre_barrier_prefill_no_router_ms"] == 5.0 for cell in cells))
+
+    def test_rows_reduced_before_the_split(self):
+        run = {"name": "old", "chunk_tokens": 64, "new_tokens": 64}
+        costs = {key: value for key, value in rank_costs(10.0, 0.0, 2.0, 0.1).items() if "router" not in key
+                 and key not in ("experts_ms", "simulated_routing_ms")}
+
+        class Log:
+            rows = {1: {"local_tokens": 4, "padded_tokens": 4}}
+
+            def interval_ms(self, forward):
+                return 20.0
+
+        fields = {key: 0 for key in moe_phase.CELL_KEYS}
+        samples = moe_phase.run_samples(run, fields, [], [Log(), Log()], {"profile_id": "w"},
+                                        {1: {"ranks": [costs, costs]}}, [1], "engine-1")
+        row = samples.forwards[0]
+        self.assertEqual((row["moe_phase_ms"], row["moe_ms"], row["pre_barrier_decode_ms"]), (2.0, None, 10.0))
+        self.assertEqual((row["router_ms"], row["router_before_gather"]), (None, None))
+        text = "\n".join(moe_phase.describe(samples, moe_phase.cell_rows(samples, []), summarize.e1_summary.table))
+        self.assertIn("no router split in 1 of 1 traced forwards", text)
+        self.assertNotIn("after the barrier", text)
+        self.assertNotIn("ran in every layer", text)
 
 
 if __name__ == "__main__":

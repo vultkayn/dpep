@@ -3,9 +3,10 @@ once an engine has stopped, summarize.py for a window left (a stopped driver). S
 analysis/traces.py only.
 
 trace_costs.jsonl, beside records.jsonl in an engine start's directory: one row per traced forward, profile_id,
-forward_ct and analysis/traces.py iteration_costs' (per rank, in rank order: worker_cost_ms, moe_ms, transfer_ms,
-gather_wait_ms, combine_wait_ms, kernel_group_ms, prefill_attention; transfer_ms, moe_ms, layer_barrier_ms); or one
-row per window that did not reduce: profile_id, error, its traces then kept (python -m analysis.kernel_census <the window's trace directory> lists their kernels).
+forward_ct and analysis/traces.py iteration_costs' (per rank, in rank order: worker_cost_ms, moe_ms, router_ms,
+experts_ms, simulated_routing_ms, pre_barrier_router_ms, transfer_ms, gather_wait_ms, combine_wait_ms,
+kernel_group_ms, prefill_attention; transfer_ms, moe_ms, layer_barrier_ms); or one row per window that did not reduce: profile_id, error, its traces then
+kept (python -m analysis.kernel_census <the window's trace directory> lists their kernels).
 """
 import json
 import shutil

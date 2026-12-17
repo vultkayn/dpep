@@ -1,9 +1,13 @@
 """E1b's summary (PROTOCOL.md E1b): how a chunk on one replica propagates to the others' iterations, from every rank's
 step log (whole runs) and the traced windows (sampled), with run.py's records. Standard library and yaml only:
     python3 -m agentic_prefill.e1b.summarize <results_dir>/<campaign>
-Writes chunks.csv, injections.csv, cells.csv, barrier.csv, fits.csv and summary.txt into the campaign directory and
-prints summary.txt. A window run.py did not reduce yet (a stopped driver) is reduced first, if its traces are there
+Writes chunks.csv, injections.csv, cells.csv, barrier.csv, fits.csv, moe.csv, moe_forwards.csv and summary.txt into the
+campaign directory and prints summary.txt. A window run.py did not reduce yet (a stopped driver) is reduced first, if its traces are there
 (windows.py).
+
+Every run, whatever its number m of aligned prefills, goes into moe.csv and moe_forwards.csv: the MoE phase, its router,
+the pre-barrier latency and the end-to-end latency against c and m (moe_phase.py's docstring). The rest of this
+docstring, the other files and the other tables are the propagation from one replica to the others: the m = 1 runs.
 
 Sample, stated in summary.txt: the step log's part over every chunk forward of every untraced injection, on every
 rank, and T_dec over each run's clean decode-only forwards (whole runs, n given); the barrier split over the traced
@@ -68,6 +72,7 @@ from pathlib import Path
 import yaml
 
 from agentic_prefill.e1 import summarize as e1_summary
+from agentic_prefill.e1b import moe_phase
 from agentic_prefill.e1b import plan as e1b_plan
 from agentic_prefill.e1b import windows
 from agentic_prefill.e2.summarize import format_number, percentile, write_csv
@@ -229,9 +234,10 @@ def summarize_injection(record: dict, run: dict, engine_record: dict, logs: list
 # ----------------------------------------------------------------------------------------------- the barrier split
 
 
-def window_baseline(window: dict, record: dict, costs: dict[int, dict], logs: list[RankLog], decodes: int) -> list[int]:
-    """The window's baseline forwards (module docstring) that have a trace row: decode-only on every rank."""
-    first_chunk = record["chunks"][0][0]
+def window_baseline(window: dict, first_chunk: int, costs: dict[int, dict], logs: list[RankLog],
+                    decodes: int) -> list[int]:
+    """The window's baseline forwards (module docstring) that have a trace row: decode-only on every rank, before
+    first_chunk, the traced injection's first chunk forward."""
     return [forward for forward in range(window["first_forward_ct"] + 1, first_chunk) if forward in costs
             and all(not log.has_chunk(forward) and log.decodes(forward) == decodes for log in logs)]
 
@@ -247,7 +253,7 @@ def barrier_rows(record: dict, run: dict, window: dict, engine_record: dict, log
     other rank. Fails if the window has no baseline forward."""
     active = run["active_rank"]
     ranks = range(len(logs))
-    baseline = window_baseline(window, record, costs, logs, run["decodes"])
+    baseline = window_baseline(window, record["chunks"][0][0], costs, logs, run["decodes"])
     assert baseline, f"{run['name']}: no decode-only forward before the traced injection in its window"
     base = []
     for rank in ranks:
@@ -460,6 +466,8 @@ class Summary:
     problems: list[str]          # runs or windows recorded and not summarized, with the reason
     recorded: set[tuple[str, str]]
     measured_by_dir: dict[str, set[str]]
+    moe_samples: moe_phase.Samples
+    moe_cells: list[dict]        # moe.csv's
 
 
 def summarize_campaign(campaign_dir: Path) -> Summary:
@@ -475,6 +483,7 @@ def summarize_campaign(campaign_dir: Path) -> Summary:
     runs, t_decs, injections, barrier, problems = [], {}, [], [], []
     recorded, measured_by_dir, decode_shares = set(), {}, {}
     window_counts, window_errors = Counter(), Counter()
+    moe_samples, decode_ms = moe_phase.Samples(), []
     for records_path in sorted(campaign_dir.glob(f"*/{windows.RECORDS_FILE}")):
         engine_dir_path = records_path.parent
         engine_dir = engine_dir_path.name
@@ -503,7 +512,7 @@ def summarize_campaign(campaign_dir: Path) -> Summary:
             try:
                 run_t = run_t_decs(run, logs, window, trace_settle)
                 run_injections = [summarize_injection(record, run, engine_record, logs, run_t, engine_dir)
-                                  for record in events]
+                                  for record in events] if run.get("aligned_prefills", 1) == 1 else []
             except (AssertionError, KeyError) as error:   # reported in the summary, not guessed
                 problems.append(f"{engine_dir} {run['name']}: not summarized: {type(error).__name__}: {error}")
                 continue
@@ -512,6 +521,17 @@ def summarize_campaign(campaign_dir: Path) -> Summary:
             decode_shares[(engine_dir, run["name"])] = [
                 share for share in (pad_share(logs, forward) for forward in run_t[0]["clean"]) if share is not None]
             injections += run_injections
+            fields = cell_fields(engine_record, run)
+            decode_ms.append({**fields, "m": 0, "iteration_ms": statistics.fmean(t_dec["T_dec_ms"] for t_dec in run_t)})
+            window_costs = costs.get(window["profile_id"], {}) if window else {}
+            try:
+                first_chunk = min((record["chunks"][0][0] for record in events if record.get("traced")), default=None)
+                baseline = (window_baseline(window, first_chunk, window_costs, logs, run["decodes"])
+                            if window_costs else [])
+                moe_samples.extend(moe_phase.run_samples(run, fields, events, logs, window, window_costs, baseline,
+                                                         engine_dir))
+            except (AssertionError, KeyError, IndexError) as error:
+                problems.append(f"{engine_dir} {run['name']}: MoE phase not summarized: {type(error).__name__}: {error}")
             if window is None:
                 continue
             window_counts["windows"] += 1
@@ -521,6 +541,8 @@ def summarize_campaign(campaign_dir: Path) -> Summary:
                 window_counts["not_reduced"] += 1
             else:
                 window_counts["reduced"] += 1
+                if run.get("aligned_prefills", 1) > 1:
+                    continue   # the split is one active replica's against the others
                 traced = next(record for record in events if record["index"] == window["injection"])
                 try:
                     barrier += barrier_rows(traced, run, window, engine_record, logs, costs[window["profile_id"]],
@@ -530,7 +552,8 @@ def summarize_campaign(campaign_dir: Path) -> Summary:
                                     f"{type(error).__name__}: {error}")
     cells = summarize_cells(injections, barrier, t_decs, decode_shares, config["analysis"]["gap_target_factor"])
     return Summary(campaign_dir, config, planned, runs, t_decs, injections, barrier, cells, cost_fits(cells),
-                   {"counts": dict(window_counts), "errors": window_errors}, problems, recorded, measured_by_dir)
+                   {"counts": dict(window_counts), "errors": window_errors}, problems, recorded, measured_by_dir,
+                   moe_samples, moe_phase.cell_rows(moe_samples, decode_ms))
 
 
 # ----------------------------------------------------------------------------------------------- summary.txt
@@ -551,9 +574,13 @@ def describe(summary: Summary) -> str:
     n_clean = sum(t_dec["T_dec_n"] for run_t in summary.t_decs.values() for t_dec in run_t)
     population = config["population"]
     lines = [f"E1b {config['campaign']} (checkout {checkout}): {len(summary.runs)} of {len(summary.planned)} planned "
-             f"measured runs summarized, {len({run['engine'] for run in summary.runs})} engines; replica "
-             f"{config['active_rank']} receives the prefills, every replica decodes {population['decodes_per_gpu']} "
-             f"per GPU at K_d {population['context_tokens']}",
+             f"measured runs summarized, {len({run['engine'] for run in summary.runs})} engines; "
+             f"{e1b_plan.receivers(config)}, every replica decodes {population['decodes_per_gpu']} "
+             f"per GPU at K_d {population['context_tokens']}"]
+    lines += moe_phase.describe(summary.moe_samples, summary.moe_cells, e1_summary.table)
+    aligned = max(config["grid"]["aligned_prefills"]) > 1
+    lines += ["", "the propagation from the replica that prefills to the others"
+                  + (", over the m = 1 runs only" if aligned else "") + ":",
              f"sample, step log (whole runs): {SAMPLE_STEPS} (n = {n_chunks} chunk forwards, {n_rank_chunks} "
              f"(forward, rank) points, {len(untraced)} injections); T_dec per run and rank over its clean "
              f"decode-only forwards (n = {n_clean})",
@@ -636,6 +663,8 @@ def write_outputs(summary: Summary) -> str:
     write_csv(out / "cells.csv", [cell.row for cell in summary.cells])
     write_csv(out / "barrier.csv", summary.barrier)
     write_csv(out / "fits.csv", fit_rows(summary.fits))
+    write_csv(out / "moe.csv", summary.moe_cells)
+    write_csv(out / "moe_forwards.csv", summary.moe_samples.forwards)
     text = describe(summary)
     (out / "summary.txt").write_text(text)
     return text
