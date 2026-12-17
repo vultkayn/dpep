@@ -310,9 +310,9 @@ class AroundCachedPrefixTest(unittest.TestCase):
         return mock_prefix.around_cached_prefix(cached_prefix, policy, req)
 
     def test_a_mock_prefix_counts_as_cached_before_admission_makes_it(self):
-        # None of it in the tree, then the first 200 tokens, 150 of them locked by nobody yet: the rest takes room too.
+        # Admission asks for room for all of it, even if another request holds its first tokens.
         self.assertEqual(self.lookup(FakeReq("first", 610, prefix_tokens=600), 0, 0), (600, 600))
-        self.assertEqual(self.lookup(FakeReq("partly", 610, prefix_tokens=600), 200, 150), (600, 550))
+        self.assertEqual(self.lookup(FakeReq("partly", 610, prefix_tokens=600), 200, 0), (600, 600))
         self.assertEqual(self.lookup(FakeReq("paged", 610, prefix_tokens=600), 0, 0, page_size=16), (592, 592))
 
     def test_a_lookup_that_finds_the_prefix_is_kept(self):

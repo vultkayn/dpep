@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # E3 without Docker (agentic_prefill/README.md, "E3"): its driver (e3/run.py) in SGLang's venv on the host, detached
 # from this shell (setsid), so that the session can end while it runs. It prints the plans and their time estimates
-# first (smoke ~20 min; pilot ~1 h; small ~6 h, plus ~10 min of JIT compiles at the first engine start if E1 has not
-# compiled them). Several campaigns run one after the other: `pilot small` takes small's loads from the pilot's knee.
-#     bash agentic_prefill/native/e3_run.sh <campaign: smoke | smoke_work_aware | pilot | small | sweep | smoke_tcp_slo
-#         | tcp_slo> [...] [--config <e3.yaml>] [--foreground] [--accept-other-build]
+# first (smoke ~20 min; pilot ~3 h; load_sweep ~9 h, plus ~10 min of JIT compiles at the first engine start if E1 has not
+# compiled them). Several campaigns run one after the other: `pilot load_sweep` takes load_sweep's loads from the pilot's knees.
+#     bash agentic_prefill/native/e3_run.sh <campaign: smoke | smoke_work_aware | pilot | load_sweep | small | sweep
+#         | smoke_tcp_slo | tcp_slo> [...] [--config <e3.yaml>] [--foreground] [--accept-other-build]
 # Its log: $IV_DATA/native/results/e3/driver-<time>.log; the results under $IV_DATA/native/results/e3/<campaign>/
 # (run.py's docstring), and sglang_pip_freeze.txt, the environment it ran. The same command resumes a stopped or failed
 # campaign: the finished runs are skipped (steps.jsonl); it refuses to mix runs of two SGLang builds in one campaign's
-# results, unless given --accept-other-build. Stop it with bash agentic_prefill/native/e3_stop.sh.
+# results, unless given --accept-other-build, or beside runs of another load or window. Stop it with bash agentic_prefill/native/e3_stop.sh.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 CAMPAIGNS=()
@@ -23,7 +23,7 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-[ ${#CAMPAIGNS[@]} -gt 0 ] || { echo "campaigns of agentic_prefill/e3/e3.yaml: smoke, pilot, small (e.g. pilot small)"; exit 1; }
+[ ${#CAMPAIGNS[@]} -gt 0 ] || { echo "campaigns of agentic_prefill/e3/e3.yaml: smoke, pilot, load_sweep (e.g. pilot load_sweep)"; exit 1; }
 require_pinned_sglang
 # Only this user's processes: the host may run others' (the bracketed patterns do not match pgrep itself).
 if pgrep -u "$USER" -f 'agentic_prefill[.](e1|e1b|e2|e3|e4|zgrid)[.]run' > /dev/null; then

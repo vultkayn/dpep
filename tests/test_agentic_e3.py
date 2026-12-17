@@ -12,12 +12,14 @@ import contextlib
 import copy
 import csv
 import gzip
+import importlib.util
 import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -25,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fake_engine import FakeEngine  # noqa: E402
 
 from agentic_prefill.e2 import run as e2_run  # noqa: E402
+from agentic_prefill.e3 import figures  # noqa: E402
 from agentic_prefill.e3 import metrics  # noqa: E402
 from agentic_prefill.e3 import plan as e3_plan  # noqa: E402
 from agentic_prefill.e3 import run as e3_run  # noqa: E402
@@ -55,16 +58,17 @@ CONFIG = {
                     "alignments": {"none": [{}], "tcp_slo": [{"ttft_ms": 5000}]}, "chunk_tokens": [8], "seeds": [0],
                     "loads": {"rates": [12.0]}, "reference_arm": "mixed-none"},
         "pilot": {"layouts": ["T-D2"], "batching": ["separate"], "alignments": {"none": [{}]}, "chunk_tokens": [8],
-                  "seeds": [0], "loads": {"search": {"start": 4.0, "factor": 2.0, "min_rate": 1.0, "max_rate": 8.0,
-                                                     "bisection_steps": 1}},
+                  "seeds": [0], "loads": {"search": {"criterion": "overload", "start": 4.0, "factor": 2.0,
+                                                     "min_rate": 1.0, "max_rate": 16.0, "bisection_steps": 1}},
                   "pacing": {"warmup_mode": "closed", "measured_s": 0.5}},
         "after": {"layouts": ["T-D2"], "batching": ["separate"], "alignments": {"none": [{}]}, "chunk_tokens": [8],
-                  "seeds": [0, 1], "loads": {"knee_factors": [0.5, 1.0], "from": "pilot"}},
+                  "seeds": [0, 1], "loads": {"knee_factors": [0.5], "highest_knee_factors": [1.0], "from": "pilot"}},
     },
     "pacing": PACING,
     "engine": {"server_flags": {"max_running_requests": 64}, "mem_fraction_static": None,
                "mem_fraction_static_by_engine": {}, "require_tuned_moe": False, "min_kv_tokens_per_replica": 1000},
-    "analysis": {**REAL["analysis"], "bootstrap_resamples": 50},
+    "analysis": {**REAL["analysis"], "bootstrap_resamples": 50,
+                 "overload": {"pile_up": 5.0, "backlog": 10, "sample_s": 0.05}},   # windows too short for a pile-up
     "estimates": REAL["estimates"],
 }
 NODE = {"name": "test-node", "moe_config_dir": "/nonexistent/moe_configs"}
@@ -108,6 +112,12 @@ def read_turns(path: Path) -> list[dict]:
         return [json.loads(line) for line in source]
 
 
+def replay_for(run: dict, replayed: tuple) -> tuple:
+    """metrics.load_metrics' turns, run and sessions."""
+    turns, sessions = replayed
+    return turns, run, sessions
+
+
 class E3PlanTest(unittest.TestCase):
     def test_the_campaigns(self):
         smoke = e3_plan.plan(REAL, "smoke")
@@ -126,7 +136,21 @@ class E3PlanTest(unittest.TestCase):
         self.assertEqual(atom.arm, "separate-atom-f0.9-t200")
         pilot = e3_plan.plan(REAL, "pilot")
         self.assertTrue(pilot.is_search)
-        self.assertEqual([spec.name for spec in pilot.engines], ["S-D4-separate-none-c512", "S-D4-mixed-none-c512"])
+        self.assertEqual([spec.name for spec in pilot.engines], ["S-D4-separate-none-c512", "S-D4-separate-none-c4096"])
+        self.assertEqual(pilot.loads["search"]["criterion"], "overload")
+        self.assertEqual((pilot.config["pacing"]["warmup_s"], pilot.config["pacing"]["measured_s"]), (600, 600))
+        pilot_json = {"criterion": "overload", "knee_rate": 0.5, "highest_knee_rate": 1.0, "reference_ttft_s": 0.7,
+                      "reference_tpot_s": 0.03}
+        load_sweep = e3_plan.plan(REAL, "load_sweep")
+        self.assertEqual([spec.name[5:] for spec in load_sweep.engines],
+                         [f"{arm}-c{c}" for c in (512, 4096) for arm in
+                          ("separate-none", "separate-sglang-p30", "separate-atom-f0.9-t200", "mixed-none")])
+        e3_plan.resolve_rates(load_sweep, pilot_json)
+        for runs in load_sweep.runs.values():
+            self.assertEqual([(run.name, round(run.rate, 6)) for run in runs],
+                             [("L0.67-s0", 0.335), ("L0.92-s0", 0.46), ("H1.3-s0", 1.3)])
+        self.assertIn("[1.3] x the highest of the pilot's knees, 1/s = 1.3 sessions/s",
+                      e3_plan.describe(load_sweep, pilot_json))
         small = e3_plan.plan(REAL, "small")
         self.assertEqual([spec.arm for spec in small.engines],
                          [f"{batching}-{alignment}" for batching in ("separate", "mixed")
@@ -144,7 +168,9 @@ class E3PlanTest(unittest.TestCase):
                                                          "prefill_delayer_max_delay_passes": 30})
         self.assertEqual([run.name for run in small.runs["S-D4-mixed-none-c512"]],
                          ["L0.6-s0", "L0.8-s0", "L1-s0", "L1.2-s0"])
-        e3_plan.resolve_rates(small, {"knee_rate": 0.5, "reference_ttft_s": 0.7, "reference_tpot_s": 0.03})
+        with self.assertRaisesRegex(AssertionError, "a latency target's, not a capacity"):   # the pilot before
+            e3_plan.resolve_rates(small, {"knee_rate": 0.5})
+        e3_plan.resolve_rates(small, pilot_json)
         self.assertEqual([run.rate for run in small.runs["S-D4-mixed-none-c512"]], [0.3, 0.4, 0.5, 0.6])
         self.assertEqual((small.config["pacing"]["reference_ttft_s"], small.config["pacing"]["reference_tpot_s"]),
                          (0.7, 0.03))
@@ -186,19 +212,26 @@ class E3PlanTest(unittest.TestCase):
             self.assertEqual(spec.load_flags(), {"chunked_prefill_size": 16384, "enable_mixed_chunk": True,
                                                  "tcp_slo_cost_model": str(costs), "tcp_slo_tbt_ratio": 0,
                                                  "tcp_slo_late_tolerance": 0.2, "tcp_slo_ttft_ms": ttft_ms})
-        # The same atom engine as sweep's at this chunk budget.
-        sweep = {spec.name: spec.load_flags() for spec in e3_plan.plan(REAL, "sweep").engines}
-        self.assertEqual(result.engines[1].load_flags()["atom_prefill_delayer_ttft_max_ticks"], 200)
-        self.assertEqual({key: value for key, value in result.engines[1].load_flags().items()
-                          if key != "chunked_prefill_size"},
-                         {key: value for key, value in sweep["S-D4-separate-atom-f0.9-t200-c512"].items()
-                          if key != "chunked_prefill_size"})
-        self.assertEqual([[run.name for run in runs] for runs in result.runs.values()], [["L1-s0"]] * 5)
+        # Its references are load_sweep's engines, at the second of its loads.
+        load_sweep = e3_plan.plan(REAL, "load_sweep")
+        flags = {spec.name: spec.load_flags() for spec in load_sweep.engines}
+        for spec in result.engines[:3]:
+            self.assertEqual(spec.load_flags(), flags[spec.name])
+        self.assertEqual([[run.name for run in runs] for runs in result.runs.values()], [["L0.92-s0"]] * 5)
+        for planned in (result, load_sweep):
+            e3_plan.resolve_rates(planned, {"criterion": "overload", "knee_rate": 0.2, "highest_knee_rate": 0.25,
+                                            "reference_ttft_s": 0.5, "reference_tpot_s": 0.03})
+        name = result.engines[2].name
+        [run], same = result.runs[name], load_sweep.runs[name][1]
+        self.assertEqual((run.name, run.rate, run.seed), (same.name, same.rate, same.seed))
+        self.assertEqual(result.config["pacing"], load_sweep.config["pacing"])
         # Paired with the campaign's own reference; another campaign with the analysis's.
         self.assertEqual(result.config["analysis"]["reference_arm"], "mixed-none")
         self.assertEqual(e3_plan.plan(REAL, "sweep").config["analysis"]["reference_arm"], "separate-none")
         self.assertEqual(REAL["analysis"]["reference_arm"], "separate-none")
-        [smoke] = e3_plan.plan(REAL, "smoke_tcp_slo").engines
+        short = e3_plan.plan(REAL, "smoke_tcp_slo")   # needs no pilot
+        self.assertNotIn("from", short.loads)
+        [smoke] = short.engines
         self.assertEqual((smoke.name, smoke.load_flags()), (result.engines[3].name, result.engines[3].load_flags()))
         # The constants hold for the layout the arm runs on.
         constants = json.loads(costs.read_text())["constants"]
@@ -248,6 +281,52 @@ class E3MetricsTest(unittest.TestCase):
         self.assertEqual((state["outcome"], history[-1][0]), ("above_max", 12.8))
         self.assertIsNone(metrics.crossing_rate(history, 0.95))
         self.assertAlmostEqual(metrics.crossing_rate([(1.0, 1.0), (4.0, 0.9)], 0.95), 2.0)
+
+    def test_the_load_an_engine_holds(self):
+        """Sessions of 3 turns of 11 tokens, one arriving every 10 s; 100 s of warm-up, 300 s measured."""
+        def replay(tpot_ms, idle_s=lambda position: 1.0):
+            """Turns whose token time is tpot_ms(issue)."""
+            sessions, turns = {}, []
+            for position in range(40):
+                planned = tuple(e3_sessions.Turn(100, 11, 0.0 if j == 2 else idle_s(position), 0, 100, 11, 0)
+                                for j in range(3))
+                sessions[position] = e3_sessions.Session(position, "claude", "s", 0, 0, False, 0, planned, 0)
+                now = position * 10.0
+                for j, turn in enumerate(planned):
+                    pace = tpot_ms(now)
+                    tokens = [round(100_000 + k * pace * 1e3) for k in range(11)]
+                    turns.append({"session": position, "turn": j, "pool_index": position, "arrival_s": position * 10.0,
+                                  "issue_us": round(now * 1e6), "token_us": tokens, "new_tokens": 100,
+                                  "output_tokens": 11, "status": "completed"})
+                    now += tokens[-1] / 1e6 + turn.idle_s
+            return turns, sessions
+
+        run = {"warmup_s": 100.0, "measured_s": 300.0, "rate": 0.1}
+        steady = metrics.load_metrics(*replay_for(run, replay(lambda now: 500.0)), backlog=3)
+        self.assertEqual((round(steady["pile_up"], 6), steady["overloaded"]), (0.0, False))
+        # A draw whose sessions get longer, at a constant pace: the raw slope rises, the pile-up does not.
+        drawn = metrics.load_metrics(*replay_for(run, replay(lambda now: 500.0, lambda position: 4.0 * position)),
+                                     backlog=0)
+        self.assertGreater(drawn["raw_pile_up"], 0.4)
+        self.assertEqual((round(drawn["pile_up"], 6), drawn["overloaded"]), (0.0, False))
+        # An engine that slows down once the window opens, and one whose queue is long when it closes.
+        slowing = metrics.load_metrics(*replay_for(run, replay(lambda now: 500.0 * max(1.0, now / 25))), backlog=0)
+        self.assertGreater(slowing["pile_up"], 0.25)
+        self.assertGreater(slowing["active_end"], slowing["active_start"])
+        self.assertTrue(slowing["overloaded"])
+        self.assertTrue(metrics.load_metrics(*replay_for(run, replay(lambda now: 500.0)), backlog=11)["overloaded"])
+
+    def test_waiting_requests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertIsNone(metrics.waiting_requests(Path(directory), 100))
+            logs = Path(directory) / "plugin_logs" / "steplog"
+            logs.mkdir(parents=True)
+            for rank, rows in enumerate([[(10, 1), (90, 4), (110, 50)], [(50, 2)]]):
+                (logs / f"rank{rank}.jsonl").write_text("".join(json.dumps(
+                    {"record": "step", "forward_ct": at, "result_ns": at, "waiting_requests": waiting}) + "\n"
+                    for at, waiting in rows))
+            self.assertEqual(metrics.waiting_requests(Path(directory), 100), 6)
+            self.assertEqual(summarize.waiting_at(summarize.step_rows(Path(directory), 2), 100), 6)
 
     def test_turn_metrics_and_bootstrap(self):
         turn = {"phase": "measured", "status": "completed", "output_tokens": 4, "token_us": [100_000, 110_000,
@@ -619,6 +698,31 @@ class E3RunTest(unittest.TestCase):
             by_arm = {row["arm"]: row for row in csv.DictReader(source)}
         self.assertEqual((by_arm["separate-none-c8"]["d_holds"], json.loads(
             by_arm["mixed-atom-f0.9-t200-c8"]["d_hold_passes"])["p99"]), ("", 2))
+        with (campaign_dir / "digest.csv").open() as source:
+            digest = {row["arm"]: row for row in csv.DictReader(source)}
+        self.assertEqual(list(digest), ["mixed-atom-f0.9-t200-c8", "separate-none-c8"])
+        self.assertEqual(digest["separate-none-c8"]["dttft"], "0")   # the reference against itself
+        self.assertEqual((digest["separate-none-c8"]["share3"], digest["separate-none-c8"]["over"]), ("", "0"))   # 2 replicas
+        self.assertGreater(float(digest["mixed-atom-f0.9-t200-c8"]["held"]), 0)
+        self.assertAlmostEqual(float(digest["separate-none-c8"]["ttft50"]),
+                               json.loads(by_arm["separate-none-c8"]["m_ttft_s"])["p50"] * 1e3, delta=0.1)
+        self.check_figures(campaign_dir)
+
+    def check_figures(self, campaign_dir: Path) -> None:
+        """Every figure of the campaign but those over its loads (it has one) and, without delayed pairs, the holds'."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            runs = figures.load_runs(campaign_dir)
+        self.assertEqual([(run.arm, run.family, run.c, run.load) for run in runs],
+                         [("mixed-atom-f0.9-t200", "atom", 8, "r12"), ("separate-none", "separate-none", 8, "r12")])
+        self.assertTrue(all(len(run.turns) > 20 and len(run.shares) == 3 for run in runs))
+        self.assertGreater(sum(turn["held_ms"] for turn in runs[0].turns.values()), 0)
+        if importlib.util.find_spec("matplotlib") is None:
+            return
+        with contextlib.redirect_stdout(io.StringIO()):
+            figures.Figures(runs, "a test", campaign_dir / "figures", "separate-none").draw()
+        self.assertEqual({path.stem for path in (campaign_dir / "figures").glob("*.png")},
+                         {"active_sessions", "prefill_overlap", "hold_vs_ttft", "ttft_vs_gap", "ttft_by_new_tokens",
+                          "ttft_distribution", "gap_distribution"})
 
     def test_sarathi_tcp_slo_end_to_end(self):
         self.assertEqual(self.run_campaign("planned")["not_finished"], [])
@@ -658,9 +762,25 @@ class E3RunTest(unittest.TestCase):
                                 rf"{window[3]}\n")
         self.assertRegex(plans, r" refit: not computed \(")
         self.assertNotIn("mixed-none-c8", plans)
-        # The campaign's own reference arm.
+        # Apart too, in a file small enough to leave the node.
+        self.assertEqual((campaign_dir / "plans.txt").read_text().strip(), plans.strip())
+        # The campaign's own reference arm, in the summary, the digest and the figures.
         self.assertIn("PAIRED BOOTSTRAP vs mixed-none ", text)
         self.assertIn("PAIRED TRAJECTORIES vs mixed-none ", text)
+        with (campaign_dir / "digest.csv").open() as source:
+            digest = {row["arm"]: row for row in csv.DictReader(source)}
+        self.assertEqual(digest["mixed-none-c8"]["dttft"], "0")
+        self.assertNotEqual(digest["mixed-tcpslo-s5000-c8"]["dttft"], "")
+        with contextlib.redirect_stdout(io.StringIO()):
+            runs = figures.load_runs(campaign_dir)
+        self.assertEqual([(run.arm, run.family) for run in runs],
+                         [("mixed-none", "mixed-none"), ("mixed-tcpslo-s5000", "tcpslo-s5000")])
+        self.assertTrue(all(run.family in figures.STYLES for run in runs))
+        if importlib.util.find_spec("matplotlib") is not None:
+            drawn = figures.Figures(runs, "a test", campaign_dir / "figures", "mixed-none")
+            held, added = drawn.paired(runs[1].arm, 8, 12)
+            self.assertGreater(held, 0)
+            self.assertIsNotNone(added)
 
     def check_trajectory_tables(self, campaign_dir: Path, turns_by_arm: dict[str, list[dict]]) -> None:
         """The agentic metrics' CSVs against the turn logs: every measured turn a thought, the trajectories those
@@ -699,22 +819,35 @@ class E3RunTest(unittest.TestCase):
                 self.assertEqual(row["P"] != "", session in started)
 
     def test_a_pilot_then_a_campaign_from_it(self):
+        measured = metrics.load_metrics
+
+        def overloaded_past_5(turns, run, *arguments):
+            return {**measured(turns, run, *arguments), "overloaded": run["rate"] > 5}
+
         outcome = self.run_campaign("pilot")
         self.assertEqual(outcome["not_finished"], [])
         pilot = json.loads((self.results / "pilot" / "pilot.json").read_text())
         entry = pilot["engines"]["T-D2-separate-none-c8"]
-        self.assertEqual([rate for rate, _ in entry["history"]], [4.0, 8.0])   # the fake meets every target
+        self.assertEqual(entry["history"], [[4.0, 1.0], [8.0, 1.0], [16.0, 1.0]])   # the fake holds every load
         self.assertEqual((entry["outcome"], pilot["knee_rate"]), ("above_max", None))
-        self.assertAlmostEqual(pilot["t_dec_s"], ITERATION_S, delta=0.003)
         with self.assertRaises(AssertionError):   # no knee: the campaign from the pilot refuses to start
             self.run_campaign("after")
-        pilot.update(knee_rate=6.0, reference_ttft_s=0.04, reference_tpot_s=0.01)
+        (self.results / "pilot").rename(self.results / "pilot-1")
+        with mock.patch.object(metrics, "load_metrics", overloaded_past_5):
+            self.run_campaign("pilot")
+        pilot = json.loads((self.results / "pilot" / "pilot.json").read_text())
+        entry = pilot["engines"]["T-D2-separate-none-c8"]
+        self.assertEqual([value for _, value in entry["history"]], [1.0, 0.0, 0.0])   # 4 held, 8 not, then 5.66 not
+        self.assertEqual((entry["outcome"], pilot["knee_rate"], pilot["highest_knee_rate"]), ("bracketed", 4.0, 4.0))
+        self.assertAlmostEqual(entry["bracket"][1], 4 * 2 ** 0.5)
+        self.assertAlmostEqual(pilot["t_dec_s"], ITERATION_S, delta=0.003)
+        pilot.update(knee_rate=6.0, highest_knee_rate=8.0, reference_ttft_s=0.04, reference_tpot_s=0.01)
         (self.results / "pilot" / "pilot.json").write_text(json.dumps(pilot))
         outcome = self.run_campaign("after")
         self.assertEqual(outcome["not_finished"], [])
         steps = e2_run.read_steps(self.results / "after")
         self.assertEqual([(step["run"], step["rate"]) for step in steps],
-                         [("L0.5-s0", 3.0), ("L0.5-s1", 3.0), ("L1-s0", 6.0), ("L1-s1", 6.0)])
+                         [("L0.5-s0", 3.0), ("L0.5-s1", 3.0), ("H1-s0", 8.0), ("H1-s1", 8.0)])
         records = [json.loads(line) for line in
                    (self.results / "after" / "T-D2-separate-none-c8-1" / "records.jsonl").read_text().splitlines()]
         runs = [record for record in records if record["record"] == "run"]
@@ -724,8 +857,19 @@ class E3RunTest(unittest.TestCase):
         self.assertIn("pilot: knee 6", text)
         pilot_text = summarize.summarize_campaign(self.results / "pilot")
         self.assertIn("PILOT: knee 6", pilot_text)   # the pilot.json edited above
-        self.assertIn("T-D2-separate-none-c8: above_max, knee -; λ → strict attainment: 4 → 1.000, 8 → 1.000",
+        self.assertIn("T-D2-separate-none-c8: bracketed, knee 4; λ → 4 → held, 8 → OVERLOADED, 5.657 → OVERLOADED",
                       pilot_text)
+        # Run again after another pilot, the campaign refuses its finished runs, of the same names but other loads.
+        pilot.update(knee_rate=5.0)
+        (self.results / "pilot" / "pilot.json").write_text(json.dumps(pilot))
+        with self.assertRaisesRegex(AssertionError, "2 finished runs of another load or window"):
+            self.run_campaign("after")
+        # So does a pilot beside the steps of the one that searched an attainment.
+        steps_path = self.results / "pilot" / "steps.jsonl"
+        old = [{key: value for key, value in step.items() if key != "load"} for step in e2_run.read_steps(steps_path.parent)]
+        steps_path.write_text("".join(json.dumps(step) + "\n" for step in old))
+        with self.assertRaisesRegex(AssertionError, "searched an attainment"):
+            self.run_campaign("pilot")
 
     def test_a_failed_check_is_retried_on_a_fresh_engine(self):
         config = copy.deepcopy(CONFIG)

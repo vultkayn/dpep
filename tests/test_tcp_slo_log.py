@@ -49,6 +49,9 @@ class PlansTest(unittest.TestCase):
         # The first forward has none before it to be timed from.
         self.assertEqual(lines[2], "pass time, predicted/measured p50 (p10-p90): decodes only 1.00 (1.00-1.00) over 200, "
                                    "with chunks 1.00 (1.00-1.00) over 99")
+        self.assertRegex(lines[3], r"^  with chunks, by the largest one's tokens: < 512 1\.00 \(1\.00-1\.00\) over \d+, "
+                                   r"512-2,047 1\.00 \(1\.00-1\.00\) over \d+, >= 2,048 1\.00 \(1\.00-1\.00\) over \d+$")
+        self.assertEqual(sum(int(text.split(",")[0]) for text in lines[3].split(" over ")[1:]), 99)
 
     def test_replicas_that_planned_differently_fail(self):
         for changed in ({"predicted_ms": 1.5}, {"reason": "deadline"}, {"allow": False}):
@@ -139,28 +142,29 @@ class PlansTest(unittest.TestCase):
 
 
 class RefitTest(unittest.TestCase):
-    FACTORS = {"latency": 1.3, "prefill": 0.8, "attention": 1.2, "tokens": 1.15, "moe": 0.85}
+    FACTORS = {"latency": 1.3, "prefill": 0.8, "decodes": 0.9, "chunks": 1.25, "tokens": 1.15, "moe": 0.85}
 
     def test_scale(self):
         content = json.loads(COSTS.read_text())
         original = copy.deepcopy(content)
-        scaled = tcp_slo_log.scale(content, {"tokens": 1.5, "attention": 2.0})
+        scaled = tcp_slo_log.scale(content, {"tokens": 1.5, "chunks": 2.0})
         self.assertEqual(content, original)
         changed = {name: scaled["constants"][name] / value for name, value in original["constants"].items()
                    if scaled["constants"][name] != value}
-        self.assertEqual(changed, {"attn_scale": 2.0, "gamma": 1.5, "attn_tp_transfer_intercept": 1.5,
-                                   "attn_tp_transfer_per_token": 1.5})
-        self.assertEqual(scaled["source"]["refits"], [{"tokens": 1.5, "attention": 2.0}])
+        self.assertEqual(changed, {"beta_wave": 2.0, "alpha_wave": 2.0, "omega_wave": 2.0, "gamma": 1.5,
+                                   "attn_tp_transfer_intercept": 1.5, "attn_tp_transfer_per_token": 1.5})
+        self.assertEqual(scaled["source"]["refits"], [{"tokens": 1.5, "chunks": 2.0}])
         again = tcp_slo_log.scale(scaled, {"moe": 0.9})
-        self.assertEqual(again["source"]["refits"], [{"tokens": 1.5, "attention": 2.0}, {"moe": 0.9}])
+        self.assertEqual(again["source"]["refits"], [{"tokens": 1.5, "chunks": 2.0}, {"moe": 0.9}])
         self.assertEqual({key: value for key, value in again["source"].items() if key != "refits"}, original["source"])
-        with self.assertRaises(AssertionError):
-            tcp_slo_log.scale(content, {"gamma": 1.1})
+        for refused in ({"gamma": 1.1}, {"moe": 0.0}, {"moe": -0.9}):
+            with self.assertRaises(AssertionError):
+                tcp_slo_log.scale(content, refused)
         # Every constant that is a time is in one part, and no other.
         scaled_constants = [name for names in tcp_slo_log.COMPONENTS.values() for name in names]
         self.assertEqual(len(scaled_constants), len(set(scaled_constants)))
         unscaled = set(original["constants"]) - set(scaled_constants)
-        self.assertEqual(unscaled, {"alpha", "beta", "beta_decode", "beta_wave", "alpha_wave", "omega_wave",   # attn_scale's
+        self.assertEqual(unscaled, {"attn_scale", "beta",   # of both kinds of attention; of chunks without the wave law
                                     "moe_staircase_width", "prefill_graph_padding", "decode_graph_padding",
                                     "decode_graph_max_bs", "attn_tile_tokens", "attn_wave_slots", "attn_kv_heads",
                                     "attn_split_tiles", "attn_min_kv_chunk", "attn_tp", "ep_size"})
@@ -176,11 +180,16 @@ class RefitTest(unittest.TestCase):
                 [sum(new for new, _ in chunks) + len(decode_kv) for chunks, decode_kv in shapes],
                 any(chunks for chunks, _ in shapes))
 
-        exported, passes, rng = PassCosts.load(str(COSTS)), draw_passes(1500, seed=3), random.Random(0)
+        exported, rng = PassCosts.load(str(COSTS)), random.Random(0)
         # The parts add up to the model's latency.
-        for batches in passes[:30]:
+        for batches in draw_passes(30, seed=3):
             before, prefill, moe = tcp_slo_log.parts(exported, batches)
             self.assertAlmostEqual(exported.latency + prefill + max(map(sum, before)) + moe, pass_ms(exported, batches))
+        for chunk_every in (3, 20):   # as under load, and as in a short run at c = 4,096: 5% of the passes with chunks
+            with self.subTest(chunk_every=chunk_every):
+                self.check_refit(PassCosts, pass_ms, exported, draw_passes(3000, seed=3, chunk_every=chunk_every), rng)
+
+    def check_refit(self, PassCosts, pass_ms, exported, passes, rng):
         with tempfile.TemporaryDirectory() as name:
             engine_dir, actual_path = Path(name), Path(name) / "actual.json"
             actual_path.write_text(json.dumps(tcp_slo_log.scale(json.loads(COSTS.read_text()), self.FACTORS)))
@@ -193,20 +202,24 @@ class RefitTest(unittest.TestCase):
             _, _, warnings = tcp_slo_log.plan_lines(read, 4)
             self.assertTrue(any("refit the cost model before E3" in warning for warning in warnings), warnings)
             result = tcp_slo_log.refit(exported, read)
-            self.assertGreater(result["error_before"], 0.05)
-            self.assertLess(result["error_after"], 0.03)
+            for before, after in zip(result["error_before"], result["error_after"]):
+                self.assertGreater(before, 0.05)
+                self.assertLess(after, 0.03)
             # Typed back with three decimals and applied here, the model predicts the node's passes.
             line = tcp_slo_log.refit_line(read)
-            self.assertRegex(line, r"^refit: latency=\d\.\d{3} prefill=\d\.\d{3} attention=\d\.\d{3} tokens=\d\.\d{3} "
-                                   r"moe=\d\.\d{3} over \d+ passes: median \|error\| \d+\.\d% -> \d\.\d%$")
+            self.assertRegex(line, r"^refit: latency=\d\.\d{3} prefill=\d\.\d{3} decodes=\d\.\d{3} chunks=\d\.\d{3} "
+                                   r"tokens=\d\.\d{3} moe=\d\.\d{3} \(median \|error\|: decodes only \d+\.\d% -> \d\.\d% "
+                                   r"over \d+, with chunks \d+\.\d% -> \d\.\d% over \d+\)$")
             typed = [word for word in line.split() if "=" in word]
             fitted_path = Path(name) / "fitted.json"
             with mock.patch.object(sys, "argv", ["tcp_slo_log", "scale", str(COSTS), str(fitted_path), *typed]):
                 tcp_slo_log.main()
             fitted = PassCosts.load(str(fitted_path))
-            errors = [abs(pass_ms(fitted, batches) / pass_ms(actual, batches) - 1) for batches in draw_passes(300, seed=9)]
-            self.assertLess(sorted(errors)[150], 0.02)
-            self.assertLess(sorted(errors)[270], 0.05)
+            for chunked in (False, True):
+                errors = sorted(abs(pass_ms(fitted, batches) / pass_ms(actual, batches) - 1)
+                                for batches in draw_passes(600, seed=9) if any(chunks for chunks, _ in batches) == chunked)
+                self.assertLess(errors[len(errors) // 2], 0.02)
+                self.assertLess(errors[len(errors) * 9 // 10], 0.05)
             with mock.patch.object(sys, "argv", ["tcp_slo_log", "check", str(engine_dir)]), \
                     contextlib.redirect_stdout(io.StringIO()) as printed:
                 tcp_slo_log.main()
@@ -216,9 +229,9 @@ class RefitTest(unittest.TestCase):
     @unittest.skipUnless(has_planner(), "a build of SGLang with sarathi-tcp-slo")
     def test_no_refit(self):
         with tempfile.TemporaryDirectory() as name:
-            write_step_log(Path(name), draw_passes(20))
+            write_step_log(Path(name), draw_passes(500, chunk_every=10))
             self.assertEqual(tcp_slo_log.refit_line(tcp_slo_log.read_passes(Path(name), 4)),
-                             "refit: not computed (too few passes)")
+                             "refit: not computed (too few passes: 450 without chunks and 49 with, at least 50 of each)")
             write_step_log(Path(name), draw_passes(200))   # simple_ms's predictions, not the file's
             passes = tcp_slo_log.read_passes(Path(name), 4)
             self.assertEqual(tcp_slo_log.refit_line(passes),

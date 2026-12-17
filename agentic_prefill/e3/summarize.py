@@ -1,12 +1,17 @@
-"""E3's summary of a campaign (run.py's results): runs.csv, thoughts.csv, trajectories.csv, thought_bins.csv and
-summary.txt in the campaign's directory; summary.txt printed. From the repository root (native/e3_summarize.sh on the
-node):
+"""E3's summary of a campaign (run.py's results): runs.csv, thoughts.csv, trajectories.csv, thought_bins.csv,
+summary.txt and digest.csv in the campaign's directory; summary.txt printed. digest.csv is the one to take off the node
+(a few KB: a row per run, DIGEST_COLUMNS), and plans.txt, summary.txt's PLANS, if the campaign runs sarathi-tcp-slo;
+figures.py draws the campaign there. From the repository root (native/e3_summarize.sh on the node):
     python3 -m agentic_prefill.e3.summarize <results>/e3/<campaign> [--work-weight <tokens>] [--e1-fits <fits.csv>]
 
 Every measured run (steps.jsonl's finished ones, each its latest attempt) is read from its engine start's records and
 turns/<run>.jsonl.gz; its metrics are metrics.run_metrics' over its measured turns, with the T_dec the driver used
 (pilot.json's for a campaign whose loads come from the pilot, else its engine's probe). An arm's row at one λ pools the
 measured turns of its seeds (each seed's sessions apart).
+
+The load (metrics.load_metrics): per run, the active sessions at the window's start and end, the share of the sessions
+started that pile up and the requests waiting when the window closes: whether the engine held it, without a latency
+target.
 
 The mechanism, from the step log (ivsg.steplog), over the forwards launched in the measured window [warmup_end_ns,
 measured_end_ns) (every forward of the window, not a sample), d replicas:
@@ -49,6 +54,23 @@ from agentic_prefill.e3 import sessions as e3_sessions
 from agentic_prefill.e3 import trajectories
 
 GPUS = 8
+# digest.csv: name → (runs.csv's column, the key in it if a dict or list, scale). Times in ms unless named _s.
+DIGEST_COLUMNS = {
+    "arm": ("arm", None, None), "run": ("run", None, None), "rate": ("rate", None, 1),
+    "turns": ("m_turns", None, 1), "cens": ("m_censored", None, 1),
+    "active0": ("l_active_start", None, 1), "active1": ("l_active_end", None, 1), "pile_up": ("l_pile_up", None, 1),
+    "waiting": ("l_backlog", None, 1), "over": ("l_overloaded", None, 1),
+    "ttft50": ("m_ttft_s", "p50", 1e3), "ttft90": ("m_ttft_p90_s", None, 1e3), "ttft99": ("m_ttft_s", "p99", 1e3),
+    "tpot50": ("m_tpot_s", "p50", 1e3), "tpot99": ("m_tpot_s", "p99", 1e3),
+    "gapmax50": ("m_turn_gap_max_p50_s", None, 1e3), "gapmax99": ("m_turn_gap_max_p99_s", None, 1e3),
+    "e2e50_s": ("m_e2e_s", "p50", 1), "e2e99_s": ("m_e2e_s", "p99", 1), "tok_s": ("m_output_tokens_per_s", None, 1),
+    "hit": ("m_hit_share", None, 1), "kv": ("s_kv_peak_share", None, 1),
+    "forwards": ("s_forwards", None, 1), "f": ("s_f", None, 1), "rho": ("s_rho", None, 1),
+    "share1": ("s_carrying_share", 1, 1), "share2": ("s_carrying_share", 2, 1), "share3": ("s_carrying_share", 3, 1),
+    "share4": ("s_carrying_share", 4, 1),
+    "it50": ("s_iteration_p50_ms", None, 1), "it99": ("s_iteration_p99_ms", None, 1),
+    "held": ("d_turn_held_ms", "mean", 1), "held99": ("d_turn_held_ms", "p99", 1), "held_share": ("d_held_share", None, 1),
+    "dttft": ("p_ttft_added_ms", None, 1), "de2e": ("p_e2e_added_ms", None, 1)}
 
 
 def read_optional_jsonl(path: Path) -> list[dict]:
@@ -103,6 +125,45 @@ def read_decisions(engine_dir: Path) -> list[dict]:
         return []
     with path.open() as source:
         return [json.loads(line) for line in source if '"record": "delayer_decision"' in line]
+
+
+def waiting_at(by_forward: dict[int, dict[int, dict]], at_ns: int) -> int | None:
+    """metrics.waiting_requests, from the step rows: the requests waiting on every replica at at_ns. None without any."""
+    last: dict[int, dict] = {}
+    for _, ranks in sorted(by_forward.items()):
+        for rank, row in ranks.items():
+            if row["result_ns"] <= at_ns:
+                last[rank] = row
+    return sum((row.get("waiting_requests") or 0) for row in last.values()) if last else None
+
+
+def paired_means(turns: list[dict], reference: list[dict]) -> dict:
+    """TTFT and e2e added to the measured turns that the reference run completed too, means in ms."""
+    def measured(members: list[dict]) -> dict:
+        return {(turn["session"], turn["turn"]): metrics.turn_metrics(turn) for turn in members
+                if turn["phase"] == "measured" and not metrics.censored(turn)}
+    base = measured(reference)
+    pairs = [(values, base[key]) for key, values in measured(turns).items() if key in base]
+    return {f"p_{name}_added_ms": statistics.fmean(a[f"{name}_s"] - b[f"{name}_s"] for a, b in pairs) * 1e3
+            if pairs else None for name in ("ttft", "e2e")}
+
+
+def write_digest(path: Path, rows: list[dict]) -> None:
+    """DIGEST_COLUMNS of every run, three digits: small enough to leave the node by hand."""
+    def cell(row: dict, column: str, key, scale) -> str:
+        value = row.get(column)
+        if key is not None:
+            value = None if value is None else value[key] if isinstance(value, dict) or len(value) > key else None
+        if value is None:
+            return ""
+        if isinstance(value, (bool, str)) or scale is None:
+            return str(int(value)) if isinstance(value, bool) else value
+        value = float(value) * scale
+        return f"{value:.0f}" if abs(value) >= 1000 else f"{value:.3g}"
+
+    lines = [",".join(DIGEST_COLUMNS)] + [",".join(cell(row, *source) for source in DIGEST_COLUMNS.values())
+                                          for row in sorted(rows, key=lambda row: (row["c"], row["arm"], row["rate"]))]
+    path.write_text("\n".join(lines) + "\n")
 
 
 def first_chunks_ns(by_forward: dict[int, dict[int, dict]]) -> dict[str, int]:
@@ -197,6 +258,7 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
     weights = e1_work_weights(fits_path)
     configured = work_weight if work_weight is not None else analysis.get("work_weight_tokens")
     runs = latest_runs(campaign_dir)
+    sessions = {session.pool_index: session for session in e3_sessions.load_pool(config["workload"])}
     rows, turns_by_run, step_cache, delay_cache, pass_cache = [], {}, {}, {}, {}
     for (engine_name, run_name), record in sorted(runs.items()):
         spec = engines[engine_name]
@@ -217,6 +279,8 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
                     first_chunks_ns(step_cache[record["engine_dir"]]) if spec["alignment"] == "sglang" else None)
             decisions, first_chunk_ns = delay_cache[record["engine_dir"]]
             delay = metrics.delay_metrics(decisions, turns, record, first_chunk_ns)
+        load = metrics.load_metrics(turns, record, sessions, waiting_at(step_cache[record["engine_dir"]],
+                                                                        record["measured_end_ns"]), analysis.get("overload"))
         plans = None
         if spec["alignment"] == "tcp_slo":
             if record["engine_dir"] not in pass_cache:
@@ -231,14 +295,21 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
                      "c": spec["chunk_tokens"], "run": run_name, "rate": record["rate"], "seed": record["seed"],
                      "load_factor": record.get("load_factor"), "t_dec_ms": record["t_dec_s"] * 1e3,
                      "sessions": record["sessions"], "spilled": record["spilled_warmup_turns"],
-                     "work_weight": weight, **{f"m_{key}": value for key, value in result.items()},
+                     "work_weight": weight, **{f"l_{key}": value for key, value in load.items()}, **{f"m_{key}": value for key, value in result.items()},
                      **{f"s_{key}": value for key, value in mech.items()},
                      **{f"d_{key}": value for key, value in (delay or {}).items()},
                      "_metrics": result, "_mech": mech, "_delay": delay, "_plans": plans})
+    reference_turns = {(row["c"], row["rate"], row["seed"]): turns_by_run[(row["engine"], row["run"])]
+                       for row in rows if row["arm"] == f"{reference}-c{row['c']}"}
+    for row in rows:
+        base = reference_turns.get((row["c"], row["rate"], row["seed"]))
+        if base is not None:
+            row.update(paired_means(turns_by_run[(row["engine"], row["run"])], base))
     csv_rows = [{key: (json.dumps(value) if isinstance(value, (dict, list)) else value)
                  for key, value in row.items() if not key.startswith("_")} for row in rows]
     if csv_rows:
         write_csv(campaign_dir / "runs.csv", csv_rows)
+        write_digest(campaign_dir / "digest.csv", rows)
 
     lines = [f"E3 summary: campaign {campaign}, {campaign_dir}",
              f"checkout {(campaign_dir / 'checkout.txt').read_text().strip() if (campaign_dir / 'checkout.txt').exists() else '?'}; "
@@ -258,8 +329,19 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
                       f"{format_number(own['reference_ttft_s'])} s, TPOT "
                       f"{format_number((own['reference_tpot_s'] or 0) * 1e3)} ms"]
         for name, entry in own["engines"].items():
-            lines.append(f"  {name}: {entry['outcome']}, knee {format_number(entry['knee_rate'])}; λ → strict "
-                         "attainment: " + ", ".join(f"{rate:.4g} → {value:.3f}" for rate, value in entry["history"]))
+            lines.append(f"  {name}: {entry['outcome']}, knee {format_number(entry['knee_rate'])}; λ → " + (
+                "strict attainment: " + ", ".join(f"{rate:.4g} → {value:.3f}" for rate, value in entry["history"])
+                if own.get("criterion", "attainment") == "attainment" else
+                ", ".join(f"{rate:.4g} → {'held' if value else 'OVERLOADED'}" for rate, value in entry["history"])))
+
+    lines += ["", "LOAD, per run: λ; sessions started; active sessions, mean over the window's first > last third; pile-up, "
+                  "the share of the sessions started that pile up beyond what the draw of sessions does at the warm-up's "
+                  "pace (raw: with it); requests waiting when the window closes; held or overloaded over this run"]
+    for row in rows:
+        lines.append(f"{row['arm']:<40} {row['rate']:>7.4g} s{row['seed']}: {row['sessions']} sessions, active "
+                     f"{format_number(row['l_active_start'])} > {format_number(row['l_active_end'])}, pile-up "
+                     f"{row['l_pile_up']:+.2f} (raw {row['l_raw_pile_up']:+.2f}), waiting {format_number(row['l_backlog'])}: "
+                     + ("OVERLOADED" if row["l_overloaded"] else "held"))
 
     def group_key(row: dict) -> tuple:
         return row["arm"], row["rate"]
@@ -352,14 +434,16 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
 
     planned = [row for row in rows if row["_plans"] is not None]
     if planned:
-        lines += ["", "PLANS (sarathi-tcp-slo, every pass of the measured window; tcp_slo_log.py): the replicas' plans, "
-                      "and the chunks run as planned; decisions; planning time; the cost model's pass times over the "
-                      "measured ones; the factors that fit it to all of the engine's passes"]
-    for row in planned:
-        head = f"{row['arm']:<32} {row['rate']:>7.4g} s{row['seed']}: "
-        texts, failures, warnings = row["_plans"]
-        lines += [head + text for text in [*texts, *(f"FAIL {failure}" for failure in failures),
-                                           *(f"WARN {warning}" for warning in warnings)]]
+        section = ["PLANS (sarathi-tcp-slo, every pass of the measured window; tcp_slo_log.py): the replicas' plans, and "
+                   "the chunks run as planned; decisions; planning time; the cost model's pass times over the measured "
+                   "ones; the factors that fit it to all of the engine's passes"]
+        for row in planned:
+            head = f"{row['arm']:<32} {row['rate']:>7.4g} s{row['seed']}: "
+            texts, failures, warnings = row["_plans"]
+            section += [head + text for text in [*texts, *(f"FAIL {failure}" for failure in failures),
+                                                 *(f"WARN {warning}" for warning in warnings)]]
+        (campaign_dir / "plans.txt").write_text("\n".join(section) + "\n")
+        lines += ["", *section]
 
     comparisons = []
     for row in rows:
@@ -389,7 +473,7 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
                          f"{interval(result['ttft_p90_s'])}; {interval(result['gap_p99_s'], 1e3)}")
 
     if rows:
-        lines += trajectory_lines(campaign_dir, config, rows, runs, turns_by_run, step_cache, fits_path)
+        lines += trajectory_lines(campaign_dir, config, rows, runs, turns_by_run, step_cache, fits_path, sessions)
     lines += ["", *standing_lines(campaign_dir, plan_data, runs)]
     text = "\n".join(lines) + "\n"
     (campaign_dir / "summary.txt").write_text(text)
@@ -397,10 +481,10 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
 
 
 def trajectory_lines(campaign_dir: Path, config: dict, rows: list[dict], runs: dict, turns_by_run: dict,
-                     step_cache: dict, fits_path: Path) -> list[str]:
+                     step_cache: dict, fits_path: Path, sessions: dict) -> list[str]:
     """The agentic metrics' sections (trajectories.py) over the measured runs; writes their CSVs."""
     analysis = config["analysis"]
-    planned = {session.pool_index: len(session.turns) for session in e3_sessions.load_pool(config["workload"])}
+    planned = {index: len(session.turns) for index, session in sessions.items()}
     effort, fit = trajectories.prepare(analysis, fits_path, [row["t_dec_ms"] / 1e3 for row in rows],
                                        list(turns_by_run.values()))
     arm_runs = []

@@ -9,11 +9,11 @@ from typing import Callable
 Batches = list[tuple[list[tuple[int, int]], list[int]]]
 
 
-def draw_passes(count: int, replicas: int = 4, seed: int = 0) -> list[Batches]:
-    """Passes of 1 to 40 decodes per replica, a third of them with chunks on some replicas."""
+def draw_passes(count: int, replicas: int = 4, seed: int = 0, chunk_every: int = 3) -> list[Batches]:
+    """Passes of 1 to 40 decodes per replica, one in chunk_every with chunks on some replicas."""
     rng, passes = random.Random(seed), []
     for index in range(count):
-        chunked = [index % 3 == 0 and (rank == 0 or rng.random() < 0.6) for rank in range(replicas)]
+        chunked = [index % chunk_every == 0 and (rank == 0 or rng.random() < 0.6) for rank in range(replicas)]
         passes.append([([(rng.randrange(0, 90_000), rng.randrange(128, 4000))] if chunk else [],
                         [rng.randrange(500, 60_000) for _ in range(rng.randrange(1, 40))]) for chunk in chunked])
     return passes

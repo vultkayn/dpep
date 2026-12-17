@@ -80,7 +80,7 @@ What the host needs, which the image provided:
   builds with the checkout's Rust (`rust/rust-toolchain.toml`, 1.92), whatever the default toolchain.
 
 The branch reaches the node on a clone of upstream (352956dc34 is on upstream main), either from a GitHub fork or
-as a bundle; either way only its one commit travels. A fork of the public repository is public: for a private port,
+as a bundle; either way only its four commits travel. A fork of the public repository is public: for a private port,
 use the bundle.
 
 ```
@@ -88,25 +88,27 @@ use the bundle.
 gh repo fork sgl-project/sglang --clone=false --default-branch-only
 git -C ~/sglang-atom-prefill-delayer remote add fork git@github.com:<you>/sglang.git
 git -C ~/sglang-atom-prefill-delayer fetch fork main
-git -C ~/sglang-atom-prefill-delayer rev-list --count fork/main..atom-prefill-delayer   # 1: only the port is sent
-git -C ~/sglang-atom-prefill-delayer push -u fork atom-prefill-delayer
+git -C ~/sglang-atom-prefill-delayer rev-list --count 352956dc34..sarathi-tcp-slo   # 4: only the ports are sent
+git -C ~/sglang-atom-prefill-delayer push -u fork sarathi-tcp-slo
 # from a fork (node)
 git clone https://github.com/sgl-project/sglang ~/sglang-atom-prefill-delayer
-git -C ~/sglang-atom-prefill-delayer fetch https://github.com/<you>/sglang.git atom-prefill-delayer:atom-prefill-delayer
-git -C ~/sglang-atom-prefill-delayer checkout atom-prefill-delayer
+git -C ~/sglang-atom-prefill-delayer fetch https://github.com/<you>/sglang.git sarathi-tcp-slo:sarathi-tcp-slo
+git -C ~/sglang-atom-prefill-delayer checkout sarathi-tcp-slo
 
-# as a bundle (47 KB)
-git -C ~/sglang-atom-prefill-delayer bundle create atom.bundle 352956dc34..atom-prefill-delayer   # dev box
-scp atom.bundle <node>:
-git clone https://github.com/sgl-project/sglang ~/sglang-atom-prefill-delayer                      # node
-git -C ~/sglang-atom-prefill-delayer fetch ~/atom.bundle atom-prefill-delayer:atom-prefill-delayer
-git -C ~/sglang-atom-prefill-delayer checkout atom-prefill-delayer
+# as a bundle (~110 KB)
+git -C ~/sglang-atom-prefill-delayer bundle create tcp-slo.bundle 352956dc34..sarathi-tcp-slo   # dev box
+scp tcp-slo.bundle <node>:
+git clone https://github.com/sgl-project/sglang ~/sglang-atom-prefill-delayer                    # node
+git -C ~/sglang-atom-prefill-delayer fetch ~/tcp-slo.bundle sarathi-tcp-slo:sarathi-tcp-slo
+git -C ~/sglang-atom-prefill-delayer checkout sarathi-tcp-slo
 ```
 
 A node whose checkout is at an earlier pin (f434170b93, 3153ef0dfb, 83c3d06119) needs the new commits and a new wheel
 (~10-20 min, estimate). Installing it replaces SGLang in the one venv every experiment uses: not while a driver runs, and
 not before a campaign begun on the earlier pin has ended, since it could then not resume. A checkout of this repository
-still pinned to the earlier one refuses to start its engines.
+still pinned to the earlier one (branches `e3-delay-bounds` and `hybrid-qwen35`: 83c3d06119) then refuses to start its
+engines. To run it again, check out its pin in `~/sglang-atom-prefill-delayer` and run its step 1: no build, the wheel
+made before is still in `$IV_DATA/native/wheels`. The same way back here.
 
 ```
 git -C ~/sglang-atom-prefill-delayer fetch https://github.com/<you>/<fork>.git sarathi-tcp-slo
@@ -454,7 +456,7 @@ ATOM port with its DP prefill cost balancing}, each delayer at the settings a ca
 of rate λ (sessions/s), and within a session each turn is issued closed loop, once the previous turn's last token has
 arrived plus its recorded tool time. `e3/e3.yaml` holds the arms, the workload, the campaigns and the targets;
 `e3/sessions.py` the workload; `e3/plan.py` the engines and runs; `e3/run.py` the driver; `e3/metrics.py`,
-`e3/trajectories.py` and `e3/summarize.py` the analysis.
+`e3/trajectories.py`, `e3/summarize.py` and `e3/figures.py` the analysis.
 
 **Workload** (`e3/workload/`: thunderagent-replay's TraceLab v0.0.2 session file, sha256 checked, with its report;
 8,395 sessions):
@@ -471,7 +473,8 @@ arrived plus its recorded tool time. `e3/e3.yaml` holds the arms, the workload, 
 - One seed gives the same sessions, arrivals (scaled by 1/λ) and token ids in every arm and at every λ, so comparisons
   are paired.
 
-**A run**: the cache flushed, 3 min of warm-up, 5 min measured (the turns issued in it), then the replay goes on until
+**A run**: the cache flushed, 10 min of warm-up, 10 min measured (the turns issued in it; user, 2026-12-17; the
+protocol's 3 + 5 min before, when the sessions were still filling the engine), then the replay goes on until
 every measured turn has ended (≤ 3 min; a turn still running then is censored), then everything is aborted. During the
 warm-up, turns follow a reference schedule: the previous turn's reference issue, plus a reference TTFT + (O − 1)
 reference TPOT, plus the tool time, and never before the previous turn has ended. A session's first turn past the
@@ -485,6 +488,20 @@ counted (`spilled`) and not measured. The pilot (closed loop from the start) mea
 - the T_dec probe: one request decoding alone after a 32K prefix. S_gap = 5 T_dec, the protocol's default.
 - the engine warm-up: 60 s of sessions, not measured, for JIT compiles.
 
+**Whether an engine holds a load** (`analysis.overload`, `metrics.load_metrics`), without a latency target. It does not
+if over a quarter of the sessions started pile up, or if over 10 requests wait for admission when the window closes.
+This is the criterion of thunderagent-replay's sweeps, made to work in a short run:
+- The simulator takes the slope of the active sessions over hours. Over 10 min, that slope is mostly the luck of the
+  draw: seed 0's sessions give +0.18 to +0.20 at 0.168/s on an engine without any load effect. So the slope of the same
+  sessions at a constant pace, the run's own during its warm-up, is subtracted.
+- In simulated runs of 10 + 10 min (separate-none, 184 runs) it flags, at c = 512, 0 of 72 runs up to 0.17/s, 10 of 12
+  at 0.24 and all above; at c = 4096, 0 of 32 up to 0.14/s, 6 of 8 at 0.17 and all above.
+- **What it cannot see:** an overload that takes longer than the run. Simulated over 2-3 h, the same engines hold 0.15/s
+  or more (c = 512) and 0.10 (c = 4096), roughly two thirds of what they hold for 20 min: past that, the active sessions'
+  contexts slowly outgrow the KV pools, and then all collapses. A knee here is a 20 min knee.
+
+Every run reports it: active sessions at the window's start and end, pile-up, requests waiting (LOAD in the summary).
+
 **Targets** (`analysis.targets`): a turn meets one if its TTFT ≤ S_first(P) = 1 s + 0.5 ms·P and the 99th percentile
 of its own gaps ≤ 5 T_dec. Two looser pairs check that the ranking holds. Γ is the λ where the share of measured turns
 meeting the strict target crosses 0.95, per GPU.
@@ -492,29 +509,33 @@ meeting the strict target crosses 0.95, per GPU.
 | Campaign | What | Size (estimates) |
 |---|---|---|
 | `smoke` | separate-atom and mixed-none, c = 512, one short run each (λ 0.2, 30 s + 60 s); fails a run if < 90% of later turns find their context cached | 2 engines, ~15 min |
-| `pilot` | separate-none and mixed-none, c = 512: λ doubled from 0.2/s until attainment (strict) drops below 0.95, then 2 bisections (1 + 2 min runs). Writes `pilot.json`: the knee (the lower engine's), T_dec, the reference TTFT and TPOT | 2 engines, ~1 h |
+| `pilot` | separate-none at c = 512 and 4096, the highest and the lowest capacity of `load_sweep`'s engines in the simulator: λ × 1.4 from 0.14/s until one λ is held and the next one is not, then a bisection. Writes `pilot.json`: both knees (the highest λ held), T_dec, the reference TTFT and TPOT | 2 engines, ~3 h |
 | `smoke_work_aware` | smoke's short runs on separate- and mixed-workaware, after `native/p2_check.sh`, before `small` | 2 engines, ~15 min |
-| `small` | 8 arms (2 batchings × none, sglang-p30, atom-f0.9-t200, workaware-f0.9-t200-w5235), c = 512, λ = 0.6, 0.8, 1.0, 1.2 × the knee, seed 0; S_gap from the pilot's T_dec | 8 engines, 32 runs, ~5.6 h |
-| `sweep` | later: c ∈ {64, 512, 4096} × (separate-none, mixed-none, and under separate batching the delayers' sweeps: SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 6/30/200, fill 0.9 only at c = 64; work-aware fill 0.9 × ticks 6/30/200) at the knee; needs `pilot`, not `small` | 45 engines, ~11 h |
-| `smoke_tcp_slo` | `tcp_slo`'s engine with the 5 s objective, at its load (the knee), in short, after `native/tcpslo_check.sh`: the policy beside the mock prefixes, and its cost model's pass times against the node's. Past 10% (median), correct the model before `tcp_slo` (below) | 1 engine, ~10 min |
-| `tcp_slo` | sarathi-tcp-slo at the knee, c = 4,096, TTFT objectives of 5 s and 2 s, beside its references on the same build: mixed-none at c = 4,096 (the paired comparisons') and 512, separate-atom-f0.9-t200 at 4,096 | 5 engines, ~1.3 h |
+| `small` | 8 arms (2 batchings × none, sglang-p30, atom-f0.9-t200, workaware-f0.9-t200-w5235), c = 512, λ = 0.6, 0.8, 1.0, 1.2 × the lowest knee, seed 0; S_gap from the pilot's T_dec | 8 engines, 32 runs, ~12 h |
+| `load_sweep` | separate-none, mixed-none, separate-sglang-p30, separate-atom-f0.9-t200 × c ∈ {512, 4096}, each at 0.67 and 0.92 × the lowest knee and 1.3 × the highest (every engine overloaded), seed 0 | 8 engines, 24 runs, ~9 h |
+| `sweep` | later: c ∈ {64, 512, 4096} × (separate-none, mixed-none, and under separate batching the delayers' sweeps: SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 6/30/200, fill 0.9 only at c = 64; work-aware fill 0.9 × ticks 6/30/200) at the lowest knee; needs `pilot`, not `small`. Run on 2026-12-16 at the old pilot's 0.026/s, near idle (at c = 512, 98% of the forwards without a prefill): it does not tell the policies apart | 45 engines, ~20 h |
+| `smoke_tcp_slo` | `tcp_slo`'s engine with the 5 s objective, one short run (λ 0.4, 60 s + 60 s), after `native/tcpslo_check.sh`: the policy beside the mock prefixes, and its cost model's pass times against the node's. Past 10% (median), correct the model before `tcp_slo` (below). Needs no pilot | 1 engine, ~10 min |
+| `tcp_slo` | sarathi-tcp-slo at `load_sweep`'s second load (0.92 × the lowest knee), c = 4,096, TTFT objectives of 5 s and 2 s, beside its references on the same build: mixed-none at c = 4,096 (the paired comparisons') and 512, separate-atom-f0.9-t200 at 4,096. Needs the pilot of 2026-12-17 or later. `load_sweep`'s other loads can be added to its `loads`: the same command then runs only those, ~4 h | 5 engines, 5 runs, ~2.2 h |
 
 | Command | What it does |
 |---|---|
 | `python3 -m agentic_prefill.e3.plan <campaign> [--pilot <pilot.json>]` | the plan, flags, time estimate (CPU only) |
-| `bash agentic_prefill/native/overnight.sh run [--small] [--skip-check]` | all of it in one detached sequence, ~13 h: the install if needed, `smoke`, `smoke_work_aware`, p2_check on E3's two ATOM arms, `pilot` (unless one is valid already), `sweep`, the summaries and archives. If that p2_check does not pass, `sweep_plain` runs in place of `sweep`: the same engines with ATOM's delayer without cost gate, interval and queue limit, the settings p2_check passed on 3153ef0dfb. Another build's results are set aside (renamed) first. `report.txt` in `$IV_DATA/native/results/overnight/<time>/` tells what happened; `overnight.sh stop` ends it |
+| `bash agentic_prefill/native/overnight.sh run [--small] [--skip-check] [--skip-qwen35]` | all of it, then E2 on Qwen3.5-35B-A3B, in one detached sequence, ~16.5 h: the install if needed, `smoke`, `smoke_work_aware`, p2_check on E3's two ATOM arms (each skipped if done), `pilot` (unless one is valid already), `load_sweep`, their summaries and figures; last, `e2_run.sh qwen35_full_eager --config agentic_prefill/e2/e2_qwen35.yaml` (~3.5 h), even if E3 stopped early. That step's code is on branch `hybrid-qwen35`, which the script fetches into a worktree of its own (`$IV_DATA/native/checkouts/hybrid-qwen35`) and checks before it detaches; your checkout stays on its branch. If that p2_check does not pass, `load_sweep_plain` runs in place of `load_sweep`: the same engines with ATOM's delayer without cost gate, interval and queue limit, the settings p2_check passed on 3153ef0dfb. Another build's results, an old pilot and the campaigns that took their loads from it are set aside (renamed) first. `report.txt` in `$IV_DATA/native/results/overnight/<time>/` tells what happened; `overnight.sh stop` ends it |
 | `bash agentic_prefill/native/e3_run.sh smoke` | **first**, after E1: two engines, every step of the driver, detached (`--foreground` keeps it) |
 | `bash agentic_prefill/native/e3_summarize.sh smoke` | its summary |
-| `bash agentic_prefill/native/e3_run.sh pilot small` | the pilot, then the factorial at its knee, one detached driver; the same command resumes (finished runs and pilot steps are skipped) |
-| `bash agentic_prefill/native/e3_run.sh smoke_tcp_slo`, then `tcp_slo` | sarathi-tcp-slo, with the pilot's knee: the overnight sweep's pilot is kept across builds |
-| `tail -f $IV_DATA/native/results/e3/driver-*.log` | progress: per run, its measured turns, attainment, TTFT p90, TBT p99, hit share |
+| `bash agentic_prefill/native/e3_run.sh pilot load_sweep` | the pilot, then the sweep at its knees, one detached driver; the same command resumes (finished runs and pilot steps are skipped) |
+| `bash agentic_prefill/native/e3_run.sh smoke_tcp_slo`, then `tcp_slo` | sarathi-tcp-slo. `tcp_slo` takes its load from the `pilot.json` there is, the overnight sequence's, though an earlier build measured it |
+| `tail -f $IV_DATA/native/results/e3/driver-*.log` | progress: per run, its measured turns, active sessions, pile-up, held or OVERLOADED, TTFT p90, TBT p99, hit share |
 | `bash agentic_prefill/native/e3_stop.sh` | stops the driver and its server; the run in progress is rerun on resume |
-| `bash agentic_prefill/native/e3_summarize.sh pilot` (then `small`) | `summary.txt`, `runs.csv`, and the agentic metrics' `thoughts.csv`, `trajectories.csv`, `thought_bins.csv` |
+| `bash agentic_prefill/native/e3_summarize.sh pilot` (then `load_sweep`) | `summary.txt`, `runs.csv`, `digest.csv`, and the agentic metrics' `thoughts.csv`, `trajectories.csv`, `thought_bins.csv`; for `smoke_tcp_slo` and `tcp_slo`, `plans.txt` too |
+| `bash agentic_prefill/native/e3_figures.sh load_sweep [--install-matplotlib]` | the figures, `<campaign>/figures/*.png`, drawn on the node; then `digest.csv` printed. Works on the results of `sweep` too |
 
 `e3_run.sh` refuses to start while an E1, E2, E3 or z-grid driver or an SGLang server of the user's runs (E1's
-scripts refuse while E3 runs, too). Type back the whole `summary.txt`
-(`$IV_DATA/native/results/e3/<campaign>/`). It holds:
-- the pilot: per engine, λ → attainment and the knee;
+scripts refuse while E3 runs, too). Only a few KB of text leave the node: send back `digest.csv`
+(`$IV_DATA/native/results/e3/<campaign>/`, a row per run, ~5 KB for `load_sweep`; `summarize.py` `DIGEST_COLUMNS`), and
+`plans.txt` of a campaign with sarathi-tcp-slo (PLANS below, ~1 KB a run). The whole `summary.txt` beside it holds:
+- the pilot: per engine, λ → held or overloaded, and the knee;
+- LOAD: per run, the active sessions, the pile-up, the requests waiting, held or overloaded;
 - LATENCY: per arm and λ, TTFT, TPOT, normalized latency, e2e and TBT as mean/p50/p75/p99;
 - SLO AND FRONT: attainment for the three targets, TTFT p90 against TBT p99 (the protocol's front), TBT p99.9, a
   turn's largest gap, censored and spilled turns, context hit share, the delay at admission (meta_info queue time);
@@ -530,11 +551,16 @@ scripts refuse while E3 runs, too). Type back the whole `summary.txt`
   decisions shows "no decision logged";
 - PLANS, per sarathi-tcp-slo arm, over every pass of the window (`tcp_slo_log.py`): whether the replicas planned the
   same passes and ran the chunks planned, what let the chunks run, the planning time, the cost model's pass times over
-  the measured ones, and the factors that would fit the model (`refit`);
+  the measured ones (passes without and with chunks, and these by size), and the factors that would fit the model
+  (`refit`);
 - PAIRED BOOTSTRAP: each arm against separate-none, or the campaign's `reference_arm` (Δ attainment, TTFT p90, TBT p99
   with 95% intervals);
 - TRAJECTORIES, THOUGHTS, PAIRED TRAJECTORIES: the agentic metrics (below);
 - the runs not measured and each failure.
+
+The figures (`e3/figures.py`; none uses a latency target): active sessions over the run; replicas prefilling in the same
+forward; forwards with a prefill over the load; what a delayer's holds cost the first token; TTFT p90 against a turn's
+largest token gap; TTFT by new tokens; TTFT against throughput; the distributions of TTFT and of the largest gap.
 
 Every turn is logged in `turns/<run>.jsonl.gz` (arrival, replica, TraceLab session and row, turn, P, K, O, the
 engine's cache hit, every token's time), the protocol's replay log, so a run can be replayed in the simulator later.
@@ -578,12 +604,14 @@ states they exchange at each pass; SGLang's admission still checks the KV. The c
 pass by pass against it (thunderagent-replay, branch `tcp-slo-port`).
 
 - **Its cost model** (`e3/tcp_slo_costs.json`) holds the simulator's constants for this model on S-D4: measured on 4
-  GPUs, carried to 8 GPUs and attention TP 2 by the simulator's scaling rules. On the node, the z-grid's fit gives a
-  chunk's attention within 4% of them at E3's contexts; the MoE and the transfers over 8 GPUs are not measured.
+  GPUs, carried to 8 GPUs and attention TP 2 by the simulator's scaling rules. Against the node's z-grid fit, a line
+  in the chunk's tokens, its time of a chunk before the barrier is up to 17% lower at most sizes, but 34% higher at 1,024
+  tokens: the model counts waves of 432 tokens. The MoE and the transfers over 8 GPUs are not measured.
 - **If `smoke_tcp_slo` warns** that the pass times are more than 10% off, its `refit` line has the factors that correct
-  each part of the model: `python3 -m agentic_prefill.tcp_slo_log scale agentic_prefill/e3/tcp_slo_costs.json
-  <new.json> latency=... prefill=... attention=... tokens=... moe=...`, the result in place of the file, then
-  `tcp_slo`. Type the line back, so that the corrected file is committed.
+  each part of the model: send back `plans.txt`, so that the corrected file is committed here. Its command:
+  `python3 -m agentic_prefill.tcp_slo_log scale agentic_prefill/e3/tcp_slo_costs.json <new.json> latency=...
+  prefill=... decodes=... chunks=... tokens=... moe=...`. To check the new file, move `$IV_DATA/native/results/e3/smoke_tcp_slo`
+  away (mv) and run the campaign again, since a finished run is skipped; then `tcp_slo`.
 - **Mock prefixes**: a session's first turn has its 32K prefix in the cache only from its admission, after the policy
   planned it. `ivsg.mock_prefix` tells the policy that the prefix is cached, so it plans the turn's new tokens alone.
 
@@ -595,7 +623,12 @@ pass by pass against it (thunderagent-replay, branch `tcp-slo-port`).
   against it (Sarathi-Serve's token budget, P1's and P2's Sarathi), so its chunk holds c − B_r tokens. At c = 64 a
   mixed replica with 64 decodes or more has no room for a chunk.
 - **Routing**: sessions pinned round robin, since SGLang's DP controller is not cache-aware.
-- **Knee**: the lower of the two unaligned engines', so that 1.2× the knee loads both.
+- **Knee** (user, 2026-12-17): the load the unaligned engines hold (above), not the one where a latency target's
+  attainment crosses 0.95. That pilot found 0.026/s, near idle, whatever the capacity: the pass of one 512-token chunk
+  (70-87 ms) is longer than the strict target's gap (5 T_dec, 50 ms), so the target fails once ~1% of the passes carry
+  a chunk. E4 keeps the attainment pilot: no prefill ever runs on its decode servers.
+- **Resuming**: by engine and run name only, so a campaign refuses to run beside finished runs of another λ or window
+  (`run.check_plan`), and a `pilot` beside the steps of the old one: move them away (`overnight.sh` does).
 - **ATOM's queue limit** (user, 2026-12-16): 5 s, its agentic recipe's (`max_queue_ms`, off by default): a replica with
   a prefill to admit and a request that arrived 5 s ago releases every replica. An age, not a hold's length: with a
   backlog older than 5 s ATOM's arms no longer coalesce (REALIZED DELAY's `queue_ms` releases). SGLang's delayer has no
@@ -650,7 +683,8 @@ pass by pass against it (thunderagent-replay, branch `tcp-slo-port`).
 
 Tests: `tests/test_agentic_e3.py`. It runs the driver against `tests/fake_engine.py` with its prefix cache on (each
 turn's prompt the previous prompt and output, found cached, pinned; the same warm-up in both arms; resume; pilot.json
-→ a campaign from the pilot; a failed hit check retried), plus the plans, the workload, the search and the bootstrap.
+→ a campaign from the pilot; a failed hit check retried), plus the plans, the workload, the load criterion, the search,
+the bootstrap and, where matplotlib is, the figures.
 `tests/test_tcp_slo_log.py` checks the analysis of sarathi-tcp-slo's plans and the refit on synthetic step logs.
 
 ## E4: prefill-pool variance
