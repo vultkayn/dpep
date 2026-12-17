@@ -11,11 +11,14 @@ gap_factor T_dec; attainment is the share of measured turns that meet it. Percen
 ranks (e2/summarize.py percentile).
 """
 import bisect
+import json
 import math
 import statistics
 from collections import Counter
+from pathlib import Path
 
 from agentic_prefill.e2.summarize import percentile
+from agentic_prefill.e3.sessions import Session
 
 US = 1e-6
 PAGE_SLACK_TOKENS = 64   # a turn's context counts as cached when SGLang's hit is within this of K - 1 (the last
@@ -139,6 +142,25 @@ def overlap_ms(holds: list[dict], ends_ns: list[int], start_ns: float, end_ns: f
     return total_ns / 1e6
 
 
+def turn_holds_ms(holds: list[dict], turns: list[dict], run: dict,
+                  first_chunk_ns: dict[str, int] | None) -> dict[str, float]:
+    """rid → the time held between the turn's issue and its first token (delay_metrics' turn_held_ms), over the measured
+    turns that completed."""
+    ends_ns = [hold["end_ns"] for hold in holds]
+    held = {}
+    for turn in turns:
+        if turn["phase"] != "measured" or censored(turn):
+            continue
+        issue_ns = run["start_ns"] + turn["issue_us"] * 1000
+        until_ns = issue_ns + turn["token_us"][0] * 1000
+        if first_chunk_ns is not None:
+            if turn["rid"] not in first_chunk_ns:
+                continue
+            until_ns = min(until_ns, first_chunk_ns[turn["rid"]])
+        held[turn["rid"]] = overlap_ms(holds, ends_ns, issue_ns, until_ns)
+    return held
+
+
 def delay_metrics(decisions: list[dict], turns: list[dict], run: dict, first_chunk_ns: dict[str, int] | None) -> dict:
     """The realized delay of a run's delayer, over the holds begun in its measured window [warmup_end_ns,
     measured_end_ns): decisions, the window's passes; holds; hold_passes and hold_ms (five) per hold; ms_per_held_pass,
@@ -156,33 +178,117 @@ def delay_metrics(decisions: list[dict], turns: list[dict], run: dict, first_chu
     holds = [hold for hold in every_hold if start_ns <= hold["start_ns"] < end_ns]
     passes = [hold["passes"] for hold in holds]
     hold_ms = [(hold["end_ns"] - hold["start_ns"]) / 1e6 for hold in holds]
-    turn_held_ms = []
-    for turn in turns:
-        if turn["phase"] != "measured" or censored(turn):
-            continue
-        issue_ns = run["start_ns"] + turn["issue_us"] * 1000
-        until_ns = issue_ns + turn["token_us"][0] * 1000
-        if first_chunk_ns is not None:
-            if turn["rid"] not in first_chunk_ns:
-                continue
-            until_ns = min(until_ns, first_chunk_ns[turn["rid"]])
-        turn_held_ms.append(overlap_ms(every_hold, ends_ns, issue_ns, until_ns))
     return {"decisions": in_window, "holds": len(holds), "hold_passes": five(passes), "hold_ms": five(hold_ms),
             "ms_per_held_pass": sum(hold_ms) / sum(passes) if holds else None,
             "interval_share": sum(hold["interval_passes"] for hold in holds) / sum(passes) if holds else None,
             "held_share": overlap_ms(every_hold, ends_ns, start_ns, end_ns) * 1e6 / (end_ns - start_ns),
             "released": dict(Counter(hold["reason"] or "none left" for hold in holds).most_common()),
             "cap_share": sum(hold["reason"] in DELAY_CAP_REASONS for hold in holds) / len(holds) if holds else None,
-            "turn_held_ms": five(turn_held_ms)}
+            "turn_held_ms": five(list(turn_holds_ms(every_hold, turns, run, first_chunk_ns).values()))}
+
+
+# ----------------------------------------------------------------------------------------------- the load
+
+
+OVERLOAD = {"pile_up": 0.25, "backlog": 10, "sample_s": 10.0}   # e3.yaml analysis.overload, where a config has none
+
+
+def least_squares_slope(values: list[float]) -> float:
+    """The slope of values against their index; 0 for fewer than 2."""
+    n = len(values)
+    if n < 2:
+        return 0.0
+    middle, mean = (n - 1) / 2, statistics.fmean(values)
+    return sum((index - middle) * (value - mean) for index, value in enumerate(values)) / (n * (n * n - 1) / 12)
+
+
+def session_spans(turns: list[dict], sessions: dict[int, Session]) -> dict[int, tuple[float, float]]:
+    """session → (its arrival, its last planned turn's end; inf if the replay stopped before that), in s from the run's
+    start. sessions: pool_index → sessions.Session, as E3 replays it."""
+    spans = {}
+    for turn in turns:
+        end = math.inf
+        if turn["turn"] == len(sessions[turn["pool_index"]].turns) - 1 and not censored(turn):
+            end = (turn["issue_us"] + turn["token_us"][-1]) * US
+        arrival, known = spans.get(turn["session"], (turn["arrival_s"], math.inf))
+        spans[turn["session"]] = (arrival, min(end, known))
+    return spans
+
+
+def active_sessions(spans: dict[int, tuple[float, float]], start_s: float, end_s: float, sample_s: float) -> list[int]:
+    """The active sessions (arrived, not ended) every sample_s of [start_s, end_s)."""
+    return [sum(arrival <= start_s + index * sample_s < end for arrival, end in spans.values())
+            for index in range(int((end_s - start_s) / sample_s + 1e-9))]
+
+
+def constant_pace_spans(turns: list[dict], sessions: dict[int, Session],
+                        before_s: float) -> dict[int, tuple[float, float]]:
+    """session_spans if every turn had the median TTFT and TPOT of the turns that ended in the run's first before_s (of
+    the whole run if none did): what the run's draw of sessions does by itself to the active sessions."""
+    ended = [turn for turn in turns if not censored(turn)]
+    early = [turn for turn in ended if (turn["issue_us"] + turn["token_us"][-1]) * US < before_s] or ended
+    if not early:
+        return {}
+    values = [turn_metrics(turn) for turn in early]
+    ttft_s = statistics.median(value["ttft_s"] for value in values)
+    tpot_s = statistics.median([value["tpot_s"] for value in values if value["tpot_s"] is not None] or [0.0])
+    spans = {}
+    for turn in turns:
+        if turn["session"] not in spans:
+            planned = sessions[turn["pool_index"]].turns
+            spans[turn["session"]] = (turn["arrival_s"], turn["arrival_s"] + sum(
+                ttft_s + (one.output_tokens - 1) * tpot_s + one.idle_s for one in planned))
+    return spans
+
+
+def waiting_requests(engine_dir: Path, at_ns: int) -> int | None:
+    """The requests waiting for admission on every replica at at_ns: the step log's, at the last forward each replica
+    had finished by then. None without a step log."""
+    last = {}
+    for path in Path(engine_dir).glob("plugin_logs/steplog/rank*.jsonl"):
+        with path.open() as source:
+            for line in source:
+                if '"record": "step"' not in line:
+                    continue
+                row = json.loads(line)
+                if row["result_ns"] > at_ns:
+                    break
+                last[path.name] = row.get("waiting_requests") or 0
+    return sum(last.values()) if last else None
+
+
+def load_metrics(turns: list[dict], run: dict, sessions: dict[int, Session], backlog: int | None,
+                 overload: dict | None = None) -> dict:
+    """Whether the engine held the run's load, without a latency target. It did not if either holds (limits: e3.yaml
+    analysis.overload):
+    - pile_up, the share of the sessions started that pile up: the slope of the active sessions over the measured window,
+      minus that of the same sessions at a constant pace, the run's own during its warm-up (constant_pace_spans), over λ.
+      ~0 when the turns keep their pace, whatever the sessions drawn; raw_pile_up, the slope alone over λ, is the
+      simulator's (thunderagent-replay's experiments/session_capacity.py), which needs hours for the draw to average out;
+    - backlog, the requests waiting for admission when the window closes.
+    active_start, active_end: the mean active sessions over the window's first and last third."""
+    limits = overload or OVERLOAD
+    start_s, end_s, sample_s = run["warmup_s"], run["warmup_s"] + run["measured_s"], limits["sample_s"]
+    samples = active_sessions(session_spans(turns, sessions), start_s, end_s, sample_s)
+    paced = active_sessions(constant_pace_spans(turns, sessions, start_s), start_s, end_s, sample_s)
+    per_session = 1 / (sample_s * run["rate"])   # samples' slope, sessions a sample → share of the sessions started
+    raw_pile_up = least_squares_slope(samples) * per_session
+    pile_up = raw_pile_up - least_squares_slope(paced) * per_session
+    third = max(1, len(samples) // 3)
+    return {"active_start": statistics.fmean(samples[:third]) if samples else None,
+            "active_end": statistics.fmean(samples[-third:]) if samples else None,
+            "pile_up": pile_up, "raw_pile_up": raw_pile_up, "backlog": backlog,
+            "overloaded": pile_up > limits["pile_up"] or (backlog or 0) > limits["backlog"]}
 
 
 # ----------------------------------------------------------------------------------------------- the λ search
 
 
 def search_state(history: list[tuple[float, float]], search: dict, attainment: float) -> dict:
-    """The pilot's search after history, [(λ, the strict target's attainment)] in run order (e3.yaml pilot's loads
-    search): next, the next λ to run or None when done; bracket, (lo, hi) once a λ met the attainment and a higher
-    one did not; outcome: running, bracketed, below_min (no λ met it down to min_rate), above_max (every λ met it up
+    """The pilot's search after history, [(λ, value)] in run order, a λ met if its value reaches `attainment` (e3.yaml
+    pilot's loads search): the value is 1 for a λ the engine held and 0 for an overloaded one (criterion overload), or
+    the strict target's attainment (E4's pilot): next, the next λ to run or None when done; bracket, (lo, hi) once a λ
+    was met and a higher one was not; outcome: running, bracketed, below_min (no λ met it down to min_rate), above_max (every λ met it up
     to max_rate)."""
     if not history:
         return {"next": search["start"], "bracket": None, "outcome": "running"}

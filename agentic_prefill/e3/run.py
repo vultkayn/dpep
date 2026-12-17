@@ -26,26 +26,30 @@ stream error), if a turn ran on another replica than its pin, or, under the camp
 min_hit_share of the turns after a session's first found their context cached. A failed run is retried once on a
 fresh engine (pacing.run_attempts).
 
-The pilot (loads: search): each engine's runs are chosen one at a time by metrics.search_state from the strict
-target's attainment of the runs before (T_dec its engine's probe), then pilot.json is written: per engine its runs,
-outcome and knee (metrics.crossing_rate), the knee (the lowest engine's), T_dec (the median of the engines' probes),
-and the reference schedule's TTFT and TPOT (the knee engine's medians at its highest λ at or below its knee). A
-campaign whose loads come from the pilot reads <results-dir>/pilot/pilot.json and takes its T_dec for every run's
-S_gap; any other campaign takes each engine's own probe.
+The pilot (loads: search) finds each engine's knee, its capacity in sessions/s, without a latency target: its runs are
+chosen one at a time by metrics.search_state from the runs before, each held or overloaded (metrics.load_metrics: the
+sessions pile up, or requests wait for admission), and the knee is the highest λ held below the lowest overloaded one:
+held over the run, 20 min. Over hours an engine holds less (e3.yaml analysis.overload).
+Then pilot.json is written: per engine its runs, outcome and knee; knee_rate and highest_knee_rate, the lowest and the
+highest engine's; T_dec (the median of the engines' probes), and the reference schedule's TTFT and TPOT (the knee
+engine's medians at its knee). A campaign whose loads come from the pilot reads <results-dir>/pilot/pilot.json and takes
+its T_dec for every run's S_gap; any other campaign takes each engine's own probe. (Criterion attainment, E4's pilot:
+the knee is where the strict target's attainment crosses analysis.attainment, metrics.crossing_rate.)
 
 Under <results_dir>/<campaign>/:
 - plan.json, e3.yaml, engine.yaml: the plan and the configs as run; checkout.txt: this checkout's commit; pilot.json
   (the pilot);
 - steps.jsonl: one line per measured run attempt: engine, run, status (finished, failed), engine_dir, rate, seed,
-  attainment (the strict target's), time. A rerun of the campaign skips the finished runs and retries the others;
-  it refuses if a finished run was measured on another SGLang build (check_build; --accept-other-build);
+  attainment (the strict target's), load (metrics.load_metrics), time. A rerun of the campaign skips the finished runs
+  and retries the others; it refuses if a finished run was measured on another SGLang build (check_build;
+  --accept-other-build), or at another λ or window than the plan's (check_plan);
 - failures.jsonl: each failed run or engine start (e1/run.py's fields);
 - <engine>-<attempt>/: one engine start: server_command.json, server.log, readback.json, plugin_logs/ (the step log,
   mock_prefix), records.jsonl and turns/:
   - records.jsonl: engine (the spec, launch flags, KV capacity per replica), probe (t_dec_s, gaps, meta_info), warmup
     (its sessions and turns), and per run: run (the RunSpec, rate, t_dec_s, sessions, turns, spilled_warmup_turns,
-    start_ns, warmup_end_ns, measured_end_ns, stop_ns, end_ns on the host monotonic clock, as the plugins', and its
-    metrics.run_metrics);
+    start_ns, warmup_end_ns, measured_end_ns, stop_ns, end_ns on the host monotonic clock, as the plugins', its
+    metrics.load_metrics under load, and its metrics.run_metrics);
   - turns/<run>.jsonl.gz: one line per turn, in issue order: session (its position, arrival order), turn, rank,
     pool_index, source, src_session, episode, segment, src_row (TraceLab's JSONL row), arrival_s, new_tokens (P),
     cached_tokens (planned K), context_tokens (the prompt's ids before the new ones), output_tokens (O), idle_s,
@@ -352,6 +356,10 @@ async def run_one(state: EngineRunState, run: e3_plan.RunSpec, rate: float, t_de
     turns = write_turns(records_path.parent / TURNS_SUBDIR / f"{run.name}.jsonl.gz", replays)
     check_run(turns, state.config["checks"], run.name)
     summary = metrics.run_metrics(turns, asdict(run), state.config["analysis"]["targets"], t_dec_s)
+    load = metrics.load_metrics(turns, {**asdict(run), "rate": rate},
+                                {session.pool_index: session for session in state.pool},
+                                metrics.waiting_requests(records_path.parent, clock.measured_end_ns),
+                                state.config["analysis"].get("overload"))
     run_record = {"record": "run", **asdict(run), "rate": rate, "t_dec_s": t_dec_s, "engine_t_dec_s": state.t_dec_s,
                   "sessions": len(replays), "turns": len(turns),
                   "spilled_warmup_turns": sum(turn["phase"] == "spilled" for turn in turns),
@@ -359,7 +367,7 @@ async def run_one(state: EngineRunState, run: e3_plan.RunSpec, rate: float, t_de
                   "reference_tpot_s": state.config["pacing"]["reference_tpot_s"],
                   "start_ns": clock.start_ns, "warmup_end_ns": clock.warmup_end_ns,
                   "measured_end_ns": clock.measured_end_ns, "stop_ns": stop_ns, "begin_ns": started_ns,
-                  "end_ns": time.monotonic_ns(), "metrics": summary}
+                  "end_ns": time.monotonic_ns(), "load": load, "metrics": summary}
     append_records(records_path, [run_record])
     return run_record
 
@@ -370,15 +378,16 @@ def append_records(path: Path, records: list[dict]) -> None:
 
 
 def describe_run(record: dict) -> str:
-    result = record["metrics"]
-    strict = next(iter(result["attainment"].values()))
+    result, load = record["metrics"], record["load"]
 
     def number(value, scale=1.0, digits=3):
         return "-" if value is None else f"{value * scale:.{digits}g}"
 
     return (f"λ {record['rate']:.4g}/s: {result['turns']} measured turns of {result['sessions']} sessions, "
-            f"{result['censored']} censored, {record['spilled_warmup_turns']} spilled; attainment "
-            f"{number(strict)}; TTFT p90 {number(result['ttft_p90_s'])} s, TBT p99 {number(result['gap_p99_s'], 1e3)} ms "
+            f"{result['censored']} censored, {record['spilled_warmup_turns']} spilled; active sessions "
+            f"{number(load['active_start'])} > {number(load['active_end'])}, pile-up {load['pile_up']:+.2f}, waiting "
+            f"{number(load['backlog'])}: {'OVERLOADED' if load['overloaded'] else 'held'}; TTFT p90 "
+            f"{number(result['ttft_p90_s'])} s, TBT p99 {number(result['gap_p99_s'], 1e3)} ms "
             f"(T_dec {number(record['t_dec_s'], 1e3)} ms); hit {number(result['hit_share'])}; "
             f"{result['output_tokens_per_s']:.0f} output tokens/s")
 
@@ -447,10 +456,45 @@ def check_build(campaign_dir: Path, version: str | None) -> None:
         + f". Move {campaign_dir} away, or pass --accept-other-build to keep them beside this build's")
 
 
-def search_history(campaign_dir: Path, engine_name: str) -> list[tuple[float, float]]:
-    """The engine's finished pilot runs, [(λ, attainment)], in the order they finished."""
-    return [(step["rate"], step["attainment"]) for step in e2_run.read_steps(campaign_dir)
-            if step["engine"] == engine_name and step["status"] == "finished"]
+def check_plan(campaign_dir: Path, campaign_plan: e3_plan.Plan) -> None:
+    """Fails if a finished run of the campaign is not the planned run of its name: another λ (a pilot's run again since)
+    or another warm-up or window. A run is resumed by engine and name only."""
+    finished = finished_steps(campaign_dir)
+    others = []
+    for name, runs in campaign_plan.runs.items():
+        for run in runs:
+            step = finished.get((name, run.name))
+            if step is None:
+                continue
+            measured = {key: step.get(key, getattr(run, key)) for key in ("rate", "warmup_s", "measured_s")}
+            if any(abs(value - getattr(run, key)) > 1e-6 * abs(value) for key, value in measured.items()):
+                others.append(f"{name} {run.name} (measured: {measured}; the plan: "
+                              f"{ {key: getattr(run, key) for key in measured} })")
+    assert not others, (f"{campaign_dir} holds {len(others)} finished runs of another load or window than the plan's, "
+                        f"e.g. {others[0]}: move it away (mv), then run the campaign again")
+
+
+def search_history(campaign_dir: Path, engine_name: str, criterion: str = "attainment") -> list[tuple[float, float]]:
+    """The engine's finished pilot runs, [(λ, value)], in the order they finished. value, what metrics.search_state
+    compares (search_threshold): the strict target's attainment; criterion overload: 1 for a λ the engine held, 0 for
+    an overloaded one."""
+    steps = [step for step in e2_run.read_steps(campaign_dir)
+             if step["engine"] == engine_name and step["status"] == "finished"]
+    if criterion == "attainment":
+        return [(step["rate"], step["attainment"]) for step in steps]
+    assert criterion == "overload", criterion
+    assert all("load" in step for step in steps), (
+        f"{campaign_dir} holds runs of the pilot before 2026-12-17, which searched an attainment in short runs: move it "
+        "away (mv), then run the pilot again")
+    return [(step["rate"], 0.0 if step["load"]["overloaded"] else 1.0) for step in steps]
+
+
+def search_criterion(campaign_plan) -> str:
+    return campaign_plan.loads["search"].get("criterion", "attainment")
+
+
+def search_threshold(campaign_plan) -> float:
+    return 0.5 if search_criterion(campaign_plan) == "overload" else campaign_plan.config["analysis"]["attainment"]
 
 
 def next_runs(campaign_plan: e3_plan.Plan, spec: e3_plan.EngineSpec, campaign_dir: Path,
@@ -458,8 +502,8 @@ def next_runs(campaign_plan: e3_plan.Plan, spec: e3_plan.EngineSpec, campaign_di
     """The engine's runs left: the planned ones not finished (with attempts left); for a search, the next λ of
     metrics.search_state (with attempts left)."""
     if campaign_plan.is_search:
-        state = metrics.search_state(search_history(campaign_dir, spec.name), campaign_plan.loads["search"],
-                                     campaign_plan.config["analysis"]["attainment"])
+        state = metrics.search_state(search_history(campaign_dir, spec.name, search_criterion(campaign_plan)),
+                                     campaign_plan.loads["search"], search_threshold(campaign_plan))
         if state["next"] is None:
             return []
         run = e3_plan.make_run(campaign_plan.config, spec, campaign_plan.config["grid"]["seeds"][0], state["next"], None)
@@ -490,7 +534,7 @@ async def run_engine_runs(state: EngineRunState, campaign_plan: e3_plan.Plan, ca
             run = runs[0]
             e2_run.log(f"  {state.spec.name} {run.name}")
             step = {"engine": state.spec.name, "run": run.name, "engine_dir": str(state.handle.run_dir),
-                    "rate": run.rate, "seed": run.seed}
+                    "rate": run.rate, "seed": run.seed, "warmup_s": run.warmup_s, "measured_s": run.measured_s}
             try:
                 record = await run_one(state, run, run.rate, t_dec_s or state.t_dec_s, records_path)
             except Exception:   # noqa: BLE001: recorded, then the engine is restarted
@@ -499,7 +543,7 @@ async def run_engine_runs(state: EngineRunState, campaign_plan: e3_plan.Plan, ca
                 return {"status": "failed", "run": run.name, "traceback": traceback.format_exc()}
             strict = next(iter(record["metrics"]["attainment"].values()))
             e2_run.append_line(campaign_dir / "steps.jsonl", {**step, "status": "finished", "attainment": strict,
-                                                              "time": time.time()})
+                                                              "load": record["load"], "time": time.time()})
             e2_run.log(f"    {describe_run(record)}")
     return None
 
@@ -510,12 +554,13 @@ def read_records(path: Path) -> list[dict]:
 
 def write_pilot(campaign_plan: e3_plan.Plan, campaign_dir: Path) -> dict:
     """pilot.json (module docstring) from the campaign's finished runs and records."""
-    config = campaign_plan.config
-    attainment = config["analysis"]["attainment"]
+    criterion, threshold = search_criterion(campaign_plan), search_threshold(campaign_plan)
     engines, probes = {}, []
     for spec in campaign_plan.engines:
-        history = search_history(campaign_dir, spec.name)
-        state = metrics.search_state(history, campaign_plan.loads["search"], attainment)
+        history = search_history(campaign_dir, spec.name, criterion)
+        state = metrics.search_state(history, campaign_plan.loads["search"], threshold)
+        knee = (metrics.crossing_rate(history, threshold) if criterion == "attainment"
+                else state["bracket"][0] if state["outcome"] == "bracketed" else None)
         runs = {}
         for path in engine_dirs(campaign_dir, spec.name):
             for record in read_records(path / RECORDS_FILE):
@@ -524,13 +569,16 @@ def write_pilot(campaign_plan: e3_plan.Plan, campaign_dir: Path) -> dict:
                 elif record["record"] == "run":
                     runs[record["name"]] = record
         engines[spec.name] = {"history": history, "outcome": state["outcome"], "bracket": state["bracket"],
-                              "knee_rate": metrics.crossing_rate(history, attainment), "runs": {
+                              "knee_rate": knee, "runs": {
                                   name: {"rate": record["rate"], "attainment": record["metrics"]["attainment"],
+                                         "load": record.get("load"),
                                          "ttft_p50_s": record["metrics"]["ttft_s"]["p50"],
                                          "tpot_p50_s": record["metrics"]["tpot_s"]["p50"]}
                                   for name, record in runs.items()}}
     knees = {name: entry["knee_rate"] for name, entry in engines.items() if entry["knee_rate"] is not None}
-    pilot = {"campaign": campaign_plan.campaign, "engines": engines, "knee_rate": min(knees.values()) if knees else None,
+    pilot = {"campaign": campaign_plan.campaign, "criterion": criterion, "engines": engines,
+             "knee_rate": min(knees.values()) if knees else None,
+             "highest_knee_rate": max(knees.values()) if knees else None,
              "knee_engine": min(knees, key=knees.get) if knees else None,
              "search_outcome": {name: entry["outcome"] for name, entry in engines.items()},
              "t_dec_s": statistics.median(probes) if probes else None,
@@ -564,6 +612,7 @@ def run_campaign(campaign: str, config_path: Path, results_dir: Path, launcher: 
     campaign_dir = results_dir / campaign
     if not accept_other_build:
         check_build(campaign_dir, node.get("sglang_version"))
+    check_plan(campaign_dir, campaign_plan)
     campaign_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(config_path, campaign_dir / "e3.yaml")
     shutil.copyfile(e2_run.REPOSITORY / "configs" / "engine.yaml", campaign_dir / "engine.yaml")

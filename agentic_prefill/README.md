@@ -429,7 +429,7 @@ ATOM port with its DP prefill cost balancing}, each delayer at the settings a ca
 of rate λ (sessions/s), and within a session each turn is issued closed loop, once the previous turn's last token has
 arrived plus its recorded tool time. `e3/e3.yaml` holds the arms, the workload, the campaigns and the targets;
 `e3/sessions.py` the workload; `e3/plan.py` the engines and runs; `e3/run.py` the driver; `e3/metrics.py`,
-`e3/trajectories.py` and `e3/summarize.py` the analysis.
+`e3/trajectories.py`, `e3/summarize.py` and `e3/figures.py` the analysis.
 
 **Workload** (`e3/workload/`: thunderagent-replay's TraceLab v0.0.2 session file, sha256 checked, with its report;
 8,395 sessions):
@@ -446,7 +446,8 @@ arrived plus its recorded tool time. `e3/e3.yaml` holds the arms, the workload, 
 - One seed gives the same sessions, arrivals (scaled by 1/λ) and token ids in every arm and at every λ, so comparisons
   are paired.
 
-**A run**: the cache flushed, 3 min of warm-up, 5 min measured (the turns issued in it), then the replay goes on until
+**A run**: the cache flushed, 10 min of warm-up, 10 min measured (the turns issued in it; user, 2026-12-17; the
+protocol's 3 + 5 min before, when the sessions were still filling the engine), then the replay goes on until
 every measured turn has ended (≤ 3 min; a turn still running then is censored), then everything is aborted. During the
 warm-up, turns follow a reference schedule: the previous turn's reference issue, plus a reference TTFT + (O − 1)
 reference TPOT, plus the tool time, and never before the previous turn has ended. A session's first turn past the
@@ -460,6 +461,20 @@ counted (`spilled`) and not measured. The pilot (closed loop from the start) mea
 - the T_dec probe: one request decoding alone after a 32K prefix. S_gap = 5 T_dec, the protocol's default.
 - the engine warm-up: 60 s of sessions, not measured, for JIT compiles.
 
+**Whether an engine holds a load** (`analysis.overload`, `metrics.load_metrics`), without a latency target. It does not
+if over a quarter of the sessions started pile up, or if over 10 requests wait for admission when the window closes.
+This is the criterion of thunderagent-replay's sweeps, made to work in a short run:
+- The simulator takes the slope of the active sessions over hours. Over 10 min, that slope is mostly the luck of the
+  draw: seed 0's sessions give +0.18 to +0.20 at 0.168/s on an engine without any load effect. So the slope of the same
+  sessions at a constant pace, the run's own during its warm-up, is subtracted.
+- In simulated runs of 10 + 10 min (separate-none, 184 runs) it flags, at c = 512, 0 of 72 runs up to 0.17/s, 10 of 12
+  at 0.24 and all above; at c = 4096, 0 of 32 up to 0.14/s, 6 of 8 at 0.17 and all above.
+- **What it cannot see:** an overload that takes longer than the run. Simulated over 2-3 h, the same engines hold 0.15/s
+  or more (c = 512) and 0.10 (c = 4096), roughly two thirds of what they hold for 20 min: past that, the active sessions'
+  contexts slowly outgrow the KV pools, and then all collapses. A knee here is a 20 min knee.
+
+Every run reports it: active sessions at the window's start and end, pile-up, requests waiting (LOAD in the summary).
+
 **Targets** (`analysis.targets`): a turn meets one if its TTFT ≤ S_first(P) = 1 s + 0.5 ms·P and the 99th percentile
 of its own gaps ≤ 5 T_dec. Two looser pairs check that the ranking holds. Γ is the λ where the share of measured turns
 meeting the strict target crosses 0.95, per GPU.
@@ -467,26 +482,30 @@ meeting the strict target crosses 0.95, per GPU.
 | Campaign | What | Size (estimates) |
 |---|---|---|
 | `smoke` | separate-atom and mixed-none, c = 512, one short run each (λ 0.2, 30 s + 60 s); fails a run if < 90% of later turns find their context cached | 2 engines, ~15 min |
-| `pilot` | separate-none and mixed-none, c = 512: λ doubled from 0.2/s until attainment (strict) drops below 0.95, then 2 bisections (1 + 2 min runs). Writes `pilot.json`: the knee (the lower engine's), T_dec, the reference TTFT and TPOT | 2 engines, ~1 h |
+| `pilot` | separate-none at c = 512 and 4096, the highest and the lowest capacity of `load_sweep`'s engines in the simulator: λ × 1.4 from 0.14/s until one λ is held and the next one is not, then a bisection. Writes `pilot.json`: both knees (the highest λ held), T_dec, the reference TTFT and TPOT | 2 engines, ~3 h |
 | `smoke_work_aware` | smoke's short runs on separate- and mixed-workaware, after `native/p2_check.sh`, before `small` | 2 engines, ~15 min |
-| `small` | 8 arms (2 batchings × none, sglang-p30, atom-f0.9-t200, workaware-f0.9-t200-w5235), c = 512, λ = 0.6, 0.8, 1.0, 1.2 × the knee, seed 0; S_gap from the pilot's T_dec | 8 engines, 32 runs, ~5.6 h |
-| `sweep` | later: c ∈ {64, 512, 4096} × (separate-none, mixed-none, and under separate batching the delayers' sweeps: SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 6/30/200, fill 0.9 only at c = 64; work-aware fill 0.9 × ticks 6/30/200) at the knee; needs `pilot`, not `small` | 45 engines, ~11 h |
+| `small` | 8 arms (2 batchings × none, sglang-p30, atom-f0.9-t200, workaware-f0.9-t200-w5235), c = 512, λ = 0.6, 0.8, 1.0, 1.2 × the lowest knee, seed 0; S_gap from the pilot's T_dec | 8 engines, 32 runs, ~12 h |
+| `load_sweep` | separate-none, mixed-none, separate-sglang-p30, separate-atom-f0.9-t200 × c ∈ {512, 4096}, each at 0.67 and 0.92 × the lowest knee and 1.3 × the highest (every engine overloaded), seed 0 | 8 engines, 24 runs, ~9 h |
+| `sweep` | later: c ∈ {64, 512, 4096} × (separate-none, mixed-none, and under separate batching the delayers' sweeps: SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 6/30/200, fill 0.9 only at c = 64; work-aware fill 0.9 × ticks 6/30/200) at the lowest knee; needs `pilot`, not `small`. Run on 2026-12-16 at the old pilot's 0.026/s, near idle (at c = 512, 98% of the forwards without a prefill): it does not tell the policies apart | 45 engines, ~20 h |
 
 | Command | What it does |
 |---|---|
 | `python3 -m agentic_prefill.e3.plan <campaign> [--pilot <pilot.json>]` | the plan, flags, time estimate (CPU only) |
-| `bash agentic_prefill/native/overnight.sh run [--small] [--skip-check]` | all of it in one detached sequence, ~13 h: the install if needed, `smoke`, `smoke_work_aware`, p2_check on E3's two ATOM arms, `pilot` (unless one is valid already), `sweep`, the summaries and archives. If that p2_check does not pass, `sweep_plain` runs in place of `sweep`: the same engines with ATOM's delayer without cost gate, interval and queue limit, the settings p2_check passed on 3153ef0dfb. Another build's results are set aside (renamed) first. `report.txt` in `$IV_DATA/native/results/overnight/<time>/` tells what happened; `overnight.sh stop` ends it |
+| `bash agentic_prefill/native/overnight.sh run [--small] [--skip-check]` | all of it in one detached sequence, ~13 h: the install if needed, `smoke`, `smoke_work_aware`, p2_check on E3's two ATOM arms (each skipped if done), `pilot` (unless one is valid already), `load_sweep`, their summaries and figures. If that p2_check does not pass, `load_sweep_plain` runs in place of `load_sweep`: the same engines with ATOM's delayer without cost gate, interval and queue limit, the settings p2_check passed on 3153ef0dfb. Another build's results, an old pilot and the campaigns that took their loads from it are set aside (renamed) first. `report.txt` in `$IV_DATA/native/results/overnight/<time>/` tells what happened; `overnight.sh stop` ends it |
 | `bash agentic_prefill/native/e3_run.sh smoke` | **first**, after E1: two engines, every step of the driver, detached (`--foreground` keeps it) |
 | `bash agentic_prefill/native/e3_summarize.sh smoke` | its summary |
-| `bash agentic_prefill/native/e3_run.sh pilot small` | the pilot, then the factorial at its knee, one detached driver; the same command resumes (finished runs and pilot steps are skipped) |
-| `tail -f $IV_DATA/native/results/e3/driver-*.log` | progress: per run, its measured turns, attainment, TTFT p90, TBT p99, hit share |
+| `bash agentic_prefill/native/e3_run.sh pilot load_sweep` | the pilot, then the sweep at its knees, one detached driver; the same command resumes (finished runs and pilot steps are skipped) |
+| `tail -f $IV_DATA/native/results/e3/driver-*.log` | progress: per run, its measured turns, active sessions, pile-up, held or OVERLOADED, TTFT p90, TBT p99, hit share |
 | `bash agentic_prefill/native/e3_stop.sh` | stops the driver and its server; the run in progress is rerun on resume |
-| `bash agentic_prefill/native/e3_summarize.sh pilot` (then `small`) | `summary.txt`, `runs.csv`, and the agentic metrics' `thoughts.csv`, `trajectories.csv`, `thought_bins.csv` |
+| `bash agentic_prefill/native/e3_summarize.sh pilot` (then `load_sweep`) | `summary.txt`, `runs.csv`, `digest.csv`, and the agentic metrics' `thoughts.csv`, `trajectories.csv`, `thought_bins.csv` |
+| `bash agentic_prefill/native/e3_figures.sh load_sweep [--install-matplotlib]` | the figures, `<campaign>/figures/*.png`, drawn on the node; then `digest.csv` printed. Works on the results of `sweep` too |
 
 `e3_run.sh` refuses to start while an E1, E2, E3 or z-grid driver or an SGLang server of the user's runs (E1's
-scripts refuse while E3 runs, too). Type back the whole `summary.txt`
-(`$IV_DATA/native/results/e3/<campaign>/`). It holds:
-- the pilot: per engine, λ → attainment and the knee;
+scripts refuse while E3 runs, too). Only a few KB of text leave the node: send back `digest.csv`
+(`$IV_DATA/native/results/e3/<campaign>/`, a row per run, ~5 KB for `load_sweep`; `summarize.py` `DIGEST_COLUMNS`). The
+whole `summary.txt` beside it holds:
+- the pilot: per engine, λ → held or overloaded, and the knee;
+- LOAD: per run, the active sessions, the pile-up, the requests waiting, held or overloaded;
 - LATENCY: per arm and λ, TTFT, TPOT, normalized latency, e2e and TBT as mean/p50/p75/p99;
 - SLO AND FRONT: attainment for the three targets, TTFT p90 against TBT p99 (the protocol's front), TBT p99.9, a
   turn's largest gap, censored and spilled turns, context hit share, the delay at admission (meta_info queue time);
@@ -503,6 +522,10 @@ scripts refuse while E3 runs, too). Type back the whole `summary.txt`
 - PAIRED BOOTSTRAP: each arm against separate-none (Δ attainment, TTFT p90, TBT p99 with 95% intervals);
 - TRAJECTORIES, THOUGHTS, PAIRED TRAJECTORIES: the agentic metrics (below);
 - the runs not measured and each failure.
+
+The figures (`e3/figures.py`; none uses a latency target): active sessions over the run; replicas prefilling in the same
+forward; forwards with a prefill over the load; what a delayer's holds cost the first token; TTFT p90 against a turn's
+largest token gap; TTFT by new tokens; TTFT against throughput; the distributions of TTFT and of the largest gap.
 
 Every turn is logged in `turns/<run>.jsonl.gz` (arrival, replica, TraceLab session and row, turn, P, K, O, the
 engine's cache hit, every token's time), the protocol's replay log, so a run can be replayed in the simulator later.
@@ -545,7 +568,12 @@ views"), from the turn log alone, so they need no new run. A trajectory is a ses
   against it (Sarathi-Serve's token budget, P1's and P2's Sarathi), so its chunk holds c − B_r tokens. At c = 64 a
   mixed replica with 64 decodes or more has no room for a chunk.
 - **Routing**: sessions pinned round robin, since SGLang's DP controller is not cache-aware.
-- **Knee**: the lower of the two unaligned engines', so that 1.2× the knee loads both.
+- **Knee** (user, 2026-12-17): the load the unaligned engines hold (above), not the one where a latency target's
+  attainment crosses 0.95. That pilot found 0.026/s, near idle, whatever the capacity: the pass of one 512-token chunk
+  (70-87 ms) is longer than the strict target's gap (5 T_dec, 50 ms), so the target fails once ~1% of the passes carry
+  a chunk. E4 keeps the attainment pilot: no prefill ever runs on its decode servers.
+- **Resuming**: by engine and run name only, so a campaign refuses to run beside finished runs of another λ or window
+  (`run.check_plan`), and a `pilot` beside the steps of the old one: move them away (`overnight.sh` does).
 - **ATOM's queue limit** (user, 2026-12-16): 5 s, its agentic recipe's (`max_queue_ms`, off by default): a replica with
   a prefill to admit and a request that arrived 5 s ago releases every replica. An age, not a hold's length: with a
   backlog older than 5 s ATOM's arms no longer coalesce (REALIZED DELAY's `queue_ms` releases). SGLang's delayer has no
@@ -595,7 +623,8 @@ views"), from the turn log alone, so they need no new run. A trajectory is a ses
 
 Tests: `tests/test_agentic_e3.py`. It runs the driver against `tests/fake_engine.py` with its prefix cache on (each
 turn's prompt the previous prompt and output, found cached, pinned; the same warm-up in both arms; resume; pilot.json
-→ a campaign from the pilot; a failed hit check retried), plus the plans, the workload, the search and the bootstrap.
+→ a campaign from the pilot; a failed hit check retried), plus the plans, the workload, the load criterion, the search,
+the bootstrap and, where matplotlib is, the figures.
 
 ## E4: prefill-pool variance
 

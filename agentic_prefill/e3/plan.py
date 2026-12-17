@@ -11,16 +11,17 @@ budget P1 and P2 gave the Sarathi load, configs/engine.yaml). An engine's arm is
 A run is one load λ (sessions per second) and one seed on its engine (sessions.py draws the sessions). Its λ comes from
 the campaign's `loads`:
 - rates: the λ listed;
-- knee_factors (from: pilot): factor x the knee of pilot.json (the pilot campaign's, in the same results directory),
-  resolved when the campaign starts (resolve_rates); the plan names its runs by factor (L0.6-s0);
-- search (the pilot): no fixed runs; run.py doubles or halves λ from search.start until the strict target's attainment
-  crosses analysis.attainment, then bisects (metrics.search_next).
+- knee_factors (from: pilot): factor x the knee of pilot.json (the pilot campaign's, in the same results directory: the
+  lowest of its engines'), resolved when the campaign starts (resolve_rates); the plan names its runs by factor
+  (L0.6-s0). highest_knee_factors beside them: factor x the highest of its engines' knees (H1.3-s0);
+- search (the pilot): no fixed runs; run.py multiplies or divides λ by search.factor from search.start until one λ is
+  held and the next one overloads the engine (analysis.overload), then bisects (metrics.search_state).
 Within an engine the runs go by λ, then by seed.
 """
 import argparse
 import copy
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
@@ -71,11 +72,12 @@ class RunSpec:
     engine: str
     seed: int
     rate: float | None            # λ, sessions/s; None until resolve_rates (knee_factors)
-    load_factor: float | None     # the knee's factor, knee_factors only
+    load_factor: float | None     # the knee's factor, from a pilot only
     warmup_s: float
     measured_s: float
     drain_s: float
     warmup_mode: str              # reference or closed
+    load_knee: str | None = None  # the knee load_factor multiplies: lowest or highest of the pilot's engines
 
 
 @dataclass
@@ -115,6 +117,7 @@ def campaign_config(config: dict, campaign: str) -> dict:
     loads = overrides["loads"]
     assert sum(key in loads for key in ("rates", "knee_factors", "search")) == 1, (campaign, loads)
     assert "knee_factors" not in loads or loads.get("from") == "pilot", (campaign, loads)
+    assert "highest_knee_factors" not in loads or "knee_factors" in loads, (campaign, loads)
     assert resolved["pacing"]["warmup_mode"] in ("reference", "closed"), resolved["pacing"]["warmup_mode"]
     resolved["grid"] = overrides
     resolved["campaign"] = campaign
@@ -169,15 +172,28 @@ def engine_specs(config: dict) -> list[EngineSpec]:
     return [spec for spec in engines if not any(excluded_by(spec, entry) for entry in config["exclude"])]
 
 
-def run_name(rate: float | None, load_factor: float | None, seed: int) -> str:
-    return f"L{load_factor:g}-s{seed}" if load_factor is not None else f"r{rate:.4g}-s{seed}"
+def run_name(rate: float | None, load_factor: float | None, seed: int, load_knee: str | None = None) -> str:
+    if load_factor is None:
+        return f"r{rate:.4g}-s{seed}"
+    return f"{'H' if load_knee == 'highest' else 'L'}{load_factor:g}-s{seed}"
 
 
-def make_run(config: dict, spec: EngineSpec, seed: int, rate: float | None, load_factor: float | None) -> RunSpec:
+def make_run(config: dict, spec: EngineSpec, seed: int, rate: float | None, load_factor: float | None,
+             load_knee: str | None = None) -> RunSpec:
     pacing = config["pacing"]
-    return RunSpec(name=run_name(rate, load_factor, seed), engine=spec.name, seed=seed, rate=rate,
+    return RunSpec(name=run_name(rate, load_factor, seed, load_knee), engine=spec.name, seed=seed, rate=rate,
                    load_factor=load_factor, warmup_s=pacing["warmup_s"], measured_s=pacing["measured_s"],
-                   drain_s=pacing["drain_s"], warmup_mode=pacing["warmup_mode"])
+                   drain_s=pacing["drain_s"], warmup_mode=pacing["warmup_mode"], load_knee=load_knee)
+
+
+def knee_loads(loads: dict) -> list[tuple[str, float]]:
+    """The loads a campaign takes from the pilot, [(lowest or highest, factor)]."""
+    return ([("lowest", factor) for factor in sorted(loads["knee_factors"])]
+            + [("highest", factor) for factor in sorted(loads.get("highest_knee_factors", []))])
+
+
+def knee_rate(pilot: dict, load_knee: str) -> float:
+    return pilot["knee_rate"] if load_knee == "lowest" else pilot["highest_knee_rate"]
 
 
 def plan(config: dict, campaign: str) -> Plan:
@@ -192,8 +208,8 @@ def plan(config: dict, campaign: str) -> Plan:
             result.runs[spec.name] = [make_run(config, spec, seed, rate, None)
                                       for rate in sorted(loads["rates"]) for seed in grid["seeds"]]
         else:
-            result.runs[spec.name] = [make_run(config, spec, seed, None, factor)
-                                      for factor in sorted(loads["knee_factors"]) for seed in grid["seeds"]]
+            result.runs[spec.name] = [make_run(config, spec, seed, None, factor, knee)
+                                      for knee, factor in knee_loads(loads) for seed in grid["seeds"]]
     return result
 
 
@@ -202,12 +218,15 @@ def read_pilot(path: Path) -> dict | None:
 
 
 def resolve_rates(result: Plan, pilot: dict) -> None:
-    """Set each knee_factors run's λ to its factor x pilot.json's knee, and the reference schedule's turn times to the
-    pilot's (e3.yaml pacing). Fails if the pilot found no knee."""
-    assert pilot.get("knee_rate") is not None, ("pilot.json has no knee: the pilot's attainment never crossed",
+    """Set each run's λ to its factor x pilot.json's knee, and the reference schedule's turn times to the pilot's
+    (e3.yaml pacing). Fails if the pilot found no knee, or is one that searched an attainment."""
+    assert pilot.get("knee_rate") is not None, ("pilot.json has no knee: no λ held below an overloaded one",
                                                 pilot.get("search_outcome"))
+    assert pilot.get("criterion") == "overload", (
+        "pilot.json is of the pilot before 2026-12-17, whose knee is a latency target's, not a capacity: move the pilot's "
+        "results directory away (mv), then run the pilot again")
     for name, runs in result.runs.items():
-        result.runs[name] = [RunSpec(**{**run.__dict__, "rate": run.load_factor * pilot["knee_rate"]}) for run in runs]
+        result.runs[name] = [replace(run, rate=run.load_factor * knee_rate(pilot, run.load_knee)) for run in runs]
     for key in ("reference_ttft_s", "reference_tpot_s"):
         if pilot.get(key) is not None:
             result.config["pacing"][key] = pilot[key]
@@ -223,12 +242,12 @@ def lowest_rate(result: Plan) -> float | None:
 
 def estimate_s(result: Plan) -> dict[str, float]:
     """Seconds per engine: its start, its warm-up and probe, and per run its warm-up, window and overhead; a search
-    engine counts 4 + bisection_steps runs."""
+    engine counts 3 + bisection_steps runs."""
     config, estimates, pacing = result.config, result.config["estimates"], result.config["pacing"]
     run_s = pacing["warmup_s"] + pacing["measured_s"] + estimates["run_overhead_s"]
     per_engine = estimates["engine_start_s"] + pacing["engine_warmup_s"] + 30
     if result.is_search:
-        runs = 4 + result.loads["search"]["bisection_steps"]
+        runs = 3 + result.loads["search"]["bisection_steps"]
         return {spec.name: per_engine + runs * run_s for spec in result.engines}
     return {spec.name: per_engine + len(result.runs[spec.name]) * run_s for spec in result.engines}
 
@@ -239,9 +258,10 @@ def describe(result: Plan, pilot: dict | None = None) -> str:
     seconds = estimate_s(result)
     pacing, workload = config["pacing"], config["workload"]
     lines = [f"E3 campaign '{result.campaign}': {len(result.engines)} engines, "
-             + (f"a λ search per engine (start {loads['search']['start']}/s, x{loads['search']['factor']} until the "
-                f"strict target's attainment crosses {config['analysis']['attainment']}, then "
-                f"{loads['search']['bisection_steps']} bisections)" if result.is_search
+             + (f"a λ search per engine (start {loads['search']['start']}/s, x{loads['search']['factor']} until one is "
+                f"held and the next one overloads it, then {loads['search']['bisection_steps']} bisections; overloaded: "
+                f"pile-up > {config['analysis']['overload']['pile_up']:g} of the sessions, or > "
+                f"{config['analysis']['overload']['backlog']:g} requests waiting)" if result.is_search
                 else f"{sum(len(runs) for runs in result.runs.values())} runs"),
              f"workload: TraceLab sessions, warm prefix {workload['warm_prefix_tokens']:,}, P <= "
              f"{workload['max_new_tokens']:,}, K <= {workload['max_cached_tokens']:,}, O <= "
@@ -249,14 +269,16 @@ def describe(result: Plan, pilot: dict | None = None) -> str:
              f"pacing: warm-up {pacing['warmup_s']:g} s ({pacing['warmup_mode']}), measured {pacing['measured_s']:g} s, "
              f"drain <= {pacing['drain_s']:g} s; engine warm-up {pacing['engine_warmup_s']:g} s"]
     if result.from_pilot:
-        if pilot is None:
-            lines.append(f"loads: {loads['knee_factors']} x the pilot's knee (pilot.json not found yet; the estimate "
-                         f"assumes nothing about λ)")
-        else:
-            lines.append(f"loads: {loads['knee_factors']} x the pilot's knee {pilot['knee_rate']:.4g}/s = "
-                         + ", ".join(f"{factor * pilot['knee_rate']:.4g}" for factor in loads["knee_factors"])
-                         + f" sessions/s; reference TTFT {pacing['reference_ttft_s']:.3g} s, TPOT "
-                           f"{pacing['reference_tpot_s'] * 1000:.3g} ms (pilot.json)")
+        for knee in dict.fromkeys(knee for knee, _ in knee_loads(loads)):
+            factors = [factor for name, factor in knee_loads(loads) if name == knee]
+            lines.append(f"loads: {factors} x the {knee} of the pilot's knees"
+                         + (" (pilot.json not found yet; the estimate assumes nothing about λ)" if pilot is None
+                            else f", {knee_rate(pilot, knee):.4g}/s = "
+                                 + ", ".join(f"{factor * knee_rate(pilot, knee):.4g}" for factor in factors)
+                                 + " sessions/s"))
+        if pilot is not None:
+            lines.append(f"reference TTFT {pacing['reference_ttft_s']:.3g} s, TPOT "
+                         f"{pacing['reference_tpot_s'] * 1000:.3g} ms (pilot.json)")
     elif "rates" in loads:
         lines.append(f"loads: λ {loads['rates']} sessions/s")
     lines.append("")

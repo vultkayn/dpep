@@ -1,5 +1,5 @@
 """agentic_prefill/native/overnight.sh, the node's night of E3, with stand-ins for the scripts it runs (the install, the
-GPU check, E3's driver and summary, the archives): the order of the steps, what ends the sequence and what does not,
+GPU check, E3's driver, summary and figures): the order of the steps, what ends the sequence and what does not,
 results of another build set aside, a pilot kept. CPU only; needs aiohttp, numpy and yaml; from the repository root:
     python3 -m pytest -q tests/test_overnight.py
 """
@@ -58,8 +58,10 @@ elif name == "e3_run":
             {{"knee_rate": None if failed else 0.4, "search_outcome": {{"E": "running" if failed else "bracketed"}}}}))
     print(f"12:00:00 campaign {{campaign}}: {{0 if failed else 2}} of 2 runs finished", flush=True)
     sys.exit(int(failed))
-elif name == "collect_results":
-    print("-rw-r--r-- 1 u u 1M /data/" + arguments[0].replace("/", "_") + ".tar.gz")
+elif name == "e3_summarize":
+    (results / "e3" / arguments[0] / "digest.csv").write_text("arm,run\\n")
+elif name == "e3_figures" and fails("figures"):
+    sys.exit("matplotlib is not installed: uv pip install")
 '''
 
 
@@ -75,7 +77,7 @@ class OvernightTest(unittest.TestCase):
             shutil.copy(NATIVE / name, scripts / name)
         stand_in = self.root / "stand_in.py"
         stand_in.write_text(STAND_IN)
-        for name in ("01_install_sglang", "p2_check", "e3_run", "e3_stop", "e3_summarize", "collect_results"):
+        for name in ("01_install_sglang", "p2_check", "e3_run", "e3_stop", "e3_summarize", "e3_figures"):
             (self.root / f"{name}.py").symlink_to(stand_in)
             (scripts / f"{name}.sh").write_text(f'exec "{sys.executable}" "{self.root / name}.py" "$@"\n')
         self.version = self.root / "version"
@@ -96,9 +98,9 @@ class OvernightTest(unittest.TestCase):
                               capture_output=True, text=True, timeout=120)
 
     def steps(self) -> list[str]:
-        """The calls, without the summaries and archives."""
+        """The calls, without the summaries and figures."""
         return [line for line in self.calls.read_text().splitlines()
-                if not line.startswith(("e3_summarize", "collect_results"))]
+                if not line.startswith(("e3_summarize", "e3_figures"))]
 
     def report(self) -> str:
         path, = (self.results / "overnight").glob("*/report.txt")
@@ -121,10 +123,10 @@ class OvernightTest(unittest.TestCase):
         self.assertEqual(self.steps(), [
             "e3_run smoke --foreground", "e3_run smoke_work_aware --foreground",
             "p2_check run --foreground d4-sep-atom-i4-q5000-g5235 d4-sep-atom-i4-q5000-w5235",
-            "e3_run pilot --foreground", "e3_run sweep --foreground"])
+            "e3_run pilot --foreground", "e3_run load_sweep --foreground"])
         report = self.report()
-        for expected in ("smoke: finished", "p2_check VERDICT: PASSED (3 arms)", "campaign sweep: 2 of 2 runs finished",
-                         "archive: /data/e3_sweep.tar.gz", "the sequence ended"):
+        for expected in ("smoke: finished", "p2_check VERDICT: PASSED (3 arms)", "campaign load_sweep: 2 of 2 runs finished",
+                         "e3/load_sweep/figures", "e3/load_sweep/digest.csv (8 bytes)", "the sequence ended"):
             self.assertIn(expected, report)
         self.assertNotIn("suspect", report)
 
@@ -149,21 +151,23 @@ class OvernightTest(unittest.TestCase):
     def test_small_without_the_check(self):
         self.run_script("run", "--foreground", "--small", "--skip-check")
         self.assertEqual([step.split()[1] for step in self.steps()],
-                         ["smoke", "smoke_work_aware", "pilot", "small", "sweep"])
+                         ["smoke", "smoke_work_aware", "pilot", "small", "load_sweep"])
         self.assertIn("the delayer is not checked on this build", self.report())
 
     def test_failures(self):
         # A failed check and a failed smoke_work_aware are told, and end nothing; a failed pilot is tried again. After
         # the failed check, the sweep's engines run with the settings that passed before.
-        self.run_script("run", "--foreground", FAKE_FAIL="p2_check smoke_work_aware pilot*1")
+        self.run_script("run", "--foreground", FAKE_FAIL="p2_check smoke_work_aware pilot*1 figures")
         self.assertEqual([step.split()[1] for step in self.steps()],
-                         ["smoke", "smoke_work_aware", "run", "pilot", "pilot", "sweep_plain"])
+                         ["smoke", "smoke_work_aware", "run", "pilot", "pilot", "load_sweep_plain"])
         report = self.report()
         for expected in ("smoke_work_aware: FAILED (exit 1)", "FAIL d4-sep-atom: lockstep", "VERDICT: FAILED",
-                         "sweep_plain in place of sweep", "pilot: again", "archive: /data/e3_sweep_plain.tar.gz"):
+                         "load_sweep_plain in place of load_sweep", "pilot: again",
+                         "no figures: matplotlib is not installed"):
             self.assertIn(expected, report)
-        swept = e3_plan.plan(e3_plan.read_config(self.results / "e3" / "sweep_plain" / "e3.yaml"), "sweep_plain")
-        planned = e3_plan.plan(e3_plan.read_config(), "sweep")
+        swept = e3_plan.plan(e3_plan.read_config(self.results / "e3" / "load_sweep_plain" / "e3.yaml"),
+                              "load_sweep_plain")
+        planned = e3_plan.plan(e3_plan.read_config(), "load_sweep")
         self.assertEqual([spec.name for spec in swept.engines], [spec.name for spec in planned.engines])
         for plain, gated in zip(swept.engines, planned.engines):
             flags = gated.load_flags()
@@ -175,11 +179,11 @@ class OvernightTest(unittest.TestCase):
     def test_small_after_a_failed_check(self):
         self.run_script("run", "--foreground", "--small", FAKE_FAIL="p2_check")
         self.assertEqual([step.split()[1] for step in self.steps()],
-                         ["smoke", "smoke_work_aware", "run", "pilot", "small_plain", "sweep_plain"])
+                         ["smoke", "smoke_work_aware", "run", "pilot", "small_plain", "load_sweep_plain"])
 
     def test_what_ends_the_sequence(self):
         self.run_script("run", "--foreground", FAKE_FAIL="pilot")
-        self.assertNotIn("e3_run sweep --foreground", self.steps())
+        self.assertNotIn("e3_run load_sweep --foreground", self.steps())
         self.assertIn("STOPPED: the pilot did not finish", self.report())
         shutil.rmtree(self.results)
         self.calls.unlink()
@@ -189,7 +193,7 @@ class OvernightTest(unittest.TestCase):
 
     def test_another_builds_results(self):
         self.finished_campaign("smoke", VERSION)
-        self.finished_campaign("sweep", "1.0.1.dev8+g3153ef0df")
+        self.finished_campaign("load_sweep", "1.0.1.dev8+g3153ef0df")
         self.finished_campaign("pilot", "1.0.1.dev8+g3153ef0df")   # no delayer in its engines: kept
         check = self.results / "p2_check"
         (check / "d4-sep-atom").mkdir(parents=True)
@@ -198,8 +202,8 @@ class OvernightTest(unittest.TestCase):
         done = self.run_script("run", "--foreground")
         self.assertEqual(sorted(re.sub(r"-set-aside-.*", "-set-aside", path.name) for path in
                                 [*self.results.iterdir(), *(self.results / "e3").iterdir()]),
-                         ["e3", "overnight", "p2_check", "p2_check-set-aside", "pilot", "smoke", "smoke_work_aware",
-                          "sweep", "sweep-set-aside"], done.stdout + done.stderr)
+                         ["e3", "load_sweep", "load_sweep-set-aside", "overnight", "p2_check", "p2_check-set-aside",
+                          "pilot", "smoke", "smoke_work_aware"], done.stdout + done.stderr)
         self.assertNotIn("e3_run pilot --foreground", self.steps())
         self.assertIn("pilot: kept", self.report())
 
@@ -207,9 +211,12 @@ class OvernightTest(unittest.TestCase):
         config = yaml.safe_load(E3_CONFIG.read_text())
         config["workload"]["max_cached_tokens"] = 65536
         self.finished_campaign("pilot", VERSION, config)
+        self.finished_campaign("load_sweep", VERSION)   # its loads are the old pilot's
+        self.finished_campaign("smoke", VERSION)
         self.run_script("run", "--foreground")
         self.assertIn("e3_run pilot --foreground", self.steps())
-        self.assertEqual(len(list((self.results / "e3").glob("pilot-set-aside-*"))), 1)
+        self.assertEqual([len(list((self.results / "e3").glob(f"{name}-set-aside-*")))
+                          for name in ("pilot", "load_sweep", "smoke")], [1, 1, 0])
 
     def test_install(self):
         self.version.write_text("1.0.1.dev8+g3153ef0df")
