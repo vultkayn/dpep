@@ -25,6 +25,7 @@ from client import engine
 REPOSITORY = Path(__file__).resolve().parent.parent
 E1_CONFIG, E2_CONFIG = (REPOSITORY / "agentic_prefill" / name for name in ("e1/e1_qwen35.yaml", "e2/e2_qwen35.yaml"))
 NODE = {"name": "test-node", "moe_config_dir": "/nonexistent/moe_configs"}
+TEXT_ONLY = '{"language_model_only": true}'
 SLOTS_PER_REQUEST = 5   # SGLang's state slots per running request with overlap scheduling: 3 + 2 tracking slots
 
 FULL, LINEAR, SLIDING = "full_attention", "linear_attention", "sliding_attention"
@@ -39,7 +40,8 @@ class ConfigsTest(unittest.TestCase):
         self.assertEqual({key for key in {*hybrid, *base} if hybrid.get(key) != base.get(key)},
                          changed | {"model_path", "engine", "campaigns"})
         self.assertEqual({**hybrid["engine"], "server_flags": None}, {**base["engine"], "server_flags": None})
-        self.assertEqual(hybrid["engine"]["server_flags"], {"max_running_requests": 256, "language_model_only": True})
+        self.assertEqual(hybrid["engine"]["server_flags"], {"max_running_requests": 256,
+                                                            "json_model_override_args": TEXT_ONLY})
         self.assertEqual({campaigns[name]: grid for name, grid in hybrid["campaigns"].items()}, base["campaigns"])
 
     def test_they_repeat_the_small_models_experiments(self):
@@ -64,12 +66,48 @@ class ConfigsTest(unittest.TestCase):
             [spec] = result.engines
             engine_config, platform_config = e2_run.engine_configs(result.config, spec, NODE)
             command, environment = engine.build_server_command(engine_config, platform_config, spec.name, Path("/run"))
-            self.assertIn("--language-model-only", command)
+            self.assertEqual(command[command.index("--json-model-override-args") + 1], TEXT_ONLY)
+            self.assertNotIn("--language-model-only", command)   # refused for this model
             self.assertEqual(command[command.index("--model-path") + 1], "Qwen/Qwen3.5-35B-A3B")
             self.assertEqual(command[command.index("--max-running-requests") + 1], "256")
             self.assertEqual(command[command.index("--chunked-prefill-size") + 1],
                              str(4 * (512 + spec.decodes_per_replica)))
             self.assertEqual(environment["SGLANG_PLUGINS"], "ivsg")
+
+
+class SglangTakesTheCommandTest(unittest.TestCase):
+    """The launch commands through SGLang's own parser, model config and text-only check, where SGLang imports
+    (no GPU needed). The rest of its argument resolution needs one."""
+
+    def setUp(self):
+        try:
+            from sglang.srt.arg_groups import model_hook
+            from sglang.srt.configs.model_config import ModelConfig
+            from sglang.srt.server_args import prepare_server_args
+        except ImportError as error:
+            self.skipTest(f"SGLang does not import: {error}")
+        if not hasattr(model_hook, "handle_language_model_only"):
+            self.skipTest("not native.yaml's SGLang")
+        self.check_text_only, self.model_config = model_hook.handle_language_model_only, ModelConfig.from_server_args
+        self.parse = prepare_server_args
+
+    def test_the_model_is_served_text_only(self):
+        with tempfile.TemporaryDirectory() as model_dir:
+            (Path(model_dir) / "config.json").write_text(json.dumps(
+                {**QWEN35, "model_type": "qwen3_5_moe", "vision_config": {"model_type": "qwen3_5_moe"},
+                 "text_config": {**QWEN35["text_config"], "model_type": "qwen3_5_moe_text",
+                                 "max_position_embeddings": 262144}}))
+            for plan, config_path in ((e1_plan.plan, E1_CONFIG), (e2_plan.plan, E2_CONFIG)):
+                result = plan(yaml.safe_load(config_path.read_text()), "qwen35_smoke")
+                [spec] = result.engines
+                engine_config, platform_config = e2_run.engine_configs({**result.config, "model_path": model_dir},
+                                                                       spec, NODE)
+                command, _ = engine.build_server_command(engine_config, platform_config, spec.name, Path("/run"))
+                server_args = self.parse(command[command.index("sglang.launch_server") + 1:])
+                self.check_text_only(server_args)   # raises on a flag that SGLang refuses for the model
+                model_config = self.model_config(server_args)
+                self.assertEqual((model_config.is_multimodal, model_config.model_is_mrope,
+                                  model_config.hf_config.language_model_only), (False, False, True))
 
 
 class ModelChecksTest(unittest.TestCase):

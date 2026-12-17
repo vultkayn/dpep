@@ -101,6 +101,12 @@ class ServerProcessTest(unittest.TestCase):
             engine.stop_server(process, timeout_s=0.3, poll_s=0.05)
             self.assertEqual(engine.running_group_members(process.pid), [])
 
+    def test_stop_after_the_server_exited(self):
+        with tempfile.TemporaryDirectory() as directory:
+            process = engine.start_server(["bash", "-c", "exit 1"], {}, Path(directory) / "server.log")
+            process.wait()   # reaped, as wait_until_ready's poll does: its group no longer exists
+            engine.stop_server(process, timeout_s=0.3, poll_s=0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

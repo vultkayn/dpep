@@ -60,7 +60,10 @@ engine:
                                  # state pool's slots (kv_cache_configurator.py resolve_max_num_reqs) and the readback
                                  # fails on a lowered cap. At 64 the readback proves >= 320 slots per replica; a run
                                  # needs at most 5 per decode and event, 45 here
-    language_model_only: true    # text only: no vision tower on the GPUs, 1-D positions
+    json_model_override_args: '{"language_model_only": true}'   # text only, as a text-only checkpoint declares it: no
+                                 # vision tower on the GPUs, 1-D positions, and Qwen3-Coder's flashinfer prefill path
+                                 # (a multimodal model gets another). Not --language-model-only: SGLang refuses that
+                                 # flag for this model (model_hook.py handle_language_model_only)
   mem_fraction_static: null
   mem_fraction_static_by_engine: {}
   require_tuned_moe: false       # its tuned config: native/04_tune_moe.sh Qwen/Qwen3.5-35B-A3B (E=32, N=512)

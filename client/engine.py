@@ -168,13 +168,21 @@ def read_server_info(server_url: str) -> dict:
 def stop_server(process: subprocess.Popen, timeout_s: float, poll_s: float) -> None:
     """End the server's process group: SIGTERM, then SIGKILL if a process of the group still runs after
     timeout_s seconds, checked every poll_s seconds. Returns once none runs, so that the next load finds
-    the GPUs free."""
-    os.killpg(process.pid, signal.SIGTERM)
+    the GPUs free: at once if the server had already exited, as one that refuses its arguments does."""
+    signal_group(process.pid, signal.SIGTERM)
     deadline = time.monotonic() + timeout_s
     while process.poll() is None or running_group_members(process.pid):
         if time.monotonic() > deadline:
-            os.killpg(process.pid, signal.SIGKILL)
+            signal_group(process.pid, signal.SIGKILL)
         time.sleep(poll_s)
+
+
+def signal_group(process_group: int, signal_number: int) -> None:
+    """Send the signal to the group, if it still has a process."""
+    try:
+        os.killpg(process_group, signal_number)
+    except ProcessLookupError:
+        pass
 
 
 def running_group_members(process_group: int) -> list[int]:

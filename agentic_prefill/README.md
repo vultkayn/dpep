@@ -383,7 +383,10 @@ What differs from Qwen3-Coder besides the attention (from SGLang's source, not m
   (96 for Qwen3-Coder);
 - a decode copies its state every 256 tokens (`--mamba-track-interval`). A population's decodes start together, so they
   all copy in the same forward: an iteration in 256 is longer. A chunk copies it once too;
-- the server runs text only (`--language-model-only`), so no vision tower takes memory.
+- the server runs text only, so no vision tower takes memory and flashinfer's prefill path is Qwen3-Coder's. The
+  configs declare it in the model's config (`--json-model-override-args '{"language_model_only": true}'`), because
+  SGLang refuses `--language-model-only` for this model. Each rank then warns of the checkpoint's 333 `visual.*`
+  tensors, "not found in params_dict", while it loads: expected.
 
 E1b, E3, E4 and the z-grid still refuse hybrid models: they have not been prepared for them.
 

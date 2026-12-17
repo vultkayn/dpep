@@ -67,7 +67,10 @@ engine:
                                  # its state pool's slots (kv_cache_configurator.py resolve_max_num_reqs) and the
                                  # readback fails on a lowered cap. Unlowered, it proves >= 5 x 256 / d slots per
                                  # replica; a run needs at most 5 per decode and injection, 5 x (64 / d + 2)
-    language_model_only: true    # text only: no vision tower on the GPUs, 1-D positions
+    json_model_override_args: '{"language_model_only": true}'   # text only, as a text-only checkpoint declares it: no
+                                 # vision tower on the GPUs, 1-D positions, and Qwen3-Coder's flashinfer prefill path
+                                 # (a multimodal model gets another). Not --language-model-only: SGLang refuses that
+                                 # flag for this model (model_hook.py handle_language_model_only)
   mem_fraction_static: null
   mem_fraction_static_by_engine:   # e2.yaml's, for the same reserve. Per GPU at 0.5 (estimates): ~13 GB of weights, then
                                    # ~14 GB of states, 220 slots of 64 MB for the 160 that the cap takes, and ~750K KV
