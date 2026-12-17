@@ -270,7 +270,7 @@ class TCPSLOSummaryTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root)
-        (self.root / "meta.env").write_text("CHECK=tcpslo\nSGLANG_VERSION=1.0.1.dev8970+g5a1c0926b\nMODEL=test/model\n")
+        (self.root / "meta.env").write_text("CHECK=tcpslo\nSGLANG_VERSION=1.0.1.dev8970+gb384a9872\nMODEL=test/model\n")
 
     def write_arm(self, name: str, delayer: str = "tcpslo", accuracy: float = 0.925, **step_log) -> None:
         directory = write_arm(self.root, name, delayer=delayer, accuracy=accuracy)
@@ -283,7 +283,7 @@ class TCPSLOSummaryTest(unittest.TestCase):
         self.write_arm("d4-mixed-none", delayer="none")
         self.write_arm("d4-mixed-tcpslo-s5000", measured_ms=lambda batches: 1.25 * simple_ms(batches))
         text = p1_check.summarize(self.root)
-        self.assertTrue(text.startswith("TCPSLO CHECK  SGLang 1.0.1.dev8970+g5a1c0926b"))
+        self.assertTrue(text.startswith("TCPSLO CHECK  SGLang 1.0.1.dev8970+gb384a9872"))
         self.assertIn("VERDICT: PASSED (2 arms)", text)   # 20% off under real expert routing: printed, no warning
         self.assertRegex(text, r"d4-mixed-none +ok +0\.925/200 +300 passes; GPU busy 90%")
         self.assertRegex(text, r"d4-mixed-tcpslo-s5000 +ok +0\.925/200 +plans: 300 passes, the same on 4 replicas; ")

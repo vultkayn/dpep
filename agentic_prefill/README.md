@@ -112,7 +112,7 @@ made before is still in `$IV_DATA/native/wheels`. The same way back here.
 
 ```
 git -C ~/sglang-atom-prefill-delayer fetch https://github.com/<you>/<fork>.git sarathi-tcp-slo
-git -C ~/sglang-atom-prefill-delayer checkout 5a1c0926baaac6616fd98f7b4da711973c60850d
+git -C ~/sglang-atom-prefill-delayer checkout b384a9872a6db3d785225ce2820eb7b5efba4ede
 bash agentic_prefill/native/01_install_sglang.sh
 ```
 
