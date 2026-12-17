@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# E3's sweep and everything before it in one detached sequence on the node (agentic_prefill/README.md, "E3"):
+# E3's sweep and everything before it, then E2 on Qwen3.5, in one detached sequence on the node
+# (agentic_prefill/README.md, "E3"):
 #   in this shell, so that a failure shows before you leave:
 #     install      01_install_sglang.sh, unless the venv holds native.yaml's SGLang already (~10-20 min)
+#     qwen35 code  branch hybrid-qwen35, which alone can run the last step, fetched into a worktree of its own,
+#                  $IV_DATA/native/checkouts/hybrid-qwen35: E3 runs this checkout's code, unchanged. Without a fetch,
+#                  the branch as this clone has it. Its SGLang pin and the campaign's plan are checked here
 #     set aside    results of another SGLang build, which p2_check.sh and E3 refuse to resume, renamed
 #                  <dir>-set-aside-<time>, none deleted. The pilot is kept, whatever its build (its engines have no
 #                  delayer), if it found a knee on the workload and settings e3.yaml has now; else it runs again, and
@@ -15,13 +19,15 @@
 #     pilot                     the two knees (~3 h), unless kept
 #     small                     with --small only (~12 h)
 #     load_sweep                8 engines at 3 loads (~9 h)
-# ~13 h in all, ~25 h with --small. Each campaign's summary and figures follow it. Only two failures end the sequence: no run of smoke finished (nothing would run),
-# no knee after two tries of the pilot (the sweep has no load). After any other the next step runs, and the report says
+#     qwen35_full_eager         E2 on Qwen3.5-35B-A3B, from hybrid-qwen35's worktree (~3.5 h); not with --skip-qwen35
+# ~16.5 h in all, ~28.5 h with --small. Each campaign's summary follows it, E3's figures too. Only two failures end E3:
+# no run of smoke finished (nothing would run), no knee after two tries of the pilot (the sweep has no load); E2 on
+# Qwen3.5 needs neither and runs all the same. After any other the next step runs, and the report says
 # it: the GPUs would be idle, and every step resumes. If p2_check does not pass, load_sweep_plain runs in place of
 # load_sweep (small_plain of small), its results apart: the same engines, but ATOM's delayer without its cost gate, decode interval
 # and queue limit, in atom and workaware. These are the settings of p2_check's other four arms, which passed on the
 # build before (user, 2026-12-16), and the pinned build decides as that one did without the gate.
-#     bash agentic_prefill/native/overnight.sh run [--small] [--skip-check] [--foreground]
+#     bash agentic_prefill/native/overnight.sh run [--small] [--skip-check] [--skip-qwen35] [--foreground]
 #     bash agentic_prefill/native/overnight.sh stop      the sequence, then the step it is in and its server
 # The same `run` resumes: finished runs, arms and pilot steps are skipped.
 # Results where each step puts them, and in $IV_DATA/native/results/overnight/<time>/: report.txt (what each step did,
@@ -33,10 +39,15 @@ source "$NATIVE/env.sh"
 # p2_check.sh's names of E3's atom and work_aware arms (e3.yaml's flags), per batching.
 SEPARATE_ARMS=(d4-sep-atom-i4-q5000-g5235 d4-sep-atom-i4-q5000-w5235)
 MIXED_ARMS=(d4-mixed-atom-i4-q5000-g5235 d4-mixed-atom-i4-q5000-w5235)
+# E2 on Qwen3.5: e2_run.sh's arguments, the branch that has its config and code, and that branch's worktree.
+QWEN35_E2=(qwen35_full_eager --config agentic_prefill/e2/e2_qwen35.yaml)
+QWEN35_BRANCH=hybrid-qwen35
+QWEN35_REPO=$IV_NATIVE/checkouts/$QWEN35_BRANCH
 # This user's processes, anchored on the command line's start, as p1_check.sh's.
 SEQUENCE='^bash .*overnight[.]sh _run( |$)'
 CHECK_DRIVER='^bash .*p1_check[.]sh _run( |$)'
 EXPERIMENTS='^[^ ]*python[0-9.]* -m agentic_prefill[.](e1|e1b|e2|e3|e4|zgrid)[.]run( |$)'
+E2_DRIVER='^[^ ]*python[0-9.]* -m agentic_prefill[.]e2[.]run( |$)'
 SERVERS='^[^ ]*python[0-9.]* -m sglang[.]launch_server( |$)|^sglang::'
 
 running() { pgrep -u "$USER" -f "$1" > /dev/null; }
@@ -82,6 +93,27 @@ PYTHON
     )
 }
 
+# $QWEN35_REPO at the tip of origin's $QWEN35_BRANCH (detached: the branch may be checked out elsewhere), then what would
+# otherwise fail hours later: the installed SGLang is its pin, its config has the campaign.
+qwen35_checkout() {
+    local commit plan
+    if git -C "$IV_REPO" fetch --quiet origin "$QWEN35_BRANCH"; then commit=$(git -C "$IV_REPO" rev-parse FETCH_HEAD)
+    else
+        commit=$(git -C "$IV_REPO" rev-parse --verify --quiet "refs/remotes/origin/$QWEN35_BRANCH^{commit}" \
+                 || git -C "$IV_REPO" rev-parse --verify --quiet "refs/heads/$QWEN35_BRANCH^{commit}") \
+            || { echo "no branch $QWEN35_BRANCH in $IV_REPO, and no fetch of it" >&2; return 1; }
+        echo "== $QWEN35_BRANCH: not fetched, as this clone has it"
+    fi
+    if [ -e "$QWEN35_REPO/.git" ]; then git -C "$QWEN35_REPO" checkout --quiet --detach "$commit"
+    else git -C "$IV_REPO" worktree add --quiet --force --detach "$QWEN35_REPO" "$commit"; fi || return 1
+    plan=$(IV_REPO=$QWEN35_REPO; source "$IV_REPO/agentic_prefill/native/env.sh"
+           require_pinned_sglang 2>&1 || exit 1
+           activate_runtime; cd "$IV_REPO" && python -m agentic_prefill.e2.plan "${QWEN35_E2[@]}" 2>&1) \
+        || { echo "$plan" >&2; return 1; }
+    echo "== ${QWEN35_E2[0]}: $QWEN35_BRANCH $(git -C "$QWEN35_REPO" log -1 --format='%h %s') in $QWEN35_REPO;" \
+         "$(tail -n 1 <<< "$plan")"
+}
+
 note() { echo "$*" | tee -a "$REPORT"; }
 
 # step <name> <command...>: runs it, its output also in <name>.txt, notes its outcome and time; returns its status.
@@ -122,11 +154,16 @@ PYTHON
     )
 }
 
-campaign() {   # campaign <name> [<e3_run.sh option>...]: an E3 campaign, its count of finished runs and its summary
-    local status=0 counts
-    step "$1" bash "$NATIVE/e3_run.sh" "$@" --foreground || status=$?
+note_counts() {   # note_counts <campaign>: its driver's count of finished runs
+    local counts
     counts=$(grep -o "campaign $1: .*" "$RUN/$1.txt" | tail -n 1 | cut -c1-600)
     [ -z "$counts" ] || note "    $counts"
+}
+
+campaign() {   # campaign <name> [<e3_run.sh option>...]: an E3 campaign, its count of finished runs and its summary
+    local status=0
+    step "$1" bash "$NATIVE/e3_run.sh" "$@" --foreground || status=$?
+    note_counts "$1"
     if [ -d "$IV_RESULTS/e3/$1" ]; then
         bash "$NATIVE/e3_summarize.sh" "$1" > "$RUN/summarize_$1.txt" 2>&1 \
             && note "    summary: $IV_RESULTS/e3/$1/summary.txt" \
@@ -138,21 +175,33 @@ campaign() {   # campaign <name> [<e3_run.sh option>...]: an E3 campaign, its co
     return $status
 }
 
+# E2 on Qwen3.5 by its branch's scripts, each given its worktree as IV_REPO (one exported here would be this checkout).
+e2_qwen35() {
+    local name=${QWEN35_E2[0]} scripts=$QWEN35_REPO/agentic_prefill/native status=0
+    step "$name" env IV_REPO="$QWEN35_REPO" bash "$scripts/e2_run.sh" "${QWEN35_E2[@]}" --foreground || status=$?
+    note "    $QWEN35_BRANCH $(git -C "$QWEN35_REPO" rev-parse --short HEAD)"
+    note_counts "$name"
+    env IV_REPO="$QWEN35_REPO" bash "$scripts/e2_summarize.sh" "$name" > "$RUN/summarize_$name.txt" 2>&1 \
+        && note "    summary, without I(t), which its traces give: bash $scripts/e2_summarize.sh $name --traces" \
+        || note "    its summary FAILED: $RUN/summarize_$name.txt"
+    return $status
+}
+
 end() {   # end <what>: the files small enough to leave the node, then the report
     local digest
-    for digest in "$IV_RESULTS"/e3/{pilot,small,small_plain,load_sweep,load_sweep_plain}/digest.csv; do
+    for digest in "$IV_RESULTS"/e3/{pilot,small,small_plain,load_sweep,load_sweep_plain}/digest.csv \
+                  "$IV_RESULTS/e2/${QWEN35_E2[0]}/summary.txt"; do
         [ ! -f "$digest" ] || note "to send back: $digest ($(wc -c < "$digest") bytes)"
     done
     note "$(date '+%F %T')  $1"
     echo; echo "==== report: $REPORT"; cat "$REPORT"
 }
 
-sequence() {
+e3_steps() {
     local finished verdict plain= options=() arms=("${SEPARATE_ARMS[@]}")
-    note "SGLang $(installed_sglang_version), checkout $(git -C "$IV_REPO" rev-parse --short HEAD 2> /dev/null || echo unknown)"
     if ! campaign smoke; then
         finished=$(grep -c '"status": "finished"' "$IV_RESULTS/e3/smoke/steps.jsonl" 2> /dev/null)
-        if [ "${finished:-0}" = 0 ]; then end "STOPPED: no run of smoke finished"; return 1; fi
+        if [ "${finished:-0}" = 0 ]; then note "E3 STOPPED: no run of smoke finished"; return 1; fi
     fi
     campaign smoke_work_aware
     if [ -n "$SKIP_CHECK" ]; then note "p2_check: skipped (--skip-check): the delayer is not checked on this build"
@@ -173,11 +222,17 @@ sequence() {
     fi
     if [ "$(campaign_state pilot)" = keep ]; then note "pilot: kept ($IV_RESULTS/e3/pilot/pilot.json)"
     elif ! campaign pilot && ! { note "pilot: again, from where it stopped"; campaign pilot; }; then
-        end "STOPPED: the pilot did not finish, so the sweep has no load"; return 1
+        note "E3 STOPPED: the pilot did not finish, so the sweep has no load"; return 1
     fi
-    if [ "$(campaign_state pilot)" != keep ]; then end "STOPPED: the pilot found no knee"; return 1; fi
+    if [ "$(campaign_state pilot)" != keep ]; then note "E3 STOPPED: the pilot found no knee"; return 1; fi
     [ -z "$SMALL" ] || campaign "small$plain" ${options[@]+"${options[@]}"}
     campaign "load_sweep$plain" ${options[@]+"${options[@]}"}
+}
+
+sequence() {
+    note "SGLang $(installed_sglang_version), checkout $(git -C "$IV_REPO" rev-parse --short HEAD 2> /dev/null || echo unknown)"
+    e3_steps
+    if [ -n "$SKIP_QWEN35" ]; then note "${QWEN35_E2[0]}: skipped (--skip-qwen35)"; else e2_qwen35; fi
     end "the sequence ended"
 }
 
@@ -185,6 +240,7 @@ ACTION=${1:-}
 [ $# -gt 0 ] && shift
 SMALL=
 SKIP_CHECK=
+SKIP_QWEN35=
 FOREGROUND=
 RUN=
 OPTIONS=()
@@ -192,6 +248,7 @@ for argument in "$@"; do
     case $argument in
         --small) SMALL=1; OPTIONS+=("$argument") ;;
         --skip-check) SKIP_CHECK=1; OPTIONS+=("$argument") ;;
+        --skip-qwen35) SKIP_QWEN35=1; OPTIONS+=("$argument") ;;
         --foreground) FOREGROUND=1 ;;
         --run-dir=*) RUN=${argument#*=} ;;   # _run's
         *) echo "unknown option '$argument'" >&2; exit 2 ;;
@@ -204,6 +261,10 @@ case $ACTION in
             exit 1
         fi
         if ! require_pinned_sglang; then bash "$NATIVE/01_install_sglang.sh" && require_pinned_sglang || exit 1; fi
+        if [ -z "$SKIP_QWEN35" ] && ! qwen35_checkout; then
+            echo "E2 on Qwen3.5 cannot run (above): nothing started. The night without it: --skip-qwen35" >&2
+            exit 1
+        fi
         if [ -f "$IV_RESULTS/p2_check/meta.env" ] && compgen -G "$IV_RESULTS/p2_check/*/DONE" > /dev/null \
                 && ! grep -qx "SGLANG_COMMIT=$IV_SGLANG_COMMIT" "$IV_RESULTS/p2_check/meta.env"; then
             set_aside "$IV_RESULTS/p2_check" "another SGLang build's" || exit 1
@@ -235,6 +296,8 @@ case $ACTION in
         # The sequence first, so that it does not start the next step.
         pkill -TERM -u "$USER" -f "$SEQUENCE" && echo "the sequence is stopped" || echo "no sequence running"
         if running "$CHECK_DRIVER"; then bash "$NATIVE/p2_check.sh" stop; fi
+        # Each driver by its own script: e3_stop.sh would kill the server under E2's, which would start another.
+        if running "$E2_DRIVER"; then bash "$NATIVE/e2_stop.sh"; fi
         if running "$EXPERIMENTS|$SERVERS"; then bash "$NATIVE/e3_stop.sh"; fi
         exit 0
         ;;
