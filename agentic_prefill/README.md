@@ -43,12 +43,12 @@ left out unless `--with-traces`).
 
 Docker is not needed: the driver starts SGLang as `<its own python> -m sglang.launch_server`, so any Python holding
 SGLang and the `ivsg` plugins runs E2. `native/` runs the steps above on the host, as its user, with the user's SGLang
-in place of the image: branch `sarathi-tcp-slo` (upstream main 352956dc34 of 2026-11-30, and five commits, Python only:
+in place of the image: branch `sarathi-tcp-slo` (upstream main 352956dc34 of 2026-11-30, and six commits, Python only:
 `--enable-atom-prefill-delayer`, a port of ATOM's PrefillDelayer; its DP prefill cost balancing, on by default with
 that flag; its cost gate, by default on with the balancing; `--tcp-slo-cost-model`, the simulator's policy
-sarathi-tcp-slo; a fix of the balancing, which cut one token off some chunks), pinned by its commit in
+sarathi-tcp-slo; two fixes of the balancing, which cut one token off some chunks and could cut two prompts in a pass), pinned by its commit in
 `native/native.yaml` (the pins before held the first commits: f434170b93 one, 3153ef0dfb two until 2026-12-16,
-83c3d06119 three until 2026-12-17, b384a9872a four until 2026-12-18). SGLang is installed from a wheel of that commit
+83c3d06119 three until 2026-12-17, b384a9872a four and 768019c107 five until 2026-12-18). SGLang is installed from a wheel of that commit
 into a uv virtual environment of Python 3.12 (the image's); every dependency is a prebuilt wheel from PyPI. No
 published wheel holds the port (the newest release is v0.5.22, and SGLang publishes no wheel per commit), so step 1
 builds the wheel once from a checkout of the branch (`IV_SGLANG_SRC`, default `~/sglang-atom-prefill-delayer`), or
@@ -104,7 +104,7 @@ git -C ~/sglang-atom-prefill-delayer fetch ~/tcp-slo.bundle sarathi-tcp-slo:sara
 git -C ~/sglang-atom-prefill-delayer checkout sarathi-tcp-slo
 ```
 
-A node whose checkout is at an earlier pin (f434170b93, 3153ef0dfb, 83c3d06119, b384a9872a) needs the new commits and a
+A node whose checkout is at an earlier pin (f434170b93, 3153ef0dfb, 83c3d06119, b384a9872a, 768019c107) needs the new commits and a
 new wheel (~10-20 min, estimate). Installing it replaces SGLang in the one venv every experiment uses: not while a
 driver runs, and not before a campaign begun on the earlier pin has ended, since it could then not resume. A checkout
 of this repository still pinned to the earlier one (branches `e3-delay-bounds` and `hybrid-qwen35`: 83c3d06119) then
@@ -113,7 +113,7 @@ no build, the wheel made before is still in `$IV_DATA/native/wheels`. The same w
 
 ```
 git -C ~/sglang-atom-prefill-delayer fetch https://github.com/<you>/<fork>.git sarathi-tcp-slo
-git -C ~/sglang-atom-prefill-delayer checkout 768019c10712143023e59ad69bd33eceb41f25e1
+git -C ~/sglang-atom-prefill-delayer checkout 933a16b73c836eef88636a5506333b2a812bb646
 bash agentic_prefill/native/01_install_sglang.sh
 ```
 
@@ -770,7 +770,7 @@ and plans them. The hours are the planners' estimates, with `load_sweep`'s 24 ru
 
 ```bash
 git fetch && git checkout weekend-60h && git pull             # this repository
-git -C ~/sglang-atom-prefill-delayer fetch && git -C ~/sglang-atom-prefill-delayer checkout 768019c107
+git -C ~/sglang-atom-prefill-delayer fetch && git -C ~/sglang-atom-prefill-delayer checkout 933a16b73c
 bash agentic_prefill/native/weekend.sh plan --grid cut-first  # the steps and their hours; runs nothing
 bash agentic_prefill/native/weekend.sh run --grid cut-first   # checks, then detaches; --hours 60 to stop by itself
 bash agentic_prefill/native/weekend.sh stop                   # the same run command resumes

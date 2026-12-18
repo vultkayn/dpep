@@ -2,19 +2,21 @@
 # by native/env.sh. A new build of the custom SGLang is a change of this file, so that this checkout's commit, which
 # every campaign records, names the SGLang it ran; each engine's readback.json records the version, whose +g<hash>
 # is this commit.
-sglang_commit: 768019c10712143023e59ad69bd33eceb41f25e1
+sglang_commit: 933a16b73c836eef88636a5506333b2a812bb646
                           # the user's SGLang, branch sarathi-tcp-slo: upstream main 352956dc34 (2026-11-30) and
-                          # five commits, Python only: --enable-atom-prefill-delayer, a port of ATOM's PrefillDelayer
+                          # six commits, Python only: --enable-atom-prefill-delayer, a port of ATOM's PrefillDelayer
                           # (f434170b93); its DP prefill cost balancing, on by default with that flag (3153ef0dfb, the
                           # pin until 2026-12-16); its cost gate, --atom-prefill-delayer-cost-gate, by default on with
                           # the balancing (83c3d06119, the pin until 2026-12-17, branch atom-prefill-delayer-cost-gate);
                           # --tcp-slo-cost-model, the simulator's policy sarathi-tcp-slo, which does nothing without
-                          # that flag (b384a9872a, the pin until 2026-12-18); and a fix of the balancing, which cut the
-                          # last token off a chunk of an odd number of tokens, and so added a pass (768019c107). It
-                          # changes work_aware's chunks. The other arms run as on 83c3d06119, but for atom's cost gate,
+                          # that flag (b384a9872a, the pin until 2026-12-18); a fix of the balancing, which cut the
+                          # last token off a chunk of an odd number of tokens, and so added a pass (768019c107); and a fix of
+                          # the balancing again, which could cut a second prompt in a pass and start decoding the first
+                          # before its prefill had ended, an engine crash on the Qwen3.5 models (933a16b73c). Both
+                          # change work_aware's chunks. The other arms run as on 83c3d06119, but for atom's cost gate,
                           # whose costs it rounds up: half a unit in millions. SGLang's own PrefillDelayer is
                           # upstream's. Its version is
-                          # <next release>.dev<N>+g768019c10, counted from the highest v* tag the checkout
+                          # <next release>.dev<N>+g933a16b73, counted from the highest v* tag the checkout
                           # has on any branch (the node's: 1.0.1.dev...): only +g<hash> names the commit, and it
                           # is all the scripts check. 01_install_sglang.sh builds, or takes, a wheel of exactly
                           # this commit, from a clean tree

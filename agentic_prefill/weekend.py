@@ -34,7 +34,7 @@ CUT = ["e3:load_sweep", "e4:repeat", "e2:qwen35_full_eager", "e3:qwen35_pilot", 
 GRIDS = {"full": STEPS, "cut": CUT, "cut-first": CUT + [step for step in STEPS if step not in CUT]}
 CHECKS_HOURS = {"p2_check": 0.6, "tcpslo_check": 0.85, "tune": 0.5}   # measured or estimated (README)
 SAME_FOR_OTHER_ARMS = "83c3d0611"   # load_sweep's build of 2026-12-17: the pin differs by sarathi-tcp-slo and by the
-                                    # rounding of work_aware's exchanged cost, two policies it did not run
+                                    # two fixes of work_aware's balancing, two policies it did not run
 
 
 def split(step: str) -> tuple[str, str]:
