@@ -22,7 +22,8 @@ from agentic_prefill.e3.sessions import Session
 
 US = 1e-6
 PAGE_SLACK_TOKENS = 64   # a turn's context counts as cached when SGLang's hit is within this of K - 1 (the last
-                         # output token has no KV; a page size above 1 rounds the hit down)
+                         # output token has no KV; a page size above 1 rounds the hit down); a workload's
+                         # hit_slack_tokens, in its turns' records, replaces it (a hybrid model's, e3_qwen35.yaml)
 
 
 def turn_gaps_s(turn: dict) -> list[float]:
@@ -57,11 +58,11 @@ def meets(turn: dict, metrics: dict, target: dict, t_dec_s: float) -> bool:
 
 
 def context_hit(turn: dict) -> bool | None:
-    """Whether the engine found the turn's whole context cached (meta_info cached_tokens >= K - 1 - slack); None
-    before any response."""
+    """Whether the engine found the turn's whole context cached (meta_info cached_tokens >= K - 1 - slack, the
+    record's hit_slack_tokens, PAGE_SLACK_TOKENS in older ones); None before any response."""
     if turn.get("cached_hit") is None:
         return None
-    return turn["cached_hit"] >= turn["cached_tokens"] - 1 - PAGE_SLACK_TOKENS
+    return turn["cached_hit"] >= turn["cached_tokens"] - 1 - turn.get("hit_slack_tokens", PAGE_SLACK_TOKENS)
 
 
 def five(values: list[float]) -> dict:

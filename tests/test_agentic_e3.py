@@ -145,7 +145,8 @@ class E3PlanTest(unittest.TestCase):
         self.assertEqual([spec.name[5:] for spec in load_sweep.engines],
                          [f"{arm}-c{c}" for c in (512, 4096) for arm in
                           ("separate-none", "separate-sglang-p30", "separate-atom-f0.9-t200",
-                           "separate-workaware-f0.9-t200-w5235", "mixed-none")])
+                           "separate-workaware-f0.9-t200-w5235", "mixed-none")]
+                         + [f"mixed-tcpslo-s{ttft_ms}-c4096" for ttft_ms in (5000, 2000)])
         for atom, work_aware in ((load_sweep.engines[i], load_sweep.engines[i + 1]) for i in (2, 7)):
             self.assertEqual(atom.load_flags(), {**work_aware.load_flags(),   # they differ by the balancing alone
                                                  "atom_prefill_delayer_disable_cost_balance": True})
@@ -181,8 +182,10 @@ class E3PlanTest(unittest.TestCase):
         self.assertIn("32 runs", e3_plan.describe(small))
         sweep = e3_plan.plan(REAL, "sweep")
         # A delayer under its system's default batching only (separate); at c = 64, ATOM's fill 0.9 only.
-        self.assertEqual(len(sweep.engines), 11 + 17 + 17)
-        self.assertEqual({spec.alignment for spec in sweep.engines if spec.batching == "mixed"}, {"none"})
+        self.assertEqual(len(sweep.engines), 11 + 17 + 17 + 2)
+        self.assertEqual({spec.alignment for spec in sweep.engines if spec.batching == "mixed"}, {"none", "tcp_slo"})
+        self.assertEqual([spec.name for spec in sweep.engines if spec.alignment == "tcp_slo"],
+                         ["S-D4-mixed-tcpslo-s5000-c4096", "S-D4-mixed-tcpslo-s2000-c4096"])
         self.assertEqual([spec.arm for spec in sweep.engines if spec.chunk_tokens == 64],
                          ["separate-none", "separate-sglang-p6", "separate-sglang-p30", "separate-sglang-p150",
                           "separate-atom-f0.9-t6", "separate-atom-f0.9-t30", "separate-atom-f0.9-t200",
@@ -203,7 +206,8 @@ class E3PlanTest(unittest.TestCase):
         self.assertEqual({spec.arm.split("-", 1)[1] for spec in sweep.engines if spec.alignment != "none"},
                          {"sglang-p6", "sglang-p30", "sglang-p150",
                           *(f"atom-f{fill}-t{ticks}" for fill in (0.3, 0.6, 0.9) for ticks in (6, 30, 200)),
-                          *(f"workaware-f0.9-t{ticks}-w5235" for ticks in (6, 30, 200))})
+                          *(f"workaware-f0.9-t{ticks}-w5235" for ticks in (6, 30, 200)),
+                          "tcpslo-s5000", "tcpslo-s2000"})
 
 
     def test_the_tcp_slo_campaigns(self):
@@ -344,6 +348,9 @@ class E3MetricsTest(unittest.TestCase):
         self.assertTrue(metrics.meets(turn, values, target, 0.01))      # 0.1 <= 0.15, p99 gap 0.0298 <= 0.05
         self.assertFalse(metrics.meets(turn, values, target, 0.005))
         self.assertTrue(metrics.context_hit(turn))
+        short = {**turn, "cached_hit": turn["cached_tokens"] - 300}
+        self.assertFalse(metrics.context_hit(short))
+        self.assertTrue(metrics.context_hit({**short, "hit_slack_tokens": 320}))   # a hybrid model's
         turns = [{**turn, "session": s, "token_us": [t + 1000 * s for t in turn["token_us"]]} for s in range(30)]
         result = metrics.paired_bootstrap(turns, turns, target, 0.01, 100, 0)
         self.assertEqual(result["attainment"], (0.0, 0.0, 0.0))

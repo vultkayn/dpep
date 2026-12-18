@@ -1,5 +1,5 @@
-"""agentic_prefill's E1 and E2 on a hybrid model (e1/e1_qwen35.yaml, e2/e2_qwen35.yaml): their plans against
-e1.yaml's and e2.yaml's, which they repeat on another model; the launch command; the model checks of the drivers, on
+"""agentic_prefill's E1, E2 and E3 on hybrid models (e*_qwen35.yaml, e*_qwen122.yaml): their plans against e1.yaml's,
+e2.yaml's and e3.yaml's, which they repeat on another model; the launch command; the model checks of the drivers, on
 fake Hugging Face snapshots and a fake SGLang; the layer count that the traces are split by. CPU only; from the
 repository root:
     python3 -m unittest tests.test_agentic_hybrid
@@ -20,6 +20,7 @@ from agentic_prefill.e1 import run as e1_run
 from agentic_prefill.e2 import plan as e2_plan
 from agentic_prefill.e2 import run as e2_run
 from agentic_prefill.e2 import summarize as e2_summarize
+from agentic_prefill.e3 import plan as e3_plan
 from client import engine
 
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -73,6 +74,78 @@ class ConfigsTest(unittest.TestCase):
             self.assertEqual(command[command.index("--chunked-prefill-size") + 1],
                              str(4 * (512 + spec.decodes_per_replica)))
             self.assertEqual(environment["SGLANG_PLUGINS"], "ivsg")
+
+
+class LargeModelTest(unittest.TestCase):
+    """Qwen3.5-122B-A10B: the protocol's large layouts and grids, and the state pool its requests need."""
+
+    def config(self, module, experiment: str) -> dict:
+        return module.read_config(REPOSITORY / "agentic_prefill" / experiment / f"{experiment}_qwen122.yaml")
+
+    def test_the_grids(self):
+        e1, e2 = e1_plan.plan(self.config(e1_plan, "e1"), "qwen122_graphs"), e2_plan.plan(
+            self.config(e2_plan, "e2"), "qwen122_full_eager")
+        self.assertEqual((e1.config["grid"]["new_tokens"], e1.config["grid"]["cached_tokens"]),
+                         ([1000, 4000], [0, 16384, 32768, 65536]))
+        self.assertEqual({spec.name.split("-c")[0] for spec in e2.engines}, {"L-D2-mixed", "L-D4-mixed"})
+        self.assertEqual(e2.config["grid"]["interval_iterations"], [8, 32, 128])
+        base = e2_plan.read_config()
+        for key in ("injection", "population", "pacing", "moe_layers"):
+            self.assertEqual(self.config(e2_plan, "e2")[key], base.get(key, 48), key)
+        self.assertEqual(self.config(e1_plan, "e1")["pacing"], e1_plan.read_config()["pacing"])
+
+    def test_the_state_pool_holds_the_running_request_cap(self):
+        # Per GPU in GiB, as SGLang sizes it (memory_hook.py, kv_cache_configurator.py): what the weights and the reserve
+        # leave, a 0.9 / 1.9 share of it in states. 36 linear layers of 64 heads x 128 x 128 float32.
+        weights = {2: 29 + 10.3 / 2, 4: 29 + 10.3 / 4}   # GB by attention TP: the experts over 8 GPUs, the rest over TP
+        plans = [(e1_plan, "e1", "qwen122_graphs"), (e2_plan, "e2", "qwen122_full_eager"),
+                 *((e3_plan, "e3", f"qwen122_{name}") for name in ("smoke", "pilot", "small", "load_sweep", "d2_pilot",
+                                                                   "d2_small", "d2_load_sweep"))]
+        for module, experiment, campaign in plans:
+            result = module.plan(self.config(module, experiment), campaign)
+            for spec in result.engines:
+                tp = spec.tp_size // spec.attn_dp_size
+                fraction = e2_plan.mem_fraction_static(result.config, spec)
+                reserve = (80 * (1 - fraction) if fraction is not None
+                           else (512 + 1.5 * spec.load_flags()["chunked_prefill_size"] + 1024 + 4096) / 1024)
+                slots = (79 - weights[tp] / 1.074 - reserve) * 0.9 / 1.9 / (36 * 64 * 128 * 128 * 4 / tp / 2 ** 30)
+                cap = result.config["engine"]["server_flags"]["max_running_requests"] // spec.attn_dp_size
+                self.assertGreater(slots, SLOTS_PER_REQUEST * cap, (spec.name, round(slots)))
+
+
+class E3HybridTest(unittest.TestCase):
+    def test_it_is_e3_on_another_model(self):
+        base = e3_plan.read_config()
+        for key, weight, layouts in (("qwen35", 35000, {"": "S-D4"}), ("qwen122", 48000, {"": "L-D4", "d2_": "L-D2"})):
+            config = e3_plan.read_config(REPOSITORY / "agentic_prefill" / "e3" / f"e3_{key}.yaml")
+            self.assertEqual(config["pacing"], base["pacing"])
+            self.assertEqual(config["workload"], {**base["workload"], "hit_slack_tokens": 320})
+            self.assertEqual({**config["analysis"], "work_weight_tokens": 5235},
+                             {**base["analysis"], "e1_campaign": config["analysis"]["e1_campaign"]})
+            for prefix, layout in layouts.items():
+                for name in ("pilot", "small", "load_sweep"):
+                    campaign = f"{key}_{prefix}{name}"
+                    own, other = e3_plan.plan(config, campaign), e3_plan.plan(base, name)
+                    self.assertEqual(
+                        [spec.name for spec in own.engines],
+                        [spec.name.replace("S-D4", layout).replace("w5235", f"w{weight}") for spec in other.engines
+                         if spec.alignment != "tcp_slo"])
+                    for mine, its in zip(own.engines, other.engines):
+                        weighted = {flag: weight if flag.endswith("token_weight") else value
+                                    for flag, value in its.load_flags().items()}
+                        if layout == "S-D4" or mine.attn_dp_size == 4:
+                            self.assertEqual(mine.load_flags(), weighted, mine.name)
+                    loads = {**other.loads, "from": f"{key}_{prefix}pilot"} if other.from_pilot else other.loads
+                    self.assertEqual(own.loads, loads)
+                    self.assertEqual(own.pilot_campaign, f"{key}_{prefix}pilot" if other.from_pilot else None)
+            smoke = e3_plan.plan(config, f"{key}_smoke")
+            self.assertEqual({spec.arm.split("-")[1] for spec in smoke.engines}, {"none", "atom", "workaware"})
+
+    def test_a_pilot_of_another_file_is_refused(self):
+        config = e3_plan.read_config(REPOSITORY / "agentic_prefill" / "e3" / "e3_qwen35.yaml")
+        config["campaigns"]["qwen35_small"]["loads"]["from"] = "pilot"
+        with self.assertRaisesRegex(AssertionError, "not a pilot of this file"):
+            e3_plan.plan(config, "qwen35_small")
 
 
 class PrefillGraphsTest(unittest.TestCase):
@@ -167,10 +240,11 @@ class ModelChecksTest(unittest.TestCase):
     def write_config(self, config: dict) -> None:
         (self.snapshot / "config.json").write_text(json.dumps(config))
 
-    def test_e1_and_e2_take_both_kinds_of_models(self):
+    def test_e1_e2_and_e3_take_both_kinds_of_models(self):
+        from agentic_prefill.e3 import run as e3_run
         for config in (QWEN35, QWEN3_CODER):
             self.write_config(config)
-            for launcher in (e1_run.SGLANG, e2_run.SGLANG):
+            for launcher in (e1_run.SGLANG, e2_run.SGLANG, e3_run.SGLANG):
                 launcher.check_model("test/model")
 
     def test_a_hybrid_model_needs_the_native_sglang(self):
@@ -188,10 +262,9 @@ class ModelChecksTest(unittest.TestCase):
 
     def test_the_other_experiments_still_refuse_hybrid_models(self):
         from agentic_prefill.e1b import run as e1b_run
-        from agentic_prefill.e3 import run as e3_run
         from agentic_prefill.e4 import run as e4_run
         from agentic_prefill.zgrid import run as zgrid_run
-        for module in (e1b_run, e3_run, e4_run, zgrid_run):
+        for module in (e1b_run, e4_run, zgrid_run):
             self.write_config(QWEN3_CODER)
             module.SGLANG.check_model("test/model")
             for config in (QWEN35, {"full_attention_interval": 4}):

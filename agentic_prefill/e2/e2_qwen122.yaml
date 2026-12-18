@@ -1,0 +1,73 @@
+# E2 (e2.yaml) on the large model, Qwen3.5-122B-A10B (user, 2026-12-18, in place of the protocol's MiniMax-M2.5): a
+# hybrid model as Qwen3.5-35B-A3B (e2_qwen35.yaml), 36 of its 48 layers linear attention, 12 full attention. The
+# protocol's large layouts, L-D2 and L-D4, and its sweeps (c, M); the injections, the population and the pacing are
+# e2.yaml's, so that the models compare cell by cell.
+#     bash agentic_prefill/native/e2_run.sh qwen122_smoke --config agentic_prefill/e2/e2_qwen122.yaml
+#     bash agentic_prefill/native/e2_summarize.sh qwen122_smoke --traces
+# Natively only, as e2_qwen35.yaml.
+
+model_path: Qwen/Qwen3.5-122B-A10B
+moe_layers: 48           # every layer, linear or full attention, has one MoE gather and one combine
+
+layouts:
+  L-D2: {attn_dp_size: 2, tp_size: 8, ep_size: 8}    # (2, 4, 8)
+  L-D4: {attn_dp_size: 4, tp_size: 8, ep_size: 8}    # (4, 2, 8)
+
+injection:               # e2.yaml's
+  new_tokens: 2000       # P
+  cached_tokens: 49152   # K
+
+population:              # e2.yaml's
+  decodes_per_gpu: 8
+  context_tokens: 16384
+
+campaigns:
+  qwen122_full_eager:    # e2.yaml's full_eager on the large layouts: no prefill graph in either arm (README, "E1 and E2 on
+    layouts: [L-D2, L-D4]                # a hybrid model": with graphs only the aligned arm could replay them)
+    chunk_tokens: [64, 512, 4096]
+    interval_iterations: [8, 32, 128]
+    arms: [aligned, staggered]
+    batching: [mixed]
+    repeats: 3
+    prefill_graph: none
+  qwen122_smoke:         # e2.yaml's smoke
+    layouts: [L-D4]
+    chunk_tokens: [512]
+    interval_iterations: [32]
+    arms: [aligned, staggered]
+    batching: [mixed]
+    repeats: 1
+    pacing: {measured_iterations: 256, min_measured_rounds: 4}
+
+pacing:                  # e2.yaml's
+  settle_iterations: 16
+  warmup_rounds: 2
+  measured_iterations: 1024
+  min_measured_rounds: 16
+  skip_saturated: true
+  send_lead_s: 0.4
+  min_send_lead_iterations: 6
+  max_late_fraction: 0.02
+  tail_iterations: 16
+  traced_repeats: [0]
+  max_traced_iterations: 132
+  server_warmup_rounds: 4
+  step_log_poll_s: 0.002
+  engine_wait_timeout_s: 600
+  run_attempts: 2
+
+engine:
+  server_flags:
+    max_running_requests: 128    # global, 128 / d per replica. SGLang lowers the cap to a fifth of its state pool's slots
+                                 # and the readback fails on a lowered cap: 12 GB of states per GPU in both layouts (160
+                                 # slots of 75 MB at L-D4, 320 of 38 MB at L-D2). A run needs 5 x (64 / d + 2)
+    json_model_override_args: '{"language_model_only": true}'   # text only (e2_qwen35.yaml)
+  mem_fraction_static: null
+  mem_fraction_static_by_engine:   # per GPU (estimates): SGLang would reserve ~29 of the 80 GB, which leaves its state
+    L-D4-mixed-c4096: 0.74         # pool ~120 slots; at 0.74 it reserves ~21 and the pool has ~170
+  require_tuned_moe: false         # its tuned config: native/04_tune_moe.sh Qwen/Qwen3.5-122B-A10B (E=32, N=1024)
+
+estimates:               # guesses for this model, not measured
+  iteration_s: 0.06
+  engine_start_s: 480
+  run_overhead_s: 20

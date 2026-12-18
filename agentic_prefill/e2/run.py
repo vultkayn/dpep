@@ -172,8 +172,8 @@ def model_layer_types(model_path: str) -> set[str]:
 
 
 def check_full_attention_model(model_path: str) -> None:
-    """Fail on a model with other layers than full attention, for the experiments prepared for those alone (E1b, E3,
-    E4, the z-grid): E1 and E2 take hybrid models (check_mock_prefix_model)."""
+    """Fail on a model with other layers than full attention, for the experiments prepared for those alone (E1b, E4,
+    the z-grid): E1, E2 and E3 take hybrid models (check_mock_prefix_model)."""
     others = model_layer_types(model_path) - {"full_attention"}
     assert not others, (model_path, "has layers this experiment is not prepared for", sorted(others))
 
@@ -188,7 +188,7 @@ def check_mock_prefix_model(model_path: str) -> None:
     if "linear_attention" in layer_types:
         from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
         assert hasattr(MambaComponent, "_try_alloc_mamba_slot"), (
-            model_path, "is a hybrid model: run it on native/native.yaml's SGLang (native/e1_run.sh, native/e2_run.sh)")
+            model_path, "is a hybrid model: run it on native/native.yaml's SGLang (native/e1_run.sh, e2_run.sh, e3_run.sh)")
 
 
 SGLANG = Launcher(start_sglang, readback_sglang, check_mock_prefix_model)

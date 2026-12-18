@@ -1,0 +1,79 @@
+# E1 (e1.yaml) on the large model, Qwen3.5-122B-A10B (user, 2026-12-18, in place of the protocol's MiniMax-M2.5): a
+# hybrid model as Qwen3.5-35B-A3B (e1_qwen35.yaml), 36 of its 48 layers linear attention, 12 full attention, 256 experts.
+# BF16: 250 GB, ~34 GB per GPU at L-D4. One replica of L-D4 is active, as S-D4 for the small models (the protocol's L-1
+# is one engine over 8 GPUs); the grid is the protocol's for the large model (P, K and c of its E1 table, L-1), with
+# B = 8: 4 decodes per GPU, what its B = 32 is on L-1. Its K_d = 48K is left out. The pacing and analysis are e1.yaml's.
+#     bash agentic_prefill/native/e1_run.sh qwen122_smoke --config agentic_prefill/e1/e1_qwen122.yaml
+#     bash agentic_prefill/native/e1_summarize.sh qwen122_smoke
+# Natively only, as e1_qwen35.yaml.
+
+model_path: Qwen/Qwen3.5-122B-A10B
+
+layouts:
+  L-D4: {attn_dp_size: 4, tp_size: 8, ep_size: 8}    # (4, 2, 8): 32 of the 256 experts per GPU
+
+active_rank: 0
+
+campaigns:
+  qwen122_smoke:         # e1.yaml's smoke
+    layouts: [L-D4]
+    batching: [mixed]
+    chunk_tokens: [512]
+    decodes: [8]
+    decode_context_tokens: [16384]
+    new_tokens: [2000]
+    cached_tokens: [0, 49152]
+    phantom_cached_tokens: [49152]
+    injections_per_run: 2
+    pacing: {phantoms_per_run: 1}
+  qwen122_graphs:        # the grid, chunk forwards on prefill graphs of their own size (e1.yaml's small_graphs)
+    layouts: [L-D4]
+    batching: [mixed, separate]
+    chunk_tokens: [64, 256, 512, 2048, 4096]
+    decodes: [8]
+    decode_context_tokens: [16384]
+    new_tokens: [1000, 4000]
+    cached_tokens: [0, 16384, 32768, 65536]
+    phantom_cached_tokens: [16384, 32768, 65536]
+    injections_per_run: 3
+    prefill_graph: chunks
+
+pacing:                  # e1.yaml's
+  settle_iterations: 16
+  baseline_iterations: 32
+  gap_iterations: 24
+  tail_iterations: 16
+  phantom_settle_iterations: 4
+  phantom_iterations: 64
+  phantoms_per_run: 2
+  server_warmup_injections: 2
+  send_lead_s: 0.4
+  min_send_lead_iterations: 6
+  step_log_poll_s: 0.002
+  engine_wait_timeout_s: 600
+  run_attempts: 2
+
+engine:
+  server_flags:
+    max_running_requests: 128    # global, 32 per replica. SGLang lowers the cap to a fifth of its state pool's slots and
+                                 # the readback fails on a lowered cap: 160 slots of 75 MB (attention TP 2), 12 GB per
+                                 # GPU. A run needs at most 5 per decode and event, 45 here
+    json_model_override_args: '{"language_model_only": true}'   # text only (e1_qwen35.yaml)
+  mem_fraction_static: null
+  mem_fraction_static_by_engine:   # per GPU at c = 4096 (estimates): SGLang would reserve ~29 of the 80 GB, which leaves
+                                   # its state pool ~120 slots; at 0.74 it reserves ~21 and the pool has ~170
+    L-D4-mixed-c4096-B8: 0.74
+    L-D4-separate-c4096: 0.74
+  require_tuned_moe: false       # its tuned config: native/04_tune_moe.sh Qwen/Qwen3.5-122B-A10B (E=32, N=1024)
+
+estimates:               # guesses for this model, not measured
+  iteration_s: 0.035
+  prefill_token_s: 0.0002
+  engine_start_s: 480
+  run_overhead_s: 20
+
+analysis:                # e1.yaml's
+  epsilons: [0.1, 0.25, 0.5]
+  gap_target_factor: 5
+  ttft_slo_base_s: 1.0
+  ttft_slo_per_token_ms: 0.5

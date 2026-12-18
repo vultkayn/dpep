@@ -99,7 +99,12 @@ class Plan:
 
     @property
     def from_pilot(self) -> bool:
-        return self.loads.get("from") == "pilot"
+        return self.pilot_campaign is not None
+
+    @property
+    def pilot_campaign(self) -> str | None:
+        """The pilot its loads come from: its results directory's name (e3.yaml's is pilot, another model's its own)."""
+        return self.loads.get("from")
 
 
 def read_config(path: Path = DEFAULT_CONFIG) -> dict:
@@ -121,7 +126,9 @@ def campaign_config(config: dict, campaign: str) -> dict:
     assert set(overrides) == set(GRID_KEYS), (campaign, sorted(overrides), "expected", sorted(GRID_KEYS))
     loads = overrides["loads"]
     assert sum(key in loads for key in ("rates", "knee_factors", "search")) == 1, (campaign, loads)
-    assert "knee_factors" not in loads or loads.get("from") == "pilot", (campaign, loads)
+    if "knee_factors" in loads:
+        pilot = config["campaigns"].get(loads.get("from"))
+        assert pilot is not None and "search" in pilot["loads"], (campaign, loads, "from: not a pilot of this file")
     assert "highest_knee_factors" not in loads or "knee_factors" in loads, (campaign, loads)
     assert resolved["pacing"]["warmup_mode"] in ("reference", "closed"), resolved["pacing"]["warmup_mode"]
     resolved["grid"] = overrides

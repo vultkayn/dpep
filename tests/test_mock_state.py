@@ -194,6 +194,28 @@ class MockStateTest(unittest.TestCase):
         self.assertEqual([record["rid"] for record in self.records], ["injection-0"])
         self.assert_nothing_leaked()
 
+    def test_sessions_that_share_a_system_prompt(self):
+        # E3's: two first turns whose mock prefixes share their first tokens, then a second turn of each, sent without a
+        # mock prefix, which resumes from the last state its first turn saved, not from the shared part.
+        self.build(kv_tokens=512)
+        contexts = [CONTEXT[:16] + list(range(base, base + 18)) for base in (3000, 4000)]
+        firsts = [self.request(f"first-{index}", list(range(10)), context) for index, context in enumerate(contexts)]
+        self.assertEqual(self.walk(*firsts), firsts)
+        for req in firsts:
+            self.state_of(len(CONTEXT), req)
+            self.assertIsNone(req.mamba_branching_seqlen)
+        for req in firsts:
+            self.finish(req)
+        saved = len(CONTEXT) + 10 // KERNEL_CHUNK * KERNEL_CHUNK
+        for index, context in enumerate(contexts):
+            req = self.request(f"second-{index}", list(range(70, 80)), [*context, *range(10)])
+            req.kv_hints = None
+            self.assertEqual(self.walk(req), [req])
+            self.state_of(saved, req)
+            self.finish(req)
+        self.assertEqual([record["outcome"] for record in self.records], ["instantiated"] * 2)
+        self.assert_nothing_leaked()
+
     def test_a_state_evicted_alone_is_given_again(self):
         # The tree still holds the prefix's KV, which is no hit without its state: the second instantiation gives it
         # a state back, and the KV slots it brought go back to the pool.

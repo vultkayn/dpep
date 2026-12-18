@@ -84,7 +84,7 @@ class OvernightTest(unittest.TestCase):
         scripts = self.root / "native"
         scripts.mkdir()
         self.script = scripts / "overnight.sh"
-        for name in ("overnight.sh", "env.sh"):
+        for name in ("overnight.sh", "env.sh", "sequence.sh"):
             shutil.copy(NATIVE / name, scripts / name)
         stand_in = self.root / "stand_in.py"
         stand_in.write_text(STAND_IN)

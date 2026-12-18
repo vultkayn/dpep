@@ -1,0 +1,203 @@
+# E3 (e3.yaml) on the large model, Qwen3.5-122B-A10B (user, 2026-12-18, in place of the protocol's MiniMax-M2.5), a
+# hybrid model as Qwen3.5-35B-A3B (e3_qwen35.yaml), on the protocol's large layouts: L-D4 (qwen122_*), then L-D2
+# (qwen122_d2_*), each with its own pilot, whose knees set its loads. Run as e3_qwen35.yaml's campaigns.
+# What the model changes, all else being e3.yaml's (tests/test_agentic_hybrid.py checks it):
+# - no sarathi-tcp-slo: its SGLang port refuses a model with recurrent states;
+# - workload.hit_slack_tokens: a turn resumes from the last recurrent state saved in the previous one, at a multiple of
+#   256 tokens of its output (--mamba-track-interval), or at the last whole block of 64 of its prompt if the output
+#   reached none: up to ~320 tokens before the end, computed again. A hit that short counts as the whole context;
+# - w, the context at which a new token's attention costs as much as its per-token work (work_aware's token_weight, the
+#   cost gate's, I_work's): 48,000, an ESTIMATE, not measured: Qwen3-Coder's 5,235 (the z-grid) times 4.54 for the
+#   per-token work (the attention layers' projections, in multiplications) over 0.5 for the attention over the context
+#   (full-attention layers x query width: 12 x 8,192 against 48 x 4,096). A z-grid on this model would measure it;
+# - SGLang chooses the prefill graphs, as for Qwen3-Coder. On a hybrid model a replica that only decodes while another
+#   runs a chunk refuses them, so a chunk forward is eager unless every replica has a chunk: aligning the prefills gains
+#   that too here (README, "E1 and E2 on a hybrid model").
+
+model_path: Qwen/Qwen3.5-122B-A10B
+
+layouts:   # (d, t, e): e3.yaml's, PROTOCOL.md Deployments
+  L-D4: {attn_dp_size: 4, tp_size: 8, ep_size: 8}
+  L-D2: {attn_dp_size: 2, tp_size: 8, ep_size: 8}
+
+alignments:   # e3.yaml's, at the same settings, with this model's w
+  none:
+    flags: {}
+    setting_flags: {}
+  sglang:
+    flags: {enable_prefill_delayer: true}
+    setting_flags: {max_delay_passes: prefill_delayer_max_delay_passes}
+    label: {max_delay_passes: p}
+  atom:
+    flags: {enable_atom_prefill_delayer: true, atom_prefill_delayer_decode_interval: 4, atom_prefill_delayer_max_queue_ms: 5000,
+      atom_prefill_delayer_cost_gate: 'on', atom_prefill_delayer_balance_token_weight: 48000, atom_prefill_delayer_disable_cost_balance: true}
+    setting_flags: {target_fill: atom_prefill_delayer_target_fill, ttft_max_ticks: atom_prefill_delayer_ttft_max_ticks}
+    label: {target_fill: f, ttft_max_ticks: t}
+  work_aware:
+    flags: {enable_atom_prefill_delayer: true, atom_prefill_delayer_decode_interval: 4, atom_prefill_delayer_max_queue_ms: 5000,
+      atom_prefill_delayer_cost_gate: 'on'}
+    setting_flags: {target_fill: atom_prefill_delayer_target_fill, ttft_max_ticks: atom_prefill_delayer_ttft_max_ticks,
+      token_weight: atom_prefill_delayer_balance_token_weight}
+    label: {target_fill: f, ttft_max_ticks: t, token_weight: w}
+
+workload:   # e3.yaml's, and hit_slack_tokens (above)
+  sessions_file: agentic_prefill/e3/workload/tracelab_v0.0.2.json.gz
+  sessions_sha256: 7d2478a98d8c569d117bdac17d422cea1a530682e591bff1d6fe839062c24c0b
+  sources: [claude, codex]
+  warm_prefix_tokens: 32768
+  max_new_tokens: 4000
+  max_cached_tokens: 100000
+  max_output_tokens: 4096
+  max_idle_s: 300
+  routing: round_robin
+  hit_slack_tokens: 320
+
+campaigns:
+  qwen122_smoke:
+    layouts: [L-D4]
+    batching: [separate, mixed]
+    alignments:
+      none:
+      - {}
+      atom:
+      - {target_fill: 0.9, ttft_max_ticks: 200}
+      work_aware:
+      - {target_fill: 0.9, ttft_max_ticks: 200, token_weight: 48000}
+    arms: [mixed-none, separate-atom, separate-work_aware]
+    chunk_tokens: [512]
+    seeds: [0]
+    loads:
+      rates: [0.2]
+    pacing: {warmup_s: 30, measured_s: 60, drain_s: 60, engine_warmup_s: 20, warmup_mode: reference}
+    checks: {min_hit_share: 0.9}
+  qwen122_pilot:
+    layouts: [L-D4]
+    batching: [separate]
+    alignments:
+      none:
+      - {}
+    chunk_tokens: [512, 4096]
+    seeds: [0]
+    loads:
+      search: {criterion: overload, start: 0.14, factor: 1.4, min_rate: 0.02, max_rate: 2.0, bisection_steps: 1}
+    pacing: {warmup_mode: closed}
+  qwen122_small:
+    layouts: [L-D4]
+    batching: [separate, mixed]
+    alignments:
+      none:
+      - {}
+      sglang:
+      - {max_delay_passes: 30}
+      atom:
+      - {target_fill: 0.9, ttft_max_ticks: 200}
+      work_aware:
+      - {target_fill: 0.9, ttft_max_ticks: 200, token_weight: 48000}
+    chunk_tokens: [512]
+    seeds: [0]
+    loads:
+      knee_factors: [0.6, 0.8, 1.0, 1.2]
+      from: qwen122_pilot
+  qwen122_load_sweep:
+    layouts: [L-D4]
+    batching: [separate, mixed]
+    alignments:
+      none:
+      - {}
+      sglang:
+      - {max_delay_passes: 30}
+      atom:
+      - {target_fill: 0.9, ttft_max_ticks: 200}
+      work_aware:
+      - {target_fill: 0.9, ttft_max_ticks: 200, token_weight: 48000}
+    arms: [separate-none, mixed-none, separate-sglang, separate-atom, separate-work_aware]
+    chunk_tokens: [512, 4096]
+    seeds: [0]
+    loads:
+      knee_factors: [0.67, 0.92]
+      highest_knee_factors: [1.3]
+      from: qwen122_pilot
+  qwen122_d2_pilot:
+    layouts: [L-D2]
+    batching: [separate]
+    alignments:
+      none:
+      - {}
+    chunk_tokens: [512, 4096]
+    seeds: [0]
+    loads:
+      search: {criterion: overload, start: 0.14, factor: 1.4, min_rate: 0.02, max_rate: 2.0, bisection_steps: 1}
+    pacing: {warmup_mode: closed}
+  qwen122_d2_small:
+    layouts: [L-D2]
+    batching: [separate, mixed]
+    alignments:
+      none:
+      - {}
+      sglang:
+      - {max_delay_passes: 30}
+      atom:
+      - {target_fill: 0.9, ttft_max_ticks: 200}
+      work_aware:
+      - {target_fill: 0.9, ttft_max_ticks: 200, token_weight: 48000}
+    chunk_tokens: [512]
+    seeds: [0]
+    loads:
+      knee_factors: [0.6, 0.8, 1.0, 1.2]
+      from: qwen122_d2_pilot
+  qwen122_d2_load_sweep:
+    layouts: [L-D2]
+    batching: [separate, mixed]
+    alignments:
+      none:
+      - {}
+      sglang:
+      - {max_delay_passes: 30}
+      atom:
+      - {target_fill: 0.9, ttft_max_ticks: 200}
+      work_aware:
+      - {target_fill: 0.9, ttft_max_ticks: 200, token_weight: 48000}
+    arms: [separate-none, mixed-none, separate-sglang, separate-atom, separate-work_aware]
+    chunk_tokens: [512, 4096]
+    seeds: [0]
+    loads:
+      knee_factors: [0.67, 0.92]
+      highest_knee_factors: [1.3]
+      from: qwen122_d2_pilot
+
+pacing: {warmup_s: 600, measured_s: 600, drain_s: 180, warmup_mode: reference, reference_ttft_s: 0.5, reference_tpot_s: 0.04,   # e3.yaml's
+  engine_warmup_s: 60, probe_output_tokens: 256, probe_context_tokens: 32768, probe_skip_tokens: 16, start_lead_s: 1.0,
+  poll_s: 0.5, engine_wait_timeout_s: 600, run_attempts: 2}
+
+engine:
+  server_flags:
+    max_running_requests: 128    # global, 32 per replica at L-D4: SGLang lowers the cap to a fifth of its state pool's slots
+                                 # and the readback fails on a lowered cap. A request takes up to 5 slots of 75 MB
+                                 # (attention TP 2; 38 at L-D2). ~20-30 contexts fill the KV pool anyway
+    json_model_override_args: '{"language_model_only": true}'   # text only (e1_qwen35.yaml)
+  mem_fraction_static: null
+  mem_fraction_static_by_engine:   # c = 4096 at L-D4 (estimates): SGLang would reserve ~29 of the 80 GB per GPU, which
+                                   # leaves its state pool ~120 slots for the cap's 160; at 0.74 it reserves ~21
+    L-D4-separate-none-c4096: 0.74
+    L-D4-separate-sglang-p30-c4096: 0.74
+    L-D4-separate-atom-f0.9-t200-c4096: 0.74
+    L-D4-separate-workaware-f0.9-t200-w48000-c4096: 0.74
+    L-D4-mixed-none-c4096: 0.74
+  require_tuned_moe: false
+  min_kv_tokens_per_replica: 220000
+
+analysis:   # e3.yaml's, with this model's w and the E1 campaign whose fits give f
+  overload: {pile_up: 0.25, backlog: 10, sample_s: 10}
+  targets:
+  - {name: strict, ttft_base_s: 1.0, ttft_per_token_ms: 0.5, gap_factor: 5}
+  - {name: relaxed, ttft_base_s: 2.0, ttft_per_token_ms: 1.0, gap_factor: 10}
+  - {name: loose, ttft_base_s: 5.0, ttft_per_token_ms: 2.0, gap_factor: 25}
+  attainment: 0.95
+  reference_arm: separate-none
+  bootstrap_resamples: 1000
+  bootstrap_seed: 0
+  prefill_chunk_tokens: 512
+  work_weight_tokens: 48000
+  e1_campaign: qwen122_graphs
+
+estimates: {engine_start_s: 480, run_overhead_s: 60, knee_rate: 0.4}   # guesses for this model

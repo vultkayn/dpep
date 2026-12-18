@@ -439,7 +439,23 @@ What differs from Qwen3-Coder besides the attention (from SGLang's source, not m
   SGLang refuses `--language-model-only` for this model. Each rank then warns of the checkpoint's 333 `visual.*`
   tensors, "not found in params_dict", while it loads: expected.
 
-E1b, E3, E4 and the z-grid still refuse hybrid models: they have not been prepared for them.
+E1b, E4 and the z-grid still refuse hybrid models: they have not been prepared for them. E3 takes them ("E3 on the
+hybrid models").
+
+### Qwen3.5-122B-A10B, the large model
+
+In place of the protocol's MiniMax-M2.5 (user, 2026-12-18), on its large layouts L-D4 and L-D2 and its large-model grids;
+no S-D8. Same architecture as the 35B, larger: 36 linear attention layers of 48, 250 GB of weights, ~34 GB per GPU on L-D4.
+Nothing of it has run on the node yet: the smoke campaigns first.
+
+| Campaign | What | Size (estimates) |
+|---|---|---|
+| E1 `qwen122_smoke`, `qwen122_graphs` (`e1/e1_qwen122.yaml`) | L-D4, c in {64, 256, 512, 2048, 4096}, P in {1000, 4000}, K in {0, 16K, 32K, 64K}, B = 8, with prefill graphs | 10 engines, 83 runs, ~2 h |
+| E2 `qwen122_smoke`, `qwen122_full_eager` (`e2/e2_qwen122.yaml`) | L-D2 and L-D4, M in {8, 32, 128}, c in {64, 512, 4096}, prefills eager | 6 engines, 84 runs, ~3.7 h |
+
+At most 128 requests run at once (256 for the other models), because a request needs state slots (75 MB each at attention
+TP 2, 38 at TP 4) and the weights leave less room. On L-D4 at c = 4,096, SGLang's own memory reserve would leave too few:
+those engines set `--mem-fraction-static 0.74`.
 
 ## E1b: propagation to the other replicas
 
@@ -631,8 +647,8 @@ meeting the strict target crosses 0.95, per GPU.
 | `pilot` | separate-none at c = 512 and 4096, the highest and the lowest capacity of `load_sweep`'s engines in the simulator: λ × 1.4 from 0.14/s until one λ is held and the next one is not, then a bisection. Writes `pilot.json`: both knees (the highest λ held), T_dec, the reference TTFT and TPOT | 2 engines, ~3 h |
 | `smoke_work_aware` | smoke's short runs on separate- and mixed-workaware, after `native/p2_check.sh`, before `small` | 2 engines, ~15 min |
 | `small` | 8 arms (2 batchings × none, sglang-p30, atom-f0.9-t200, workaware-f0.9-t200-w5235), c = 512, λ = 0.6, 0.8, 1.0, 1.2 × the lowest knee, seed 0; S_gap from the pilot's T_dec | 8 engines, 32 runs, ~12 h |
-| `load_sweep` | separate-none, mixed-none, separate-sglang-p30, separate-atom-f0.9-t200, separate-workaware-f0.9-t200-w5235 × c ∈ {512, 4096}, each at 0.67 and 0.92 × the lowest knee and 1.3 × the highest (every engine overloaded), seed 0. Work-aware was added on 2026-12-18: beside results without it, only its 2 engines run (below) | 10 engines, 30 runs, ~11.5 h |
-| `sweep` | later: c ∈ {64, 512, 4096} × (separate-none, mixed-none, and under separate batching the delayers' sweeps: SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 6/30/200, fill 0.9 only at c = 64; work-aware fill 0.9 × ticks 6/30/200) at the lowest knee; needs `pilot`, not `small`. Run on 2026-12-16 at the old pilot's 0.026/s, near idle (at c = 512, 98% of the forwards without a prefill): it does not tell the policies apart | 45 engines, ~20 h |
+| `load_sweep` | separate-none, mixed-none, separate-sglang-p30, separate-atom-f0.9-t200, separate-workaware-f0.9-t200-w5235 × c ∈ {512, 4096}, and sarathi-tcp-slo at c = 4096 with TTFT objectives of 5 s and 2 s, each at 0.67 and 0.92 × the lowest knee and 1.3 × the highest (every engine overloaded), seed 0. Work-aware and sarathi-tcp-slo were added on 2026-12-18: beside results without them, only their 4 engines run (below), ~4.6 h | 12 engines, 36 runs, ~14 h |
+| `sweep` | later: c ∈ {64, 512, 4096} × (separate-none, mixed-none, and under separate batching the delayers' sweeps: SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 6/30/200, fill 0.9 only at c = 64; work-aware fill 0.9 × ticks 6/30/200), and sarathi-tcp-slo at c = 4096, at the lowest knee; needs `pilot`, not `small`. Run on 2026-12-16 at the old pilot's 0.026/s, near idle (at c = 512, 98% of the forwards without a prefill): it does not tell the policies apart | 47 engines, ~21 h |
 | `smoke_tcp_slo` | `tcp_slo`'s engine with the 5 s objective, one short run (λ 0.4, 60 s + 60 s), after `native/tcpslo_check.sh`: the policy beside the mock prefixes, and its cost model's pass times against the node's. Past 10% (median), correct the model before `tcp_slo` (below). Needs no pilot | 1 engine, ~10 min |
 | `tcp_slo` | sarathi-tcp-slo at `load_sweep`'s second load (0.92 × the lowest knee), c = 4,096, TTFT objectives of 5 s and 2 s, beside its references on the same build: mixed-none at c = 4,096 (the paired comparisons') and 512, separate-atom-f0.9-t200 at 4,096. Needs the pilot of 2026-12-17 or later. `load_sweep`'s other loads can be added to its `loads`: the same command then runs only those, ~4 h | 5 engines, 5 runs, ~2.2 h |
 
@@ -643,7 +659,7 @@ meeting the strict target crosses 0.95, per GPU.
 | `bash agentic_prefill/native/e3_run.sh smoke` | **first**, after E1: two engines, every step of the driver, detached (`--foreground` keeps it) |
 | `bash agentic_prefill/native/e3_summarize.sh smoke` | its summary |
 | `bash agentic_prefill/native/e3_run.sh pilot load_sweep` | the pilot, then the sweep at its knees, one detached driver; the same command resumes (finished runs and pilot steps are skipped) |
-| `bash agentic_prefill/native/e3_run.sh load_sweep --accept-other-build` | the work-aware arm beside a `load_sweep` measured on 83c3d06119 (the night of 2026-12-17): the finished runs are kept, its 6 left run, ~2.3 h. The flag is needed because the builds differ (`native/native.yaml` tells how: the other arms run alike). Not `overnight.sh run`, which sets another build's results aside and runs the whole campaign again |
+| `bash agentic_prefill/native/e3_run.sh load_sweep --accept-other-build` | the work-aware arm beside a `load_sweep` measured on 83c3d06119 (the night of 2026-12-17): the finished runs are kept; work-aware's 6 and sarathi-tcp-slo's 6 run, ~4.6 h. `weekend.sh` does it after the checks of both policies. The flag is needed because the builds differ (`native/native.yaml` tells how: the other arms run alike). Not `overnight.sh run`, which sets another build's results aside and runs the whole campaign again |
 | `bash agentic_prefill/native/e3_run.sh smoke_tcp_slo`, then `tcp_slo` | sarathi-tcp-slo. `tcp_slo` takes its load from the `pilot.json` there is, the overnight sequence's, though an earlier build measured it |
 | `tail -f $IV_DATA/native/results/e3/driver-*.log` | progress: per run, its measured turns, active sessions, pile-up, held or OVERLOADED, TTFT p90, TBT p99, hit share |
 | `bash agentic_prefill/native/e3_stop.sh` | stops the driver and its server; the run in progress is rerun on resume |
@@ -714,6 +730,49 @@ views"), from the turn log alone, so they need no new run. A trajectory is a ses
   thought of a trajectory, the planned tool time for the others.
 - The simulator's tables are on other sessions (no cap on new tokens, up to 196K of context): compare the two only
   after simulating E3's workload.
+
+### E3 on the hybrid models
+
+`e3/e3_qwen35.yaml` (S-D4) and `e3/e3_qwen122.yaml` (L-D4, then L-D2) repeat `pilot`, `small` and `load_sweep`, after a
+smoke campaign, under the names `qwen35_*`, `qwen122_*` and `qwen122_d2_*`. Each model and layout has its own pilot, whose
+knees set its loads:
+`bash agentic_prefill/native/e3_run.sh qwen35_smoke --config agentic_prefill/e3/e3_qwen35.yaml`. What differs from `e3.yaml`:
+
+- **No sarathi-tcp-slo**: its SGLang port refuses a model with recurrent states (and user, 2026-12-18).
+- **Hits**: a turn resumes from the last recurrent state saved in the turn before, up to ~320 tokens before its end, so a hit
+  that short counts as the whole context (`workload.hit_slack_tokens`).
+- **w is an estimate, not a measurement**: 35,000 (35B) and 48,000 (122B), Qwen3-Coder's 5,235 scaled by the models'
+  dimensions (the configs have the sums). The cost balancing and the cost gate depend on it: a z-grid on each model would
+  measure it.
+- **Prefill graphs**: SGLang chooses, as for Qwen3-Coder. A chunk's pass is eager unless every replica has a chunk, so
+  aligning the prefills gains that too on these models.
+
+### The weekend
+
+`native/weekend.sh` runs all of it in one detached sequence (user, 2026-12-18); `agentic_prefill/weekend.py` holds the grids
+and plans them. The hours are the planners' estimates, with `load_sweep`'s 24 runs of 2026-12-17 and both pilots done:
+
+| Grid | What | Estimate |
+|---|---|---|
+| `full` | the checks and smokes; `load_sweep`, `sweep`; E4 `repeat`; on the 35B E2 and E3's pilot, `small`, `load_sweep`; on the 122B E1, E2 and E3's three on L-D4, then on L-D2 | ~127 h |
+| `cut` | the same without `small` (whose separate arms at c = 512 `load_sweep` has, at other loads) and L-D2's E3, and `sweep` at c = 512 only (plus sarathi-tcp-slo and its references at 4,096), last | ~64 h |
+| `cut-first` | `cut`, then what `full` adds to it | ~127 h |
+
+```bash
+git fetch && git checkout weekend-60h && git pull             # this repository
+git -C ~/sglang-atom-prefill-delayer fetch && git -C ~/sglang-atom-prefill-delayer checkout 768019c107
+bash agentic_prefill/native/weekend.sh plan --grid cut-first  # the steps and their hours; runs nothing
+bash agentic_prefill/native/weekend.sh run --grid cut-first   # checks, then detaches; --hours 60 to stop by itself
+bash agentic_prefill/native/weekend.sh stop                   # the same run command resumes
+```
+
+Before it, download the 122B (250 GB), which can go on beside the first steps:
+`bash agentic_prefill/native/03_download_model.sh <hf endpoint> Qwen/Qwen3.5-122B-A10B`.
+
+A policy whose check fails is left out, a model whose smoke fails is skipped, and the rest runs: `report.txt` in
+`$IV_DATA/native/results/weekend/<time>/` says so on its `!!` lines. Read it once the checks and smokes are over, ~3.5 h after
+the start. If sarathi-tcp-slo's cost model is more than 10% off, the sequence corrects it itself
+(`results/e3/tcp_slo_costs_refit.json`). `report.txt` ends with the files to send back and their sizes.
 
 ### sarathi-tcp-slo in E3
 
@@ -844,7 +903,7 @@ What to settle first:
 - ATOM's adaptive policy (phase 3): the protocol sweeps `interval` and `adaptive`.
 - Three seeds per load.
 - The S-IND control.
-- The large models.
+- A measured w for the hybrid models.
 - I(t) from compute times (kernel traces); the summary gives the work and token imbalance.
 - Cache-residency variants: host-memory cache ("Future extension" above), a cap on concurrent sessions. At the knee, the
   sessions' contexts may pass a replica's KV pool. The hit share and KV peak show whether eviction sets the knee.
@@ -853,6 +912,7 @@ Tests: `tests/test_agentic_e3.py`. It runs the driver against `tests/fake_engine
 turn's prompt the previous prompt and output, found cached, pinned; the same warm-up in both arms; resume; pilot.json
 → a campaign from the pilot; a failed hit check retried), plus the plans, the workload, the load criterion, the search,
 the bootstrap and, where matplotlib is, the figures.
+`tests/test_weekend.py` runs `native/weekend.sh` with stand-ins for its drivers and checks.
 `tests/test_tcp_slo_log.py` checks the analysis of sarathi-tcp-slo's plans and the refit on synthetic step logs.
 
 ## E4: prefill-pool variance

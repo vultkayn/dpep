@@ -230,6 +230,7 @@ async def replay_session(state: EngineRunState, replay: Replay, clock: RunClock,
                   "context_tokens": replay.context_tokens, "output_tokens": turn.output_tokens, "idle_s": turn.idle_s,
                   "raw_new_tokens": turn.raw_new_tokens, "ref_issue_s": replay.reference_s[index], "phase": phase,
                   "issue_us": None, "token_us": [], "end_us": None, "status": "cancelled", "finish_reason": None,
+                  "hit_slack_tokens": state.config["workload"].get("hit_slack_tokens", metrics.PAGE_SLACK_TOKENS),
                   "cached_hit": None, "prompt_tokens": None, "dp_rank": None, "retractions": None,
                   "queue_time_s": None}
         replay.records.append(record)
@@ -423,7 +424,7 @@ def readback_sglang(handle: e2_run.EngineHandle, engine_config: dict, platform_c
     return report
 
 
-SGLANG = e2_run.Launcher(e2_run.start_sglang, readback_sglang, e2_run.check_full_attention_model)
+SGLANG = e2_run.Launcher(e2_run.start_sglang, readback_sglang, e2_run.check_mock_prefix_model)
 
 
 # ----------------------------------------------------------------------------------------------- the campaign
@@ -601,8 +602,9 @@ def run_campaign(campaign: str, config_path: Path, results_dir: Path, launcher: 
     campaign_plan = e3_plan.plan(e3_plan.read_config(config_path), campaign)
     pilot_t_dec_s = None
     if campaign_plan.from_pilot:
-        pilot = e3_plan.read_pilot(results_dir / "pilot" / e3_plan.PILOT_FILE)
-        assert pilot is not None, f"{results_dir / 'pilot' / e3_plan.PILOT_FILE} not found: run the pilot first"
+        pilot_path = results_dir / campaign_plan.pilot_campaign / e3_plan.PILOT_FILE
+        pilot = e3_plan.read_pilot(pilot_path)
+        assert pilot is not None, f"{pilot_path} not found: run the pilot first"
         e3_plan.resolve_rates(campaign_plan, pilot)
         pilot_t_dec_s = pilot["t_dec_s"]
     else:
@@ -704,10 +706,11 @@ if __name__ == "__main__":
     if arguments.plan:
         for name in arguments.campaigns:
             campaign_plan = e3_plan.plan(e3_plan.read_config(arguments.config), name)
-            pilot_data = e3_plan.read_pilot(arguments.results_dir / "pilot" / e3_plan.PILOT_FILE)
-            if pilot_data is not None and campaign_plan.from_pilot and pilot_data.get("knee_rate") is not None:
+            pilot_data = (e3_plan.read_pilot(arguments.results_dir / campaign_plan.pilot_campaign / e3_plan.PILOT_FILE)
+                          if campaign_plan.from_pilot else None)
+            if pilot_data is not None and pilot_data.get("knee_rate") is not None:
                 e3_plan.resolve_rates(campaign_plan, pilot_data)
-            print(e3_plan.describe(campaign_plan, pilot_data if campaign_plan.from_pilot else None) + "\n")
+            print(e3_plan.describe(campaign_plan, pilot_data) + "\n")
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, e2_run.raise_on_sigterm)
     node_config = yaml.safe_load(e2_run.NODE_CONFIG.read_text())
@@ -719,7 +722,7 @@ if __name__ == "__main__":
                                accept_other_build=arguments.accept_other_build)
         if outcome["not_finished"]:
             status = 1
-            if name == "pilot":
+            if e3_plan.plan(e3_plan.read_config(arguments.config), name).is_search:
                 e2_run.log("the pilot did not finish: the campaigns after it are not run")
                 break
     raise SystemExit(status)

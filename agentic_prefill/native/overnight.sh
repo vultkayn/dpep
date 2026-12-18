@@ -18,9 +18,9 @@
 #                               before did (3153ef0dfb): its p2_check holds for them
 #     pilot                     the two knees (~3 h), unless kept
 #     small                     with --small only (~12 h)
-#     load_sweep                10 engines at 3 loads (~11.5 h)
+#     load_sweep                12 engines at 3 loads (~13.7 h); sarathi-tcp-slo's two without tcpslo_check.sh
 #     qwen35_full_eager         E2 on Qwen3.5-35B-A3B, from hybrid-qwen35's worktree (~3.5 h); not with --skip-qwen35
-# ~19 h in all, ~31 h with --small. Each campaign's summary follows it, E3's figures too. Only two failures end E3:
+# ~21 h in all, ~33 h with --small. Each campaign's summary follows it, E3's figures too. Only two failures end E3:
 # no run of smoke finished (nothing would run), no knee after two tries of the pilot (the sweep has no load); E2 on
 # Qwen3.5 needs neither and runs all the same. After any other the next step runs, and the report says
 # it: the GPUs would be idle, and every step resumes. If p2_check does not pass, load_sweep_plain runs in place of
@@ -36,6 +36,7 @@ set -uo pipefail
 NATIVE=$(cd "$(dirname "$0")" && pwd)
 SCRIPT=$NATIVE/$(basename "$0")
 source "$NATIVE/env.sh"
+source "$NATIVE/sequence.sh"
 # p2_check.sh's names of E3's atom and work_aware arms (e3.yaml's flags), per batching.
 SEPARATE_ARMS=(d4-sep-atom-i4-q5000-g5235 d4-sep-atom-i4-q5000-w5235)
 MIXED_ARMS=(d4-mixed-atom-i4-q5000-g5235 d4-mixed-atom-i4-q5000-w5235)
@@ -43,20 +44,6 @@ MIXED_ARMS=(d4-mixed-atom-i4-q5000-g5235 d4-mixed-atom-i4-q5000-w5235)
 QWEN35_E2=(qwen35_full_eager --config agentic_prefill/e2/e2_qwen35.yaml)
 QWEN35_BRANCH=hybrid-qwen35
 QWEN35_REPO=$IV_NATIVE/checkouts/$QWEN35_BRANCH
-# This user's processes, anchored on the command line's start, as p1_check.sh's.
-SEQUENCE='^bash .*overnight[.]sh _run( |$)'
-CHECK_DRIVER='^bash .*p1_check[.]sh _run( |$)'
-EXPERIMENTS='^[^ ]*python[0-9.]* -m agentic_prefill[.](e1|e1b|e2|e3|e4|zgrid)[.]run( |$)'
-E2_DRIVER='^[^ ]*python[0-9.]* -m agentic_prefill[.]e2[.]run( |$)'
-SERVERS='^[^ ]*python[0-9.]* -m sglang[.]launch_server( |$)|^sglang::'
-
-running() { pgrep -u "$USER" -f "$1" > /dev/null; }
-
-set_aside() {   # set_aside <results directory> <why>
-    local target
-    target=$1-set-aside-$(date +%Y%m%d_%H%M%S)
-    mv -- "$1" "$target" && echo "== $1: $2; now $target"
-}
 
 campaign_state() {   # campaign_state <campaign>: run, aside (its finished runs are another build's) or keep (the pilot)
     (activate_runtime; cd "$IV_REPO" && python - "$IV_RESULTS/e3/$1" "$(installed_sglang_version)" <<'PYTHON'
@@ -114,23 +101,6 @@ qwen35_checkout() {
          "$(tail -n 1 <<< "$plan")"
 }
 
-note() { echo "$*" | tee -a "$REPORT"; }
-
-# step <name> <command...>: runs it, its output also in <name>.txt, notes its outcome and time; returns its status.
-# Leaves no SGLang server behind.
-step() {
-    local name=$1 start=$SECONDS status=0
-    shift
-    echo; echo "==== $name: $(date '+%F %T')"
-    "$@" 2>&1 | tee "$RUN/$name.txt"
-    status=${PIPESTATUS[0]}
-    note "$(date '+%F %T')  $name: $([ $status = 0 ] && echo finished || echo "FAILED (exit $status)"), $(((SECONDS - start + 59) / 60)) min"
-    for _ in $(seq 24); do running "$SERVERS" || return $status; sleep 5; done
-    note "    an SGLang server outlived $name by 2 min: stopped"
-    bash "$NATIVE/e3_stop.sh"
-    return $status
-}
-
 # plain_config <file>: e3.yaml with ATOM's delayer as p2_check's arms without the cost gate have it, and the campaigns
 # load_sweep_plain and small_plain, load_sweep's and small's engines with it.
 plain_config() {
@@ -152,12 +122,6 @@ for campaign in ("small", "load_sweep"):
 Path(sys.argv[1]).write_text(yaml.safe_dump(config, sort_keys=False))
 PYTHON
     )
-}
-
-note_counts() {   # note_counts <campaign>: its driver's count of finished runs
-    local counts
-    counts=$(grep -o "campaign $1: .*" "$RUN/$1.txt" | tail -n 1 | cut -c1-600)
-    [ -z "$counts" ] || note "    $counts"
 }
 
 campaign() {   # campaign <name> [<e3_run.sh option>...]: an E3 campaign, its count of finished runs and its summary
@@ -265,10 +229,7 @@ case $ACTION in
             echo "E2 on Qwen3.5 cannot run (above): nothing started. The night without it: --skip-qwen35" >&2
             exit 1
         fi
-        if [ -f "$IV_RESULTS/p2_check/meta.env" ] && compgen -G "$IV_RESULTS/p2_check/*/DONE" > /dev/null \
-                && ! grep -qx "SGLANG_COMMIT=$IV_SGLANG_COMMIT" "$IV_RESULTS/p2_check/meta.env"; then
-            set_aside "$IV_RESULTS/p2_check" "another SGLang build's" || exit 1
-        fi
+        set_checks_aside p2_check || exit 1
         PILOT_ASIDE=
         for name in smoke smoke_work_aware pilot small small_plain load_sweep load_sweep_plain; do
             [ -d "$IV_RESULTS/e3/$name" ] || continue
@@ -295,10 +256,7 @@ case $ACTION in
     stop)
         # The sequence first, so that it does not start the next step.
         pkill -TERM -u "$USER" -f "$SEQUENCE" && echo "the sequence is stopped" || echo "no sequence running"
-        if running "$CHECK_DRIVER"; then bash "$NATIVE/p2_check.sh" stop; fi
-        # Each driver by its own script: e3_stop.sh would kill the server under E2's, which would start another.
-        if running "$E2_DRIVER"; then bash "$NATIVE/e2_stop.sh"; fi
-        if running "$EXPERIMENTS|$SERVERS"; then bash "$NATIVE/e3_stop.sh"; fi
+        stop_step
         exit 0
         ;;
     *)
