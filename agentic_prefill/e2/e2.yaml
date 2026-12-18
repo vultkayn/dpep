@@ -7,9 +7,8 @@
 
 # The small model (user, 2026-12-07): Qwen3-Coder-30B-A3B-Instruct, in place of the protocol's
 # Qwen3-30B-A3B-Instruct-2507 and with its architecture: full grouped-query attention in all 48 layers, 128 experts,
-# 4 KV heads. The protocol's row also lists Qwen3.5-35B-A3B, for later: a hybrid model (30 of 40 layers linear
-# attention) whose recurrent state ivsg.mock_prefix does not build, so run.py refuses hybrid models until the plugin
-# does.
+# 4 KV heads. The protocol's row also lists Qwen3.5-35B-A3B, a hybrid model (30 of 40 layers linear attention):
+# e2_qwen35.yaml.
 model_path: Qwen/Qwen3-Coder-30B-A3B-Instruct
 
 layouts:                 # (d, t, e) = (attention-DP replicas, attention TP per replica, EP): PROTOCOL.md Deployments
@@ -29,7 +28,7 @@ population:              # the decode batch every replica runs (not fixed by the
   context_tokens: 16384  # K_d at the run's start (mock prefix of K_d - 1 + 1 new token); grows by one per iteration
 
 campaigns:               # python -m agentic_prefill.e2.run <campaign>; each overrides `pacing` and the grid keys
-  full:                  # the protocol's sweep: 3 layouts x 3 chunks x 3 intervals x 2 arms x 3 repeats, less the
+  full: &full            # the protocol's sweep: 3 layouts x 3 chunks x 3 intervals x 2 arms x 3 repeats, less the
     layouts: [S-D2, S-D4, S-D8]                      # saturated cells (plan.py prints the list and the time estimate)
     chunk_tokens: [64, 512, 4096]                    # c, the prefill tokens of one chunk
     interval_iterations: [8, 32, 128]                # M
@@ -38,6 +37,9 @@ campaigns:               # python -m agentic_prefill.e2.run <campaign>; each ove
                          # per-replica budget c + B_r; separate: SGLang's default prefill-only batches, budget c (E3 crosses
                          # both; add it here to run E2 under both)
     repeats: 3
+  full_eager:            # full without prefill graphs: every chunk forward eager in both arms. With them, a model with
+    <<: *full            # recurrent states replays graphs in the aligned arm only (plan.py campaign_config), so its
+    prefill_graph: none  # arms differ by more than the placement; here so that the two models compare
   smoke:                 # ~15 min (estimate): one engine, every step of the driver, both arms, one repeat, traced
     layouts: [S-D4]
     chunk_tokens: [512]

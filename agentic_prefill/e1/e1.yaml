@@ -27,7 +27,7 @@ campaigns:               # python -m agentic_prefill.e1.run <campaign>; each set
     phantom_cached_tokens: [49152]       # the phantom decode's context (the control for reading cached KV)
     injections_per_run: 2
     pacing: {phantoms_per_run: 1}
-  small:                 # the first grid (user: small first): both batchings, 3 chunk sizes, 4 contexts, 2 P
+  small: &small          # the first grid (user: small first): both batchings, 3 chunk sizes, 4 contexts, 2 P
     layouts: [S-D4]
     batching: [mixed, separate]
     chunk_tokens: [64, 512, 2048]        # c = 2048 runs P = 2000 as one chunk
@@ -37,6 +37,10 @@ campaigns:               # python -m agentic_prefill.e1.run <campaign>; each set
     cached_tokens: [0, 16384, 32768, 65536]   # K = 0 is the protocol's control for a chunk's fixed cost
     phantom_cached_tokens: [16384, 32768, 65536]
     injections_per_run: 3
+  small_graphs:          # small, its chunk forwards on prefill graphs of their own size. SGLang captures none for
+    <<: *small           # a full mixed chunk (c + B tokens, above its largest): it runs eagerly, and its CPU launch can
+    prefill_graph: chunks   # outlast its GPU work and hide it (Qwen3.5, c = 512: 110 ms eager at K = 0 and 48K; a graph
+                         # of 480 tokens 45 and 58 ms, node 2026-12-17)
 
 pacing:
   settle_iterations: 16          # decode-only forwards once the population runs, discarded

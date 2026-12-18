@@ -12,7 +12,8 @@ layouts:                 # (d, t, e) = (attention-DP replicas, attention TP per 
   S-D4: {attn_dp_size: 4, tp_size: 8, ep_size: 8}    # (4, 2, 8)
   S-D8: {attn_dp_size: 8, tp_size: 8, ep_size: 8}    # (8, 1, 8)
 
-active_rank: 0           # the replica that receives the prefills; every replica decodes
+active_rank: 0           # the replica that receives the prefills (with m aligned prefills, this one and the m - 1 after
+                         # it); every replica decodes
 
 population:              # on every replica, E2's and the z-grid's: the same load per GPU at every d (H2's condition)
   decodes_per_gpu: 8     # B_r = 8 x t decodes per replica: 32, 16, 8 at d = 2, 4, 8
@@ -34,6 +35,23 @@ campaigns:               # python -m agentic_prefill.e1b.run <campaign>; each se
     cached_tokens: [0, 32768, 65536]     # K = 0: the chunk's fixed cost (lost CUDA graphs, padding) without attention
                                          # over a cached context
     injections_per_run: 3                # 2 untraced (the step log's statistics), the last traced (the barrier split)
+  moe_smoke:             # ~10 min: `moe`'s readback, the router found in the traces, m = 1 and 4 on S-D4
+    layouts: [S-D4]
+    batching: [mixed]
+    chunk_tokens: [512]
+    new_tokens: [4096]
+    cached_tokens: [32768]
+    aligned_prefills: [1, 4]
+    injections_per_run: 2
+  moe:                   # the MoE phase (router, experts) and the pre-barrier latency against c and the number m of
+                         # replicas that prefill on the same forward (README "The MoE phase")
+    layouts: [S-D4, S-D8]                # S-D2 adds m = 1, 2 only: 6 more engine starts
+    batching: [mixed]
+    chunk_tokens: [64, 128, 256, 512, 1024, 2048]
+    new_tokens: [4096]                   # every c divides it: every chunk is full, n = 64 to 2 chunk forwards
+    cached_tokens: [32768]               # one K: the MoE phase sees the new rows only, never the cached context
+    aligned_prefills: [1, 2, 4, 8]       # m, up to the layout's d; a run each, on the same engine. Default [1]
+    injections_per_run: 3
 
 pacing:                  # E1's, with the trace window
   settle_iterations: 16          # decode-only forwards once the population runs, discarded

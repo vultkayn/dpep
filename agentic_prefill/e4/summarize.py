@@ -9,7 +9,9 @@ it: every turn issued in it, every request reaching the prefill pool in it, ever
 
 The test (PROTOCOL.md E4, "Falsified if"): per cluster, λ and seed, the CV of Q_P(t) in tokens, closed loop over Poisson
 control, which is the same requests in the same order (run.py). Where it is within analysis.falsified_within, H4 is
-falsified there; below it ("opposite") the closed loop's queue varies less than the control's, against H4 as well. Beside it:
+falsified there; below it ("opposite") the closed loop's queue varies less than the control's, against H4 as well. Where the
+control's offered load is 1 or more ("past capacity", metrics.py offered_load) there is no verdict: its queue piles up while
+the closed loop slows itself down, so the ratio compares an overload with a bounded queue, not two arrival processes. Beside it:
 the detrended CVs' ratio, which shows whether a drift over the window makes the difference, the ratio of the CVs in requests,
 and the closed loop over the open one, H4's other comparison. Noise is the standard deviation of that ratio between two
 controls of the closed run's requests (metrics.py control_noise): where it is not well below falsified_within, one run's
@@ -87,6 +89,7 @@ def analyse(name: str, start: dict, cluster_dir: Path, analysis: dict) -> dict:
             "work_per_s": sum(request.work_tokens for request in in_window) / run["measured_s"],
             "tokens": metrics.queue_statistics(tokens, analysis["sample_s"], analysis["autocorrelation_lags_s"]),
             "counts": metrics.queue_statistics(counts, analysis["sample_s"], analysis["autocorrelation_lags_s"]),
+            **metrics.growth(requests, tokens, *window), "load": metrics.offered_load(requests, *window),
             "stages": metrics.stage_means(requests, *window),
             "dispersion": metrics.dispersion(requests, *window, analysis["windows_s"]),
             "round_trip": metrics.round_trip(requests) if run["mode"] != "poisson" else {"n": 0},
@@ -118,7 +121,7 @@ def csv_row(result: dict) -> dict:
         statistics_of = result[unit]
         row |= {f"q_{unit}_{key}": value for key, value in statistics_of.items() if key != "autocorrelation"}
         row |= {f"q_{unit}_autocorrelation_{lag}s": value for lag, value in statistics_of["autocorrelation"].items()}
-    row["cv_ratio_noise"] = result["noise"]
+    row |= {"cv_ratio_noise": result["noise"], "q_growth": result["growth"], "offered_load": result["load"]}
     row |= {f"stage_{stage}": value for stage, value in result["stages"].items()}
     for width, value in result["dispersion"].items():
         row |= {f"D_{width}s": value["D"], f"D_rel_{width}s": value["D_rel"]}
@@ -189,29 +192,34 @@ def summarize_campaigns(campaign_dirs: list[Path]) -> str:
         if "closed" not in modes or "poisson" not in modes:
             continue
         cv = {mode: result["tokens"]["cv"] for mode, result in modes.items()}
-        ratio, says = metrics.verdict(cv["closed"], cv["poisson"], within)
+        ratio, says = metrics.verdict(cv["closed"], cv["poisson"], within, modes["poisson"]["load"])
         over_open, _ = metrics.verdict(cv["closed"], cv.get("open"), within)
         detrended, _ = metrics.verdict(modes["closed"]["tokens"]["cv_detrended"],
                                        modes["poisson"]["tokens"]["cv_detrended"], within)
         in_requests, _ = metrics.verdict(modes["closed"]["counts"]["cv"], modes["poisson"]["counts"]["cv"], within)
         verdicts[says] += 1
         rows.append([f"{engine_name} s{seed}", f"{rate:.4g}", cv["closed"], cv.get("open"), cv["poisson"], ratio,
-                     modes["closed"]["noise"], detrended,
-                     in_requests, over_open, says])
+                     modes["closed"]["noise"], detrended, in_requests, over_open,
+                     "/".join(format_number(modes[mode]["load"] if mode in modes else None) for mode in e4_plan.MODES),
+                     "/".join(format_number(modes[mode]["growth"] if mode in modes else None) for mode in e4_plan.MODES),
+                     says])
     if rows:
         lines += [f"H4: CV of Q_P(t) in tokens, closed loop / Poisson control; falsified where within {within:.0%} "
                   f"({', '.join(f'{count} {says}' for says, count in sorted(verdicts.items()))}). Noise sd: the ratio's "
-                  "between two controls (modelled); within twice it of 1 is chance",
+                  "between two controls (modelled); within twice it of 1 is chance. Past capacity (the control's load >= 1; load and "
+                  "growth: QUEUE) the control piles up while the closed loop slows down: the ratio says nothing of H4",
                   *table(["cluster", "λ", "closed", "open", "poisson", "closed/poisson", "noise sd", "detrended",
-                          "in requests", "closed/open", "H4"], rows), ""]
+                          "in requests", "closed/open", f"load {'/'.join(e4_plan.MODES)}", "growth", "H4"], rows), ""]
 
     lines += ["QUEUE: Q_P(t) in tokens, sampled every "
-              f"{analysis['sample_s'] * 1e3:g} ms; drift = second half / first half; autocorrelation at "
-              f"{', '.join(lags)} s; reqs = mean in requests",
-              *table(["run", "λ", "mean", "cv", "cv detr", "p50", "p99", "p99/p50", "empty", "drift",
+              f"{analysis['sample_s'] * 1e3:g} ms; drift = second half / first half; load = tokens that reached the "
+              "pool over those it could compute in the window; growth = Q_P at its end less at its start, over the tokens that "
+              f"reached it; autocorrelation at {', '.join(lags)} s; reqs = mean in requests",
+              *table(["run", "λ", "mean", "cv", "cv detr", "p50", "p99", "p99/p50", "empty", "drift", "load", "growth",
                       *(f"ac {lag}s" for lag in lags), "reqs", "cv reqs"],
                      [[*key(r), r["tokens"]["mean"], r["tokens"]["cv"], r["tokens"]["cv_detrended"], r["tokens"]["p50"],
                        r["tokens"]["p99"], r["tokens"]["p99_over_p50"], r["tokens"]["empty"], r["tokens"]["drift"],
+                       r["load"], r["growth"],
                        *(r["tokens"]["autocorrelation"][lag] for lag in lags), r["counts"]["mean"], r["counts"]["cv"]]
                       for r in results]), "",
               "ARRIVALS at the prefill pool: D(w) = Var N(w) / E N(w) in tokens; rel = over independent arrivals of the same "

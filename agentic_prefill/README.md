@@ -130,7 +130,7 @@ start check it against `native.yaml`; a new commit of the branch is a new pin th
 | 4 | `bash agentic_prefill/native/04_tune_moe.sh` | ~25 min (24.8 measured) | a config `E=16,N=768,device_name=NVIDIA_A100-SXM4-80GB.json` in `$IV_DATA/native/moe_configs` |
 | 5 | `bash agentic_prefill/native/05_install_mooncake.sh` | ~1 min, E4 only | ends with `its transfer engine loads` |
 
-E2 then runs as in "E2" below, through `native/`: `e2_run.sh smoke|full [--foreground]`, `e2_stop.sh`,
+E2 then runs as in "E2" below, through `native/`: `e2_run.sh smoke|full [--config <e2.yaml>] [--foreground]`, `e2_stop.sh`,
 `e2_summarize.sh <campaign> [--traces]`, `collect_results.sh e2/<campaign>`, with the results in
 `$IV_DATA/native/results/e2/<campaign>/`, beside `sglang_pip_freeze.txt`. The driver is the same `e2/run.py`, given
 the native paths (`--moe-config-dir`) and the installed build's version (`--sglang-version`), which the readback
@@ -267,9 +267,7 @@ defines each metric and its sample.
 
 - **Model**: Qwen3-Coder-30B-A3B-Instruct first, in place of the protocol's Qwen3-30B-A3B-Instruct-2507 and with
   its architecture (48 full-attention layers, 128 experts, 4 key-value heads, so the same MoE tuning shape). The
-  protocol's row also lists Qwen3.5-35B-A3B, a hybrid model
-  (30 of 40 layers linear attention) whose recurrent state the mock prefixes do not build. The driver refuses hybrid
-  models until that is solved.
+  protocol's row also lists Qwen3.5-35B-A3B, a hybrid model: "E1 and E2 on a hybrid model" below.
 - **Population**: 8 decodes per GPU at 16K tokens, the same load per GPU at every d (H2's condition). E2 does not
   fix B or K_d.
 - **Batching**: mixed only. `batching: [mixed, separate]` adds SGLang's default prefill-only batches (E3 crosses
@@ -352,8 +350,13 @@ Type back the whole `summary.txt` (`$IV_DATA/native/results/e1/<campaign>/`; the
   H3's α is this fit's γ;
 - the phantom-decode control: Δ of one more decode of context K, and its fit a_p + η_p K;
 - H1: the minimum TTFT at ε ∈ {0.1, 0.25, 0.5}, measured, predicted (from the W fit; from the chunk fit where a group
-  has fewer cells than the W fit's 4 parameters, as in smoke) and H1's bound, against S_first = 1 s + 0.5 ms·P;
-- H1b: Sarathi-Serve's budget τ* at K = 0 (gap target 5 T_dec) and its violations at K ≥ 32K;
+  has fewer cells than the W fit's 4 parameters, as in smoke; only over the chunk sizes measured) and H1's bound, against
+  S_first = 1 s + 0.5 ms·P. A "holds" says whether it comes from the context: not where H1 holds at K = 0 too, whose cause
+  is a chunk's own cost, such as an eager chunk's launch. In `small` the chunks of c = 512 and 2048 are eager, so
+  `small_graphs` (below) is the campaign that tells the two apart. "open": no measured c meets both bounds, but one under
+  the smallest measured may;
+- H1b: Sarathi-Serve's budget τ* at K = 0 (gap target 5 T_dec) and its violations at K ≥ 32K, in GPU time: a forward's
+  wall interval holds the launch of the next one, not its own;
 - the cells not measured and each failure.
 
 ### Choices the protocol leaves open (change them in `e1/e1.yaml`)
@@ -371,6 +374,73 @@ Not done yet: the protocol's full grid (B up to 64, K_d = 48K, P from 500 to 4,0
 KV tokens, above a replica's pool), the large models, and PPD's comparison of time per output token averaged over
 whole requests (W / T_dec per cell instead). E1b, below, measures the propagation to the other replicas.
 
+## E1 and E2 on a hybrid model
+
+`e1/e1_qwen35.yaml` and `e2/e2_qwen35.yaml` repeat E1 and E2 on Qwen3.5-35B-A3B: 30 of its 40 layers are linear
+attention, whose cost does not depend on the context, 10 are full attention, and every layer has a MoE (256 experts).
+Grids, pacing and analysis are those of `e1.yaml` and `e2.yaml`, so the two models compare cell by cell. The results
+go to their own campaigns. Status: both smokes ran on the node (2026-12-17).
+
+**The mock state.** SGLang's radix tree holds, for a hybrid model, KV per token and one recurrent state per cached
+prefix, and a prefix is a hit only with its state. `ivsg.mock_prefix` therefore gives a mock prefix of K tokens K KV
+slots and one slot of SGLang's state pool, neither computed. Admission copies that state into the request's own slot,
+as for any hit, so every injection on a context shares its one mock state. A request waits while the pool cannot hold
+the mock state and what its batch takes (3 slots per request: its working state and two checkpoints), which SGLang's
+own admission does not count. The drivers check on the engine that each injection's first chunk starts at token K: a
+missing state would fail the run ("context not cached").
+
+On the node, natively only (the Docker image's v0.5.22 has another tree, and the drivers refuse it), with the SGLang
+of `native/native.yaml`:
+
+```
+bash agentic_prefill/native/03_download_model.sh https://huggingface.co Qwen/Qwen3.5-35B-A3B   # 72 GB, once
+bash agentic_prefill/native/04_tune_moe.sh Qwen/Qwen3.5-35B-A3B       # once, ~25 min: E=32,N=512; optional
+bash agentic_prefill/native/e1_run.sh qwen35_smoke --config agentic_prefill/e1/e1_qwen35.yaml
+bash agentic_prefill/native/e1_summarize.sh qwen35_smoke
+bash agentic_prefill/native/e2_run.sh qwen35_smoke --config agentic_prefill/e2/e2_qwen35.yaml
+bash agentic_prefill/native/e2_summarize.sh qwen35_smoke --traces
+bash agentic_prefill/native/trace_census.sh qwen35_smoke              # the kernel names, to check kernel_classes.yaml
+```
+
+then `qwen35_small_graphs` (E1, ~0.8 h) and `qwen35_full_eager` (E2, ~3.5 h), both estimated with Qwen3-Coder's
+iteration times; `small_graphs` (`e1.yaml`) and `full_eager` (`e2.yaml`) are the same on Qwen3-Coder.
+
+**Why not `qwen35_small` and `qwen35_full`**, which repeat Qwen3-Coder's `small` and `full` as they are: they leave
+SGLang to choose which chunk forwards replay a prefill CUDA graph, and the smokes show that this choice decides the
+result.
+- E1: SGLang captures no graph for a full mixed chunk (c + B tokens), so it runs eagerly. At c = 512 its GPU time is
+  111 ms at K = 0 and at K = 48K, the CPU launch hiding the context's cost, while the last chunk (464 tokens, on a
+  graph) takes 45 and 58 ms. `small_graphs` captures a graph for every size that the chunk forwards run
+  (`--cuda-graph-bs-prefill`). A graph pads every replica to the chunk's rows, idle ones too.
+- E2: on a model with recurrent states, a replica that only decodes while another runs a chunk refuses the prefill
+  graph (SGLang's `dp_attn.py`, `_local_prefill_cuda_graph_vote`). Every staggered chunk is then eager, while the
+  aligned arm replays graphs where the size fits (c = 64 at S-D2 and S-D4, and the last chunk of c = 512), so the arms
+  differ by more than the placement. `full_eager` turns the prefill graphs off in both (`--disable-prefill-cuda-graph`).
+
+`chunk_graph_share` (E1's `cells.csv`, E2's `runs.csv`, both summaries) gives the share of chunk forwards on a graph:
+1 in `small_graphs`, 0 in `full_eager`.
+
+After the first smoke, check:
+- `readback.json`: no failure. "N running requests at most" means that SGLang lowered its cap because the state pool
+  is too small (it serves a fifth of its slots): raise `mem_fraction_static`;
+- `plugin_logs/mock_prefix/rank0.jsonl`: one `instantiated` record per decode, phantom and context, no `turned_away`, and
+  `free_state_slots` far above 0;
+- the trace census, after a change of SGLang: `configs/kernel_classes.yaml`'s names for the linear attention come from
+  its source. The smoke of 2026-12-17 confirmed them: 36 forwards x 40 layers x 2 collectives, and no linear-attention
+  kernel unmatched.
+
+What differs from Qwen3-Coder besides the attention (from SGLang's source, not measured):
+- a state takes 64 MB per GPU at attention TP 1, 32 at TP 2, 16 at TP 4, and KV 20 KiB per token over the replica
+  (96 for Qwen3-Coder);
+- a decode copies its state every 256 tokens (`--mamba-track-interval`). A population's decodes start together, so they
+  all copy in the same forward: an iteration in 256 is longer. A chunk copies it once too;
+- the server runs text only, so no vision tower takes memory and flashinfer's prefill path is Qwen3-Coder's. The
+  configs declare it in the model's config (`--json-model-override-args '{"language_model_only": true}'`), because
+  SGLang refuses `--language-model-only` for this model. Each rank then warns of the checkpoint's 333 `visual.*`
+  tensors, "not found in params_dict", while it loads: expected.
+
+E1b, E3, E4 and the z-grid still refuse hybrid models: they have not been prepared for them.
+
 ## E1b: propagation to the other replicas
 
 How much of a prefill chunk's cost Δ reaches the replicas that do not run it, and why (PROTOCOL.md "E1b", the
@@ -382,9 +452,13 @@ T_dec, 24 between injections, each held by the forward gate until its forward). 
 `e1b/plan.py` the engines and runs, `e1b/run.py` the driver, `e1b/windows.py` the trace reduction, `e1b/summarize.py`
 the analysis.
 
-**What it measures.** The step log (`ivsg/steplog.py`) times every forward on every replica: Δ_r = interval − T_dec,r
-on each chunk forward, for the active replica and for the others (their mean and max), their ratio, W = Σ Δ_j per
-prefill, TTFT, and the TBT of the other replicas' decodes during an injection. It also records each rank's graph mode
+**What it measures.** The step log (`ivsg/steplog.py`) times every forward on every replica: Δ_r, the time a chunk
+forward takes over a decode-only one, for the active replica and for the others (their mean and max), their ratio, W per
+prefill, TTFT, and the TBT of the other replicas' decodes during an injection. SGLang launches a forward before it handles
+the result of the one before, so an eager chunk's slow launch falls in the iteration before it, on every replica, as all
+of them run eagerly if one must. Hence Δ, the ratio and the fits are in GPU time, a forward's own; W, TTFT, the longest
+iteration and TBT, in wall time, count the first chunk's launch (`launch_act`, `launch_oth`) too. Without GPU times in the
+step log Δ is in wall time, and the summary says so. The log also records each rank's graph mode
 (decode graph, prefill graph, eager) and padded rows. In this SGLang build a chunk on one replica takes the decode
 graph from every replica: the decodes run as 1-token extends in the prefill graph (or eager), MAX_LEN-padded to the
 chunk's rows, which is where the lost graphs and the padding come from.
@@ -400,7 +474,7 @@ replica, against that replica's decode-only forwards in the window:
 - **padding**: the padded rows' share of the expert phase and its transfer, an upper bound (linear in rows), at most
   the change in that phase;
 - **expert**: the rest of that phase's change, the chunk's tokens on this GPU's experts (a lower bound);
-- **other**: the remainder of Δ (host time, LM head, sampling).
+- **other**: the remainder of Δ (LM head, sampling; host time too if Δ is in wall time).
 
 It also gives the active replica's pre-barrier latency (own work) and the imbalance max / mean of the ranks' own work.
 The profiler's overhead on Δ is reported per cell; the untraced injections give the step-log statistics and the fits.
@@ -415,6 +489,8 @@ compiles, allocator growth).
 |---|---|---|
 | `smoke` | S-D2, S-D4, S-D8; c = 512; K ∈ {0, 64K}; 2 injections per run | 3 engines, 6 measured runs (6 traced), ~0.3 h plus ~10 min of JIT compiles at the first start |
 | `small` | S-D2, S-D4, S-D8; c ∈ {64, 512, 2048}; K ∈ {0, 32K, 64K}; 3 injections per run | 9 engines, 27 measured runs (27 traced), ~0.9 h |
+| `moe_smoke` | S-D4; c = 512; P = 4,096; K = 32K; m ∈ {1, 4} replicas prefilling together; 2 injections per run | 1 engine, 2 measured runs (2 traced), ~0.1 h plus the JIT compiles |
+| `moe` | S-D4, S-D8; c ∈ {64, 128, 256, 512, 1024, 2048}; P = 4,096; K = 32K; m ∈ {1, 2, 4, 8} up to d; 3 injections per run | 12 engines, 42 measured runs (42 traced), ~1.3 h |
 
 | Command | What it does |
 |---|---|
@@ -423,14 +499,18 @@ compiles, allocator growth).
 | `bash agentic_prefill/native/e1b_summarize.sh smoke` | its summary (reduces any window the driver left) |
 | `bash agentic_prefill/native/e1b_run.sh small` | the small grid, detached; the same command resumes it (finished runs skipped) |
 | `tail -f $IV_DATA/native/results/e1b/<campaign>/driver-*.log` | progress: one line per run, one per engine's trace reduction |
+| `bash agentic_prefill/native/e1b_run.sh moe_smoke`, then `moe` | the MoE phase against c and m ("The MoE phase", below), resumed the same way |
 | `bash agentic_prefill/native/e1b_stop.sh` | stops the driver and its server; the run in progress is rerun on resume |
-| `bash agentic_prefill/native/e1b_summarize.sh small` | `chunks.csv`, `injections.csv`, `cells.csv`, `barrier.csv`, `fits.csv`, `summary.txt` |
+| `bash agentic_prefill/native/e1b_summarize.sh small` | `chunks.csv`, `injections.csv`, `cells.csv`, `barrier.csv`, `fits.csv`, `moe.csv`, `moe_forwards.csv`, `summary.txt` |
 
 `e1b_run.sh` refuses to start while an E1, E1b, E2, E3 or z-grid driver or an SGLang server of the user's runs.
 
-Type back the whole `summary.txt` (`$IV_DATA/native/results/e1b/<campaign>/`; the CSVs stay on the node). It holds:
-- propagation per cell (layout, c, K): T_dec, Δ of the active replica and of the others (median, max), their ratio,
-  W and W / T_dec on the others, the gaps over the gap target 5 T_dec;
+Type back the whole `summary.txt` (`$IV_DATA/native/results/e1b/<campaign>/`; the CSVs stay on the node; for `moe`, down to "the propagation from"
+is enough, with its last lines if runs are missing). It holds:
+- the MoE phase per cell (layout, c, m), below;
+- propagation per cell (layout, c, K): T_dec, Δ of the active replica and of the others, their ratio, the first chunk's
+  launch on both, then on the others the longest iteration's added time, W, W / T_dec and the gaps over the gap target
+  5 T_dec;
 - latency per cell: TTFT, and the TBT of the other replicas' and of the active replica's decodes, mean / p50 / p75 /
   p99 / max;
 - the graph and padding modes of the chunk forwards, and the padded share of their gathered rows;
@@ -438,6 +518,44 @@ Type back the whole `summary.txt` (`$IV_DATA/native/results/e1b/<campaign>/`; th
   imbalance and the profiler's overhead;
 - E1's cost model Δ = a + γc + δc(K_j + c/2) + ηK_j, fitted per layout for Δ_active and for Δ_other;
 - the runs not measured, each failure, and the trace windows that did not reduce (with their errors).
+
+### The MoE phase: the router against the chunk size, the MoE against the aligned prefills
+
+The campaigns `moe_smoke` and `moe` (`e1b/moe_phase.py`; user, 2026-12-16) add one variable to E1b's runs: m, the
+number of replicas that prefill together. Each injection is m equal prefills, one per replica from replica 0 on, all
+held by the forward gate until the same forward, so their chunks run side by side. m needs no engine of its own: the m
+values of a (layout, c) share one start. P = 4,096 is a multiple of every c, so every chunk is full. One K is enough for
+the MoE phase, which sees the new rows only.
+
+The table (`moe.csv`; every traced forward in `moe_forwards.csv`) gives per (layout, c, m), m = 0 being decode-only:
+- **router**: the gate's matrix product, then the softmax and top-k (one kernel);
+- **MoE**: the rest of the phase between the gather and the combine, **without the router**; **experts** is its part
+  from the sort of the rows by expert on. Every GPU routes all the gathered rows, while the experts' work is spread
+  over the 8 GPUs. `moe.csv` has the two together as `moe_phase_ms`;
+- **pre_pf, pre_dec**: the pre-barrier latency of a replica that prefills, and of one that only decodes: its own work in
+  each layer up to the gather. **The router is not in it**: SGLang gathers, then routes (`models/qwen3_moe.py`:
+  `ffn_boundary.prepare`, then `mlp`: gate, top-k, experts). The summary checks this on every traced forward; if it
+  finds a router kernel before a gather it says so and adds the two latencies without it (`pre_pf-r`, `pre_dec-r`);
+- **iter**: one forward's latency (its GPU time and a decode-only forward's host time), and **e2e**: a prefill's
+  end-to-end latency, its first chunk's launch included (mean, p50, p75, p99), from the step log of the untraced
+  injections;
+- **rows | gathered**: the real rows, and those the router and the experts run on.
+
+**The simulated routing does not shorten the router.** `SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1` (`configs/engine.yaml`)
+keeps the gate and the top-k and overwrites their result with one more kernel (`layers/moe/topk.py` `select_experts`,
+then `apply_routing_simulation`). In the October A100 traces (SGLang v0.5.22, d = 4, t = 1, the variable read back as
+"1" on every rank; `results/a100/4-sarathi-5`, 32 windows) all three run in each of the 70,272 layer passes: ~0.59 ms
+per forward for the router against ~10 ms for the MoE, and 0.07 ms for the overwrite. The router is short because it is
+cheap. The summary prints the same check for its own traces. The softmax weighs the 8 chosen experts only, with or
+without the variable: the model renormalizes them (`norm_topk_prob`), so the sum over the 128 cancels out.
+
+**Read the MoE against `gathered`, not against m.** In SGLang's prefill graph a chunk forward gathers in MAX_LEN: every
+replica's rows are padded to the capture bucket of the largest one, so d × bucket(c + B_r) rows reach the MoE whatever
+m. With DP attention the padded rows are not masked (`forward_batch_info.py` `moe_num_token_non_padded` returns None),
+so they cost as much as real ones. The prefill graph covers every c of the grid (`memory_hook.py`: its largest size is
+`--chunked-prefill-size`). From the code, then, the MoE latency should be flat in m, one prefill alone paying for d:
+aligning prefills would save whole MoE phases rather than lengthen one. This is a reading of the code, not yet a
+measurement. It would grow with m in an eager forward (SUM_LEN, real rows only).
 
 ### Choices the protocol leaves open (change them in `e1b/e1b.yaml`)
 
@@ -804,7 +922,8 @@ lengthen the windows after `first`, give them a campaign of their own name.
 
 Type back the whole `summary.txt` (`$IV_DATA/native/results/e4/<campaign>/`, `small/` for `first`). It holds:
 - H4: per cluster, λ and seed, the CV of Q_P(t) closed / control, the protocol's verdict (falsified within 10%), and the
-  noise of that ratio (below);
+  noise of that ratio (below). "past capacity", no verdict, where the control was offered more tokens than the pool could
+  compute in the window (load ≥ 1): it piles up while the closed loop slows itself down;
 - QUEUE: Q_P(t) in tokens and in requests, every 100 ms: mean, CV, CV around the linear trend, p99/p50, share of time
   empty, drift, autocorrelation at 1, 10 and 60 s;
 - ARRIVALS: D(w) at w = 1, 10, 60 s, and over what independent arrivals of the same sizes give (1 = Poisson);

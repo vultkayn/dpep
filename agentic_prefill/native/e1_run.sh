@@ -3,6 +3,7 @@
 # from this shell (setsid), so that the session can end while it runs. It prints the plan and its time estimate first
 # (~10 min for smoke, plus ~10 min of JIT compiles at the first engine start; ~0.8 h for small).
 #     bash agentic_prefill/native/e1_run.sh <campaign: smoke | small> [--config <e1.yaml>] [--foreground]
+# On Qwen3.5-35B-A3B: <qwen35_smoke | qwen35_small> --config agentic_prefill/e1/e1_qwen35.yaml.
 # Its log: $IV_DATA/native/results/e1/<campaign>/driver-<time>.log; its results beside it (run.py's docstring), and
 # sglang_pip_freeze.txt, the environment it ran. The same command resumes a stopped or failed campaign: the finished
 # runs are skipped (steps.jsonl). Stop it with bash agentic_prefill/native/e1_stop.sh.

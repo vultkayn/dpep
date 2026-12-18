@@ -4,8 +4,11 @@ cell (engine, M), the two arms over the repeats. Standard library only (analysis
 Writes runs.csv, cells.csv and summary.txt into the campaign directory and prints summary.txt.
 
 Sample, stated in every output: each run's whole measured window (every forward of it, n given), not sampled
-forwards; TTFT over the measured rounds' injections (n given); I(t) over the traced period of the traced runs
-only (repeat 0), which follows the measured window: its n forwards, given.
+forwards. A traced run's window stops a round earlier: SGLang's overlap loop launches the next forward before it
+processes a forward's result, and the profiler starts in the launch that follows the window (~2 s for an engine's first
+trace), which would count in the window's last iteration, and in the TTFT of a staggered prefill that ends there. TTFT
+over the injections of that window's rounds (n given), so without a traced run's last one; I(t) over the traced period
+of the traced runs only (repeat 0), which follows the measured window: its n forwards, given.
 
 Per run (runs.csv), over its measured window:
 - forwards: n; window_s: from the result of the forward before the window to that of its last;
@@ -14,13 +17,16 @@ Per run (runs.csv), over its measured window:
 - rho: injection chunks per forward summed over the replicas; carriers: forwards by how many replicas ran one;
 - iteration_ms_*: rank 0's result-to-result interval of each forward (the replicas run in lockstep), its mean,
   p50, p99, p99.9 and max; T_dec_ms: its median over the forwards without a chunk; chunk_iteration_ms: over
-  those with one. Every population request decodes one token per forward, so its gaps between tokens (TBT) are
-  these intervals: tbt_* are them, and tpot_ms, the time per output token, is window_s / forwards;
+  those with one. The same overlap puts an eager chunk forward's launch (~100 ms on Qwen3.5) in the iteration
+  before it: a chunk forward's own cost is its GPU time. Every population request decodes one token per forward, so
+  its gaps between tokens (TBT) are these intervals: tbt_* are them, and tpot_ms, the time per output token, is
+  window_s / forwards;
 - decode_tok_s: the decodes of every rank's rows over window_s;
-- ttft_ms_*: per injection of a measured round, from the result of the forward before its target (when the
-  forward gate released it) to that of its last chunk's forward, which emits its first token, on its rank;
+- ttft_ms_*: per injection of the window's rounds, from the launch of its target forward (when the forward gate
+  released it) to the result of its last chunk's forward, which emits its first token, on its rank;
 - padding_share: share of the DP-gathered rows that are padding, sum(padded - local) / sum(padded) over the
   ranks and forwards; decode_graph_share: share of the forwards that replayed the decode CUDA graph (rank 0);
+  chunk_graph_share: of the forwards with a chunk, those that replayed a prefill graph (the others ran eagerly);
   gpu_ms_mean: rank 0's GPU time per forward (device timer); each empty if the step log lacks the field;
 - I_mean, I_p99, I_forwards (--traces): I(t) = max_r tau_r / mean_r tau_r, tau_r rank r's worker cost before
   the MoE gathers (analysis/traces.py), over the traced period. The kernel split was validated at attention TP 1
@@ -74,11 +80,27 @@ def read_step_log(engine_dir: Path, n_ranks: int) -> tuple[list[dict[int, dict]]
     return rows, gpu_ms
 
 
+def window_rounds(run: dict) -> int:
+    """The rounds of a run's window: its measured ones, less a traced run's last (module docstring)."""
+    rounds = run["measured_rounds"] - (1 if run["traced_iterations"] else 0)
+    assert rounds > 0, (run["name"], "its only measured round ends in the profiler's start")
+    return rounds
+
+
+def window_ttft_ms(run: dict, injections: list[dict], rows: list[dict[int, dict]]) -> list[float]:
+    """The TTFT of every injection of the window's rounds (module docstring)."""
+    rounds = range(run["warmup_rounds"], run["warmup_rounds"] + window_rounds(run))
+    return [(rows[record["rank"]][record["chunks"][-1][0]]["result_ns"]
+             - rows[record["rank"]][record["target_forward_ct"]]["launch_ns"]) / NS_PER_MS
+            for record in injections if record["round"] in rounds]
+
+
 def summarize_run(run: dict, injections: list[dict], engine: dict, rows: list[dict[int, dict]],
                   gpu_ms: dict[int, float]) -> dict:
     """runs.csv's row of one run (module docstring)."""
     d = engine["attn_dp_size"]
-    first, last = run["window_first_forward_ct"], run["window_last_forward_ct"]
+    first = run["window_first_forward_ct"]
+    last = run["window_last_forward_ct"] - (run["measured_rounds"] - window_rounds(run)) * run["interval"]
     forwards = range(first, last + 1)
     for rank, by_forward in enumerate(rows):
         missing = [forward for forward in range(first - 1, last + 1) if forward not in by_forward]
@@ -94,15 +116,13 @@ def summarize_run(run: dict, injections: list[dict], engine: dict, rows: list[di
     decodes = sum(rows[rank][forward]["decodes"] for rank in range(d) for forward in forwards)
     n_chunks = run["chunks_per_prefill"]
     f_predicted = n_chunks / run["interval"] if run["arm"] == "aligned" else min(1.0, d * n_chunks / run["interval"])
-    measured_rounds = range(run["warmup_rounds"], run["warmup_rounds"] + run["measured_rounds"])
-    ttft = [(rows[record["rank"]][record["chunks"][-1][0]]["result_ns"]
-             - rows[record["rank"]][record["target_forward_ct"] - 1]["result_ns"]) / NS_PER_MS
-            for record in injections if record["round"] in measured_rounds]
+    ttft = window_ttft_ms(run, injections, rows)
     padded = [(rows[rank][forward].get("padded_tokens"), rows[rank][forward].get("local_tokens"))
               for rank in range(d) for forward in forwards]
     padding_share = (sum(p - l for p, l in padded) / sum(p for p, _ in padded)
                      if all(p is not None and l is not None for p, l in padded) and sum(p for p, _ in padded) else None)
     graph_modes = [rows[0][forward].get("graph_mode") for forward in forwards]
+    chunk_graph_modes = [mode for mode, count in zip(graph_modes, carriers) if count > 0]
     gpu = [gpu_ms[forward] for forward in forwards if forward in gpu_ms]
     decode_only = [interval for interval, count in zip(intervals, carriers) if count == 0]
     with_chunk = [interval for interval, count in zip(intervals, carriers) if count > 0]
@@ -127,6 +147,8 @@ def summarize_run(run: dict, injections: list[dict], engine: dict, rows: list[di
         "padding_share": padding_share,
         "decode_graph_share": (sum(mode == "decode_graph" for mode in graph_modes) / len(graph_modes)
                                if all(mode is not None for mode in graph_modes) else None),
+        "chunk_graph_share": (sum(mode == "prefill_graph" for mode in chunk_graph_modes) / len(chunk_graph_modes)
+                              if chunk_graph_modes and all(mode is not None for mode in chunk_graph_modes) else None),
         "gpu_ms_mean": statistics.fmean(gpu) if len(gpu) == len(forwards) else None,
         "late_injections": run["late_injections"], "injections": run["injections"],
     }
@@ -157,7 +179,8 @@ def summarize_campaign(campaign_dir: Path, with_traces: bool) -> tuple[list[dict
     moe_layers = None
     if with_traces:
         import yaml
-        moe_layers = yaml.safe_load((campaign_dir / "engine.yaml").read_text())["moe_layers"]
+        moe_layers = (yaml.safe_load((campaign_dir / "e2.yaml").read_text()).get("moe_layers")   # another model's
+                      or yaml.safe_load((campaign_dir / "engine.yaml").read_text())["moe_layers"])
     run_rows = []
     for records_path in sorted(campaign_dir.glob(f"*/{RECORDS_FILE}")):
         records = read_jsonl(records_path)
@@ -191,7 +214,8 @@ def summarize_cells(run_rows: list[dict]) -> list[dict]:
                 "repeats_aligned": len(arms["aligned"]), "repeats_staggered": len(arms["staggered"]),
                 "sample": "whole measured windows"}
         for arm, arm_rows in arms.items():
-            for key in ("decode_tok_s", "f", "tbt_ms_p99", "tbt_ms_p999", "ttft_ms_p50", "iteration_ms_mean"):
+            for key in ("decode_tok_s", "f", "tbt_ms_p99", "tbt_ms_p999", "ttft_ms_p50", "iteration_ms_mean",
+                        "chunk_graph_share"):
                 values = [row[key] for row in arm_rows if row[key] is not None]
                 cell[f"{arm}_{key}"] = statistics.fmean(values) if values else None
                 if key == "decode_tok_s" and values:
@@ -223,7 +247,8 @@ def describe(campaign_dir: Path, run_rows: list[dict], cells: list[dict]) -> str
              "per cell, means over the repeats (decode throughput in tokens/s, times in ms):"]
     columns = ["engine", "M", "n_c", "paired_repeats", "aligned_decode_tok_s", "staggered_decode_tok_s",
                "throughput_ratio_staggered_aligned", "aligned_f", "aligned_f_predicted", "staggered_f",
-               "staggered_f_predicted", "aligned_tbt_ms_p99", "staggered_tbt_ms_p99", "aligned_ttft_ms_p50",
+               "staggered_f_predicted", "aligned_chunk_graph_share", "staggered_chunk_graph_share",
+               "aligned_tbt_ms_p99", "staggered_tbt_ms_p99", "aligned_ttft_ms_p50",
                "staggered_ttft_ms_p50", "falsification_test"]
     table = [columns] + [[format_number(cell.get(column)) for column in columns] for cell in cells]
     widths = [max(len(row[index]) for row in table) for index in range(len(columns))]

@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # E1b without Docker (agentic_prefill/README.md, "E1b"): its driver (e1b/run.py) in SGLang's venv on the host,
 # detached from this shell (setsid), so that the session can end while it runs. It prints the plan and its time
-# estimate first (~0.3 h for smoke, plus ~10 min of JIT compiles at the first engine start; ~0.9 h for small).
-#     bash agentic_prefill/native/e1b_run.sh <campaign: smoke | small> [--config <e1b.yaml>] [--foreground]
+# estimate first (~0.3 h for smoke, plus ~10 min of JIT compiles at the first engine start; ~0.9 h for small;
+# ~0.1 h for moe_smoke, ~1.3 h for moe).
+#     bash agentic_prefill/native/e1b_run.sh <campaign: smoke | small | moe_smoke | moe> [--config <e1b.yaml>] [--foreground]
 # Its log: $IV_DATA/native/results/e1b/<campaign>/driver-<time>.log; its results beside it (run.py's docstring), and
 # sglang_pip_freeze.txt, the environment it ran. The same command resumes a stopped or failed campaign: the finished
 # runs are skipped (steps.jsonl). Stop it with bash agentic_prefill/native/e1b_stop.sh.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
-CAMPAIGN=${1:?a campaign of agentic_prefill/e1b/e1b.yaml: smoke or small}
+CAMPAIGN=${1:?a campaign of agentic_prefill/e1b/e1b.yaml: smoke, small, moe_smoke or moe}
 shift
 FOREGROUND=
 OPTIONS=()
