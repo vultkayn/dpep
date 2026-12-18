@@ -568,7 +568,11 @@ arm's on the same thoughts. Their p* needs E1's fit, as `thoughts.csv`'s.
 
 The figures (`e3/figures.py`; none uses a latency target): active sessions over the run; replicas prefilling in the same
 forward; forwards with a prefill over the load; what a delayer's holds cost the first token; TTFT p90 against a turn's
-largest token gap; TTFT by new tokens; TTFT against throughput; the distributions of TTFT and of the largest gap.
+largest token gap; TTFT by new tokens; TTFT against throughput; the distributions of TTFT, of the largest gap, of TPOT
+and of e2e. From `requests.csv` and `series.csv` (so after `e3_summarize.sh`), a figure per chunk size over the run's time:
+each request's TPOT and e2e, an arm per row; their rolling medians and the token gaps as they happen; p/p*, dP/dP* and
+P/P*; p and P against the reference arm's on the same thoughts. And the distributions of p/p*, P/P* and of the two ratios
+to the reference arm.
 
 Every turn is logged in `turns/<run>.jsonl.gz` (arrival, replica, TraceLab session and row, turn, P, K, O, the
 engine's cache hit, every token's time), the protocol's replay log, so a run can be replayed in the simulator later.

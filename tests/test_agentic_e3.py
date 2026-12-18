@@ -687,6 +687,31 @@ class E3SeriesTest(unittest.TestCase):
         self.assertTrue(all(row["issue_s"] < 50.0 for row in result["requests"]))
 
 
+    @unittest.skipIf(importlib.util.find_spec("matplotlib") is None, "matplotlib is not installed")
+    def test_the_distributions_samples(self):
+        """Figures.slowdowns: P after the thoughts both (P / P*: every arm) completed; a session of the warm-up left out."""
+        def run_data(arm: str, slowdown: float, cut: int | None) -> figures.RunData:
+            early = make_session(5, 1.0, self.SIZES, slowdown, self.MU_MS)
+            early[0]["phase"] = "warmup"
+            turns = [*early, *make_session(6, 12.0, self.SIZES, slowdown, self.MU_MS, cut=cut)]
+            rows = series.turn_rows(turns, 1e3, 1.1e3, self.effort)
+            run = figures.RunData(arm, arm, 512, 0.4, "r0.4", 0, 10.0, [1, 1], None, 1.0)
+            run.requests = {(row["session"], row["turn"]): {"phase": row["phase"], **{key: row.get(key) for key in
+                                                                                      figures.REQUEST_FIELDS}} for row in rows}
+            return run
+        drawn = figures.Figures([run_data("separate-none", 2.0, None), run_data("mixed-none", 3.0, 2)], "a test",
+                                Path("unused"), "separate-none")
+        values = drawn.slowdowns(512, 0.4)
+        self.assertEqual({name: {arm: len(sample) for arm, sample in arms.items()} for name, arms in values.items()},
+                         {"p_ratio": {"separate-none": 3 + 4, "mixed-none": 3 + 2},
+                          "P_ratio": {"separate-none": 1, "mixed-none": 1},
+                          "p_vs_reference": {"mixed-none": 3 + 2}, "P_vs_reference": {"mixed-none": 1}})
+        for name, arm, expected in (("P_ratio", "separate-none", 2.0), ("P_ratio", "mixed-none", 3.0),
+                                    ("P_vs_reference", "mixed-none", 1.5), ("p_vs_reference", "mixed-none", 1.5)):
+            for value in values[name][arm]:
+                self.assertAlmostEqual(value, expected, places=3)
+
+
 class E3RunTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -842,13 +867,29 @@ class E3RunTest(unittest.TestCase):
                          [("mixed-atom-f0.9-t200", "atom", 8, "r12"), ("separate-none", "separate-none", 8, "r12")])
         self.assertTrue(all(len(run.turns) > 20 and len(run.shares) == 3 for run in runs))
         self.assertGreater(sum(turn["held_ms"] for turn in runs[0].turns.values()), 0)
+        self.assertTrue(all(len(run.series["time_s"]) == series.POINTS and len(run.requests) >= len(run.turns)
+                            for run in runs))
         if importlib.util.find_spec("matplotlib") is None:
             return
         with contextlib.redirect_stdout(io.StringIO()):
             figures.Figures(runs, "a test", campaign_dir / "figures", "separate-none").draw()
         self.assertEqual({path.stem for path in (campaign_dir / "figures").glob("*.png")},
                          {"active_sessions", "prefill_overlap", "hold_vs_ttft", "ttft_vs_gap", "ttft_by_new_tokens",
-                          "ttft_distribution", "gap_distribution"})
+                          "ttft_distribution", "gap_distribution", "tpot_distribution", "e2e_distribution",
+                          "requests_tpot_c8", "requests_e2e_c8", "latency_over_time_c8", "recent_trajectory_thoughts_c8",
+                          "recent_trajectory_cumulative_c8", "thought_slowdown_distribution",
+                          "payload_slowdown_distribution", "trajectory_vs_reference_c8",
+                          "thought_vs_reference_distribution", "payload_vs_reference_distribution"})
+        # A campaign whose summary was not written: the figures of the logs alone.
+        (campaign_dir / "requests.csv").unlink()
+        (campaign_dir / "series.csv").unlink()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            figures.Figures(figures.load_runs(campaign_dir), "a test", campaign_dir / "bare", "separate-none").draw()
+        self.assertEqual({path.stem for path in (campaign_dir / "bare").glob("*.png")},
+                         {"active_sessions", "prefill_overlap", "hold_vs_ttft", "ttft_vs_gap", "ttft_by_new_tokens",
+                          "ttft_distribution", "gap_distribution", "tpot_distribution", "e2e_distribution"})
+        self.assertIn("lacks 2 of 2 runs", output.getvalue())
 
     def test_sarathi_tcp_slo_end_to_end(self):
         self.assertEqual(self.run_campaign("planned")["not_finished"], [])
