@@ -213,9 +213,10 @@ class E2RunTest(unittest.TestCase):
         for row in run_rows:
             self.assertAlmostEqual(row["f"], row["f_predicted"], msg=row["run"])
             self.assertAlmostEqual(row["rho"], 2 * row["n_c"] / row["M"], msg=row["run"])
-            self.assertEqual(row["ttft_n"], 2 * 2)   # 2 measured rounds x 2 replicas
+            rounds = 1 if row["repeat"] == 0 else 2   # 2 measured rounds; repeat 0 is traced
+            self.assertEqual(row["ttft_n"], rounds * 2)   # x 2 replicas
             self.assertEqual(row["sample"], "whole measured window")
-            self.assertEqual(row["forwards"], (1 if row["repeat"] == 0 else 2) * row["M"])   # repeat 0 is traced
+            self.assertEqual(row["forwards"], rounds * row["M"])
         self.assertEqual([(cell["engine"], cell["M"], cell["paired_repeats"]) for cell in cells],
                          [("T-D2-mixed-c4", 8, 2), ("T-D2-mixed-c32", 4, 2), ("T-D2-mixed-c32", 8, 2)])
         self.assertIn("whole measured window", e2_summarize.describe(self.results_dir / "test", run_rows, cells))
@@ -261,6 +262,26 @@ class ProfilerStartTest(unittest.TestCase):
             self.assertEqual((row["forwards"], row["f"], row["chunk_graph_share"]), (forwards, 0.25, 0.0))
             self.assertAlmostEqual(row["iteration_ms_max"], longest)
             self.assertAlmostEqual(row["ttft_ms_p50"], 10.0)   # from the first chunk's launch
+
+    def test_a_staggered_prefill_that_ends_in_the_profilers_start_is_not_counted(self):
+        # Rounds of 4 forwards; the second replica's one chunk runs in the round's last forward, the window's last of
+        # which waits for the profiler's start.
+        interval, rounds, first = 4, 3, 10
+        last = first + interval * rounds - 1
+        rows, now_ms = {}, 0.0
+        for forward in range(first - 1, last + 1):
+            launch_ms, now_ms = now_ms, now_ms + (2000.0 if forward == last else 10.0)
+            rows[forward] = {"launch_ns": launch_ms * 1e6, "result_ns": now_ms * 1e6, "decodes": 1, "chunks": []}
+        injections = [{"rid": f"r{index}", "rank": 1, "round": index, "target_forward_ct": forward,
+                       "chunks": [[forward, 0, 1]]}
+                      for index, forward in enumerate(range(first + interval - 1, last + 1, interval))]
+        run = {"name": "r", "warmup_rounds": 0, "measured_rounds": rounds}
+        self.assertEqual(e2_summarize.window_ttft_ms({**run, "traced_iterations": 8}, injections, [rows, rows]),
+                         [10.0, 10.0])
+        self.assertEqual(e2_summarize.window_ttft_ms({**run, "traced_iterations": 0}, injections, [rows, rows]),
+                         [10.0, 10.0, 2000.0])
+        with self.assertRaises(AssertionError):
+            e2_summarize.window_rounds({**run, "measured_rounds": 1, "traced_iterations": 8})
 
 
 if __name__ == "__main__":

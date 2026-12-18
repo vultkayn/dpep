@@ -6,8 +6,9 @@ Writes runs.csv, cells.csv and summary.txt into the campaign directory and print
 Sample, stated in every output: each run's whole measured window (every forward of it, n given), not sampled
 forwards. A traced run's window stops a round earlier: SGLang's overlap loop launches the next forward before it
 processes a forward's result, and the profiler starts in the launch that follows the window (~2 s for an engine's first
-trace), which would count in the window's last iteration. TTFT over the measured rounds' injections (n given); I(t)
-over the traced period of the traced runs only (repeat 0), which follows the measured window: its n forwards, given.
+trace), which would count in the window's last iteration, and in the TTFT of a staggered prefill that ends there. TTFT
+over the injections of that window's rounds (n given), so without a traced run's last one; I(t) over the traced period
+of the traced runs only (repeat 0), which follows the measured window: its n forwards, given.
 
 Per run (runs.csv), over its measured window:
 - forwards: n; window_s: from the result of the forward before the window to that of its last;
@@ -21,7 +22,7 @@ Per run (runs.csv), over its measured window:
   its gaps between tokens (TBT) are these intervals: tbt_* are them, and tpot_ms, the time per output token, is
   window_s / forwards;
 - decode_tok_s: the decodes of every rank's rows over window_s;
-- ttft_ms_*: per injection of a measured round, from the launch of its target forward (when the forward gate
+- ttft_ms_*: per injection of the window's rounds, from the launch of its target forward (when the forward gate
   released it) to the result of its last chunk's forward, which emits its first token, on its rank;
 - padding_share: share of the DP-gathered rows that are padding, sum(padded - local) / sum(padded) over the
   ranks and forwards; decode_graph_share: share of the forwards that replayed the decode CUDA graph (rank 0);
@@ -79,14 +80,27 @@ def read_step_log(engine_dir: Path, n_ranks: int) -> tuple[list[dict[int, dict]]
     return rows, gpu_ms
 
 
+def window_rounds(run: dict) -> int:
+    """The rounds of a run's window: its measured ones, less a traced run's last (module docstring)."""
+    rounds = run["measured_rounds"] - (1 if run["traced_iterations"] else 0)
+    assert rounds > 0, (run["name"], "its only measured round ends in the profiler's start")
+    return rounds
+
+
+def window_ttft_ms(run: dict, injections: list[dict], rows: list[dict[int, dict]]) -> list[float]:
+    """The TTFT of every injection of the window's rounds (module docstring)."""
+    rounds = range(run["warmup_rounds"], run["warmup_rounds"] + window_rounds(run))
+    return [(rows[record["rank"]][record["chunks"][-1][0]]["result_ns"]
+             - rows[record["rank"]][record["target_forward_ct"]]["launch_ns"]) / NS_PER_MS
+            for record in injections if record["round"] in rounds]
+
+
 def summarize_run(run: dict, injections: list[dict], engine: dict, rows: list[dict[int, dict]],
                   gpu_ms: dict[int, float]) -> dict:
     """runs.csv's row of one run (module docstring)."""
     d = engine["attn_dp_size"]
-    first, last = run["window_first_forward_ct"], run["window_last_forward_ct"]
-    if run["traced_iterations"]:
-        assert run["measured_rounds"] > 1, (run["name"], "its only measured round ends in the profiler's start")
-        last -= run["interval"]
+    first = run["window_first_forward_ct"]
+    last = run["window_last_forward_ct"] - (run["measured_rounds"] - window_rounds(run)) * run["interval"]
     forwards = range(first, last + 1)
     for rank, by_forward in enumerate(rows):
         missing = [forward for forward in range(first - 1, last + 1) if forward not in by_forward]
@@ -102,10 +116,7 @@ def summarize_run(run: dict, injections: list[dict], engine: dict, rows: list[di
     decodes = sum(rows[rank][forward]["decodes"] for rank in range(d) for forward in forwards)
     n_chunks = run["chunks_per_prefill"]
     f_predicted = n_chunks / run["interval"] if run["arm"] == "aligned" else min(1.0, d * n_chunks / run["interval"])
-    measured_rounds = range(run["warmup_rounds"], run["warmup_rounds"] + run["measured_rounds"])
-    ttft = [(rows[record["rank"]][record["chunks"][-1][0]]["result_ns"]
-             - rows[record["rank"]][record["target_forward_ct"]]["launch_ns"]) / NS_PER_MS
-            for record in injections if record["round"] in measured_rounds]
+    ttft = window_ttft_ms(run, injections, rows)
     padded = [(rows[rank][forward].get("padded_tokens"), rows[rank][forward].get("local_tokens"))
               for rank in range(d) for forward in forwards]
     padding_share = (sum(p - l for p, l in padded) / sum(p for p, _ in padded)

@@ -2,9 +2,10 @@
 # The figures of E1, E1b, E2 and E4 (e<n>/figures.py: what each shows), drawn on the node from the campaigns' logs, not
 # from older CSVs, into <results>/<experiment>/<campaign>/figures/: *.png, and figures.md, which says what each figure
 # answers, its axes and its sample. Needs matplotlib in the venv; --install-matplotlib adds it (from the package index the
-# node is set up with). No GPU. Without a campaign, every one with results of the experiment, each apart; without an
-# experiment, of the four. A campaign that fails does not stop the next ones. E4's campaigns named together are read as
-# one, as e4_summarize.sh does (small repeat: both seeds), into the first one's figures-<a>+<b>/; first is small's.
+# node is set up with). No GPU. E1b's trace windows not reduced yet are left to e1b_summarize.sh. Without a campaign,
+# every one with results of the experiment, each apart; without an experiment, of the four. A campaign that fails does not
+# stop the next ones. E4's campaigns named together are read as one, as e4_summarize.sh does (small repeat: both seeds),
+# into the first one's figures-<a>+<b>/; first is small's.
 #     bash agentic_prefill/native/figures.sh [--install-matplotlib] [e1|e1b|e2|e4 [<campaign> ...]]
 set -euo pipefail
 source "$(dirname "$0")/env.sh"

@@ -322,8 +322,13 @@ Type back the whole `summary.txt` (`$IV_DATA/native/results/e1/<campaign>/`; the
   H3's α is this fit's γ;
 - the phantom-decode control: Δ of one more decode of context K, and its fit a_p + η_p K;
 - H1: the minimum TTFT at ε ∈ {0.1, 0.25, 0.5}, measured, predicted (from the W fit; from the chunk fit where a group
-  has fewer cells than the W fit's 4 parameters, as in smoke) and H1's bound, against S_first = 1 s + 0.5 ms·P;
-- H1b: Sarathi-Serve's budget τ* at K = 0 (gap target 5 T_dec) and its violations at K ≥ 32K;
+  has fewer cells than the W fit's 4 parameters, as in smoke; only over the chunk sizes measured) and H1's bound, against
+  S_first = 1 s + 0.5 ms·P. A "holds" says whether it comes from the context: not where H1 holds at K = 0 too, whose cause
+  is a chunk's own cost, such as an eager chunk's launch. In `small` the chunks of c = 512 and 2048 are eager, so
+  `small_graphs` (below) is the campaign that tells the two apart. "open": no measured c meets both bounds, but one under
+  the smallest measured may;
+- H1b: Sarathi-Serve's budget τ* at K = 0 (gap target 5 T_dec) and its violations at K ≥ 32K, in GPU time: a forward's
+  wall interval holds the launch of the next one, not its own;
 - the cells not measured and each failure.
 
 ### Choices the protocol leaves open (change them in `e1/e1.yaml`)
@@ -771,7 +776,8 @@ lengthen the windows after `first`, give them a campaign of their own name.
 
 Type back the whole `summary.txt` (`$IV_DATA/native/results/e4/<campaign>/`, `small/` for `first`). It holds:
 - H4: per cluster, λ and seed, the CV of Q_P(t) closed / control, the protocol's verdict (falsified within 10%), and the
-  noise of that ratio (below);
+  noise of that ratio (below). "past capacity", no verdict, where the control was offered more tokens than the pool could
+  compute in the window (load ≥ 1): it piles up while the closed loop slows itself down;
 - QUEUE: Q_P(t) in tokens and in requests, every 100 ms: mean, CV, CV around the linear trend, p99/p50, share of time
   empty, drift, autocorrelation at 1, 10 and 60 s;
 - ARRIVALS: D(w) at w = 1, 10, 60 s, and over what independent arrivals of the same sizes give (1 = Poisson);

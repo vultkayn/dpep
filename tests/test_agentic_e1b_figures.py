@@ -18,7 +18,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_agentic_e1b as synthetic  # noqa: E402
 
-from agentic_prefill.e1b import figures, moe_phase, summarize  # noqa: E402
+from agentic_prefill.e1b import figures, moe_phase, summarize, windows  # noqa: E402
+from client import engine  # noqa: E402
 
 PROPAGATION = ("propagation", "others_slowdown", "barrier_split", "cost_of_a_prefill")
 FORWARD = ("forward_parts", "router_vs_chunk", "moe_vs_aligned", "prefill_latency")
@@ -102,6 +103,28 @@ class E1bFiguresTest(unittest.TestCase):
             "others_slowdown": "fewer than two cached contexts", "barrier_split": figures.NO_TRACES,
             "forward_parts": figures.NO_TRACES, "router_vs_chunk": figures.NO_TRACES,
             "moe_vs_aligned": "no chunk size traced both with one prefill and with several"})
+
+    def test_windows_not_reduced_are_left_as_they_are(self):
+        campaign_dir = self.copy(self.propagation_dir)
+        costs = sorted(campaign_dir.glob("*/trace_costs.jsonl"))
+        rows = windows.read_jsonl(costs[0])
+        left = next(row["profile_id"] for row in rows if "error" not in row)
+        costs[0].write_text("".join(json.dumps(row) + "\n" for row in rows if row["profile_id"] != left))
+        trace = costs[0].parent / engine.TRACES_SUBDIR / left / f"{left}-TP-0-DP-0-EP-0.trace.json.gz"
+        trace.parent.mkdir(parents=True, exist_ok=True)
+        trace.write_bytes(b"a trace")
+        before = costs[0].read_text()
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            figures.main([str(campaign_dir), "--out", str(campaign_dir / "figures")])
+        self.assertEqual((costs[0].read_text(), trace.read_bytes()), (before, b"a trace"))
+        total = sum(record["record"] == "profile_window" and not record["run"].startswith("warmup")
+                    for path in campaign_dir.glob("*/records.jsonl") for record in windows.read_jsonl(path))
+        self.assertIn(f"1 of {total} trace windows not reduced, left out of the traced figures: native/e1b_summarize.sh synth",
+                      printed.getvalue())
+        # The summary reduces it: here an error row, the trace not being one.
+        summarize.summarize_campaign(campaign_dir)
+        self.assertIn("error", windows.read_jsonl(costs[0])[-1])
 
     def test_step_logs_without_padded_rows(self):
         campaign_dir = self.copy(self.moe_dir)

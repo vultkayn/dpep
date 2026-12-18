@@ -67,16 +67,11 @@ def run_data(run: dict, records: list[dict], engine: dict, rows: list[dict[int, 
     window = next((record for record in records
                    if record["record"] == "profile_window" and record["run"] == run["name"]), None)
     results, first = rows[0], run["window_first_forward_ct"]
-    # A traced run's window stops a round before the profiler's start; so do the injections here, unlike
-    # row["ttft_*"]: a staggered prefill of the last round may run into it (~2 s).
-    rounds = range(run["warmup_rounds"], run["warmup_rounds"] + row["forwards"] // run["interval"])
     return RunData(
         {**row, **imbalance(engine_dir, window)},
         [(results[forward]["result_ns"] - results[forward - 1]["result_ns"]) / summarize.NS_PER_MS
          for forward in range(first, first + row["forwards"])],
-        [(rows[record["rank"]][record["chunks"][-1][0]]["result_ns"]
-          - rows[record["rank"]][record["target_forward_ct"]]["launch_ns"]) / summarize.NS_PER_MS
-         for record in injections if record["round"] in rounds])
+        summarize.window_ttft_ms(run, injections, rows))
 
 
 def engine_runs(engine_dir: Path, skip) -> list[RunData]:
@@ -505,8 +500,7 @@ class Figures:
                     "TTFT here holds the time that a real delayer keeps a prefill waiting for the others (E3 measures "
                     "it).",
             sample=f"the injections of the measured rounds, repeats pooled: n = {span(counts)} an arm and cell. A "
-                   "traced run's last round is left out: its staggered prefills may run into the profiler's start "
-                   "(the percentiles of summary.txt and runs.csv hold it)",
+                   "traced run's last round is left out: its staggered prefills may run into the profiler's start",
             handles=self.arm_handles())
 
     def barrier(self) -> None:

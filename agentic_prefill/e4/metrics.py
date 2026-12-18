@@ -11,6 +11,13 @@ every sample_s over the measured window (`queue_statistics`):
   its first half;
 - p99/p50 (None if the median is 0), empty, the share of samples at 0, and the autocorrelation at the lags asked.
 
+Did the pool hold the load (`growth`, `offered_load`): growth, Q_P at the window's end less at its start, over the tokens
+that reached the pool in it (0 if the pool keeps up, 1 - 1/load for an open stream past its capacity). The offered load, the
+tokens that reached the pool in the window over those its servers would compute in it at their pace while they have work
+left (waits for the decode server's KV included, so the decode pool's capacity too): from 1 on the queue has no steady state
+and its CV depends on the window's length. An open stream, the Poisson control included, then piles up; the closed loop does
+not, as its sessions wait for their answers. So the ratio of their CVs says nothing of H4 there (`verdict`: past capacity).
+
 Arrivals (`dispersion`): N(w), the tokens reaching the pool in a window of length w; D(w) = Var N(w) / E N(w), over windows
 sliding by min(w, 1 s). Independent Poisson arrivals of work X have D(w) = E[X²] / E[X] at every w, which depends on the sizes
 alone: D_rel(w) = D(w) / (E[X²] / E[X]) is 1 for them, above 1 for clustered arrivals.
@@ -146,6 +153,38 @@ def queue_statistics(series, sample_s: float, lags_s: list[float]) -> dict:
             "p50": p50, "p99": p99, "p99_over_p50": p99 / p50 if p50 > 0 else None,
             "empty": float((series <= 0).mean()), "drift": second / first if first > 0 else None,
             "autocorrelation": {f"{lag:g}": autocorrelation(series, round(lag / sample_s)) for lag in lags_s}}
+
+
+def growth(requests: list[PrefillRequest], series, start_ns: int, end_ns: int) -> dict:
+    """growth (module docstring), from the window's Q_P(t) in tokens; demand, the tokens reaching the pool per second in the
+    window's second half over its first half. None without arrivals."""
+    middle_ns = (start_ns + end_ns) // 2
+    halves = [sum(request.work_tokens for request in requests if begin <= request.arrival_ns < end)
+              for begin, end in ((start_ns, middle_ns), (middle_ns, end_ns))]
+    arrived = sum(halves)
+    return {"growth": float(series[-1] - series[0]) / arrived if arrived else None,
+            "demand": halves[1] / halves[0] if halves[0] else None}
+
+
+def offered_load(requests: list[PrefillRequest], start_ns: int, end_ns: int) -> float | None:
+    """The window's offered load (module docstring); None if nothing was computed in it. A server without work in it is left
+    out of the capacity."""
+    by_server = {}
+    for request in requests:   # by arrival
+        by_server.setdefault(request.server, []).append(request)
+    arrived, capacity = 0, 0.0
+    for members in by_server.values():
+        computed, occupied_ns, until_ns = 0, 0, start_ns
+        for request in members:
+            arrived += request.work_tokens if start_ns <= request.arrival_ns < end_ns else 0
+            computed += sum(tokens for result_ns, tokens in request.chunks if start_ns <= result_ns < end_ns)
+            done = sum(tokens for _, tokens in request.chunks) >= request.work_tokens
+            leaves_ns = min(request.chunks[-1][0] if done and request.chunks else end_ns, end_ns)   # aborted: never
+            occupied_ns += max(0, leaves_ns - max(request.arrival_ns, until_ns))
+            until_ns = max(until_ns, leaves_ns)
+        if occupied_ns:
+            capacity += computed * (end_ns - start_ns) / occupied_ns
+    return arrived / capacity if capacity else None
 
 
 def control_noise(requests: list[PrefillRequest], bounds_ns: tuple[int, int, int], tokens_per_s: float, sample_s: float,
@@ -285,12 +324,19 @@ def round_trip(requests: list[PrefillRequest]) -> dict:
             "gib_s_rank": percentile([request.done["transfer_gb_s_rank"] for request in later], 50)}
 
 
-def verdict(closed_cv: float | None, control_cv: float | None, within: float) -> tuple[float | None, str]:
+def past_capacity(load: float | None) -> bool:
+    return load is not None and load >= 1
+
+
+def verdict(closed_cv: float | None, control_cv: float | None, within: float,
+            control_load: float | None = None) -> tuple[float | None, str]:
     """The closed loop's CV over the Poisson control's, and what it says of H4: supported above 1 + within, falsified within
-    it, opposite below 1 - within."""
+    it, opposite below 1 - within; nothing where the control's offered load is past capacity (module docstring)."""
     if closed_cv is None or not control_cv:
         return None, "no queue"
     ratio = closed_cv / control_cv
+    if past_capacity(control_load):
+        return ratio, "past capacity"
     if math.isclose(ratio, 1.0, abs_tol=within):
         return ratio, "falsified"
     return ratio, "supported" if ratio > 1 else "opposite"

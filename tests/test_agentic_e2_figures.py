@@ -95,10 +95,8 @@ class E2FiguresTest(unittest.TestCase):
             row = run.row
             self.assertEqual(len(run.gaps_ms), row["forwards"])
             self.assertAlmostEqual(statistics.fmean(run.gaps_ms), row["iteration_ms_mean"])
-            # A traced run's TTFT leaves out the round that the window leaves out; the others' are summarize.py's.
-            self.assertEqual(len(run.ttft_ms), row["ttft_n"] - (2 if row["repeat"] == 0 else 0), row["run"])
-            if row["repeat"]:
-                self.assertAlmostEqual(summarize.percentile(run.ttft_ms, 50), row["ttft_ms_p50"])
+            self.assertEqual(len(run.ttft_ms), row["ttft_n"], row["run"])
+            self.assertAlmostEqual(summarize.percentile(run.ttft_ms, 50), row["ttft_ms_p50"])
         self.assertEqual(e2_figures.Figures.cost_per_chunk_share([(10.0, 20.0), (20.0, 40.0)]), 2.0)
 
     def test_already_reduced_traces_only_and_nothing_deleted(self):

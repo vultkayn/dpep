@@ -1,9 +1,10 @@
 """E1b's figures of a campaign, from its step logs and trace costs through summarize.py, which defines every metric
 (moe_phase.py: the MoE phase's). Needs matplotlib. From the repository root (native/figures.sh):
     python3 -m agentic_prefill.e1b.figures <results>/e1b/<campaign> [--out <directory>]
-It writes PNGs and figures.md to <campaign>/figures/; the campaign's CSVs are neither read nor written. A figure
-whose data the campaign lacks is listed in figures.md with the reason; one that fails leaves the others, and the exit
-status says so.
+It writes PNGs and figures.md to <campaign>/figures/; the campaign's CSVs are neither read nor written, nor are its traces:
+a window not reduced yet stays so, is left out of the traced figures, and is counted in the output and the reasons
+(e1b_summarize.sh reduces it). A figure whose data the campaign lacks is listed in figures.md with the reason; one that fails
+leaves the others, and the exit status says so.
 
 The propagation, over the runs where one replica prefills (m = 1):
 - propagation: the share of a chunk's added time that reaches the replicas that do not run it;
@@ -34,7 +35,7 @@ SPLIT_LABELS = {"wait": "waiting for the prefill", "graph": "own work, no decode
 FORWARD_LABELS = ("compute before the gather", "transfer", "router", "experts", "other: waits, host")
 NO_SPLIT = ("the traces' kernels do not show the router: reduced before its split was written, or kernel names that "
             "analysis/traces.py does not know")
-NO_TRACES = "no traced window was reduced (trace_costs.jsonl)"
+NO_TRACES = "no traced window was reduced (trace_costs.jsonl): e1b_summarize.sh reduces those left"
 
 
 def from_zero(axis) -> None:
@@ -601,9 +602,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--out", type=Path, help="in place of <campaign>/figures")
     arguments = parser.parse_args(argv)
     campaign_dir = arguments.campaign_dir.resolve()
-    summary = summarize.summarize_campaign(campaign_dir)
+    summary = summarize.summarize_campaign(campaign_dir, reduce_windows=False)
     for problem in summary.problems:
         print(f"not summarized: {problem}", flush=True)
+    if left := summary.windows["counts"].get("not_reduced", 0):
+        print(f"{left} of {summary.windows['counts']['windows']} trace windows not reduced, left out of the traced figures: "
+              f"native/e1b_summarize.sh {campaign_dir.name} reduces them, then draw again", flush=True)
     population = summary.config["population"]
     canvas = Canvas(arguments.out or campaign_dir / "figures",
                     f"E1b {campaign_dir.name}: {len(summary.runs)} of {len(summary.planned)} planned runs; every "

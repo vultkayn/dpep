@@ -43,20 +43,35 @@ Definitions, on the active rank, in ms:
   fit: one point per cell and chunk index j (Δ_launch left out), y = the median Δ_j over its injections, [1, c_j,
   c_j (K_j + c_j/2), K_j].
   Reported: R², |relative error| median and max (over y != 0), n points; a [ms], γ [µs/token], δ [ns/token pair], η
-  [ns/cached token].
+  [ns/cached token]. None of them can be negative physically: a fit that has one misses a cost that depends on c (eager
+  launches), and its split between the terms says nothing.
+- The chunk sizes that H1 and H1b predict (predicted_sizes): from the smallest to the largest full chunk that the group
+  measured, min(c, P) over its cells, in steps of 16. The fit is not used outside them.
 - H1 (h1.csv, test H1), per mixed group, (P, K) and ε of analysis.epsilons, T_dec the median of the group's cells':
   measured: among the c measured at (P, K), the feasible ones (the cell's median Δ max <= ε T_dec), the least TTFT p50
-  and its c; predicted, with the W fit (the chunk fit if the W fit was skipped): for c = 16, 32, ... up to P rounded
-  up to 16, the chunks plan.chunk_split(P, c), K_j cumulative from K, Δ_j predicted; c feasible if max Δ_j <= ε
-  T_dec, TTFT = n T_dec + Σ Δ_j; the least over the feasible c and its c. bound = (δ P (K + P/2) + γ P)(1 + ε)/ε, δ and
-  γ clamped at 0 or above (PROTOCOL.md H1 without η n K); S_first(P) = analysis.ttft_slo_base_s + ttft_slo_per_token_ms
-  P. "H1 holds" if no c is feasible or the predicted least TTFT > S_first, else "H1 fails". In a separate group the
-  decodes wait for every chunk's whole forward (Δ_j = the whole forward > T_dec), so no c meets ε < 1.
-- H1b (h1.csv, test H1b), per mixed group: S_gap = analysis.gap_target_factor T_dec. τ* measured: the largest
-  measured c whose K = 0 cells have every chunk forward's interval <= S_gap; τ* predicted: the largest c (a multiple
-  of 16, <= 4096) with T_dec + Δ_pred(c, K_j = 0) <= S_gap. Per measured K >= 32768: measured, the chunk forwards of c
-  = τ* measured at that K whose interval > S_gap (count / total); predicted, whether T_dec + Δ_pred(τ* predicted, K)
-  > S_gap. "not measured" where the data is missing.
+  and its c; predicted, with the W fit (the chunk fit if the W fit was skipped): for each predicted size c, the chunks
+  plan.chunk_split(P, c), K_j cumulative from K, Δ_j predicted; c feasible if 0 <= Δ_j <= ε T_dec for every j, TTFT =
+  n T_dec + Σ Δ_j; the least over the feasible c and its c. predicted_negative_c: the c left out of it for a Δ_j < 0
+  alone, which a chunk cannot have, and which might have met both bounds (with those Δ_j at 0). S_first(P) =
+  analysis.ttft_slo_base_s + ttft_slo_per_token_ms P. bound = W (1 + ε)/ε, which no feasible c's TTFT is under
+  (PROTOCOL.md H1), W the least of the cells' at (P, K): no chunk size is taken to need less than the cheapest measured.
+  fit_bound, by the fit and without its fixed cost: (δ P (K + P/2) + γ P)(1 + ε)/ε, at least 0; none if a < 0 or η < 0,
+  the terms that it leaves out.
+  Verdict (h1_outcome), from the measured sizes, a larger chunk adding more to its iteration and a smaller one taking
+  more of them. With a feasible measured c: "H1 fails" if its TTFT <= S_first; if it is late, a smaller c is too, and the
+  fit decides for the larger ones ("no verdict" without a fit or with a predicted_negative_c). Without one, the larger c
+  are not feasible either: "H1 holds" if bound > S_first, else "open", as a c below the smallest measured may meet both.
+  What makes H1 hold, the K = 0 control tells (the same P and ε, at_K0 its outcome), as a chunk's own cost (its fixed
+  part: launch, graph; its new tokens) is in both: that cost if H1 holds there too, else the context, H1's claim. "K = 0
+  open" beside it: without the context the bound is not passed, but no measured c meets both either.
+  In a separate group the decodes wait for every chunk's whole forward (Δ_j = the whole forward > T_dec), so no c meets
+  ε < 1.
+- H1b (h1.csv, test H1b), per mixed group, in one clock (budget_clock): a forward's GPU time, its own, if the step log
+  has all of them; else its interval, which holds the launch of the next forward and not its own. T_dec in that clock,
+  S_gap = analysis.gap_target_factor T_dec. τ* measured: the largest measured c whose K = 0 cells have every chunk
+  forward <= S_gap; τ* predicted: the largest predicted size with T_dec + Δ_pred(c, K_j = 0) <= S_gap. Per measured K >=
+  32768: measured, the chunk forwards of c = τ* measured at that K that are > S_gap (count / total); predicted, whether
+  T_dec + Δ_pred(τ* predicted, K) > S_gap. "not measured" where the data is missing.
 - summary.txt ends with the runs not measured (the plan's, per engine) and the failures (failures.jsonl, the
   campaign's whole history): those resolved since (the run measured since; for a failure at no run or at the
   warm-up, a later start of its engine measured runs), one line per engine, status and run; each standing one with
@@ -65,7 +80,7 @@ Definitions, on the active rank, in ms:
 import argparse
 import math
 import statistics
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -76,7 +91,6 @@ from client import engine
 RECORDS_FILE = "records.jsonl"   # run.py's
 NS_PER_MS = 1e6
 PREDICTION_STEP = 16             # H1, H1b: the chunk sizes predicted are multiples of this
-TAU_MAX_TOKENS = 4096            # H1b: the largest chunk size predicted
 H1B_MIN_CONTEXT = 32768          # H1b: K >= 32k (PROTOCOL.md)
 SINGULAR_PIVOT = 1e-10           # a pivot below this, the columns scaled to unit norm: a singular system
 NOT_MEASURED_NAMES = 6           # the runs not measured named per engine up to this many, else counted
@@ -85,7 +99,12 @@ COST_TERMS = ("a", "gamma", "delta", "eta")
 COST_COLUMNS = {"a": ("a_ms", 1.0, "ms"), "gamma": ("gamma_us_per_token", 1e3, "µs/token"),   # from ms per unit
                 "delta": ("delta_ns_per_token_pair", 1e6, "ns/token pair"),
                 "eta": ("eta_ns_per_cached_token", 1e6, "ns/cached token")}
+COST_LABELS = {"gamma": "γ", "delta": "δ", "eta": "η"}
 PHANTOM_TERMS = ("a", "eta")
+CLOCKS = {"gpu_ms": "GPU time", "interval_ms": "wall time"}   # budget_clock's
+H1_FAILS, H1_HOLDS = "H1 fails", "H1 holds"
+H1_FROM_CONTEXT = "H1 holds, from the context"
+H1_WITHOUT_CONTEXT = "H1 holds, at K = 0 too: not from the context"
 SAMPLE = "every chunk forward of every measured injection"
 
 
@@ -453,25 +472,42 @@ def prefill_deltas(coefficients: dict, new_tokens: int, cached_tokens: int, chun
     return deltas
 
 
-def predicted_least_ttft(coefficients: dict, new_tokens: int, cached_tokens: int, epsilon: float,
-                         t_dec: float) -> tuple[float, int] | None:
-    """H1's prediction: (least TTFT, its c) over c = 16, 32, ... up to P rounded up to 16 whose every Δ_j <= ε
-    T_dec, TTFT = n T_dec + Σ Δ_j; None if no c is feasible."""
-    best = None
-    for chunk_tokens in range(PREDICTION_STEP, round_up(new_tokens, PREDICTION_STEP) + 1, PREDICTION_STEP):
+def predicted_sizes(cells: list[Cell]) -> list[int]:
+    """The chunk sizes that the group's fit may predict (module docstring)."""
+    measured = {min(cell.row["c"], cell.row["P"]) for cell in cells}
+    return sorted(measured | set(range(round_up(min(measured), PREDICTION_STEP), max(measured) + 1, PREDICTION_STEP)))
+
+
+def predicted_least_ttft(coefficients: dict, new_tokens: int, cached_tokens: int, epsilon: float, t_dec: float,
+                         sizes: list[int], s_first: float) -> tuple[tuple[float, int] | None, list[int]]:
+    """H1's prediction over the chunk sizes given: ((least TTFT, its c) or None, predicted_negative_c), module
+    docstring."""
+    best, negative = None, []
+    for chunk_tokens in sorted({min(size, new_tokens) for size in sizes}):
         deltas = prefill_deltas(coefficients, new_tokens, cached_tokens, chunk_tokens)
-        if max(deltas) <= epsilon * t_dec:
-            ttft = len(deltas) * t_dec + sum(deltas)
-            if best is None or ttft < best[0]:
-                best = (ttft, chunk_tokens)
-    return best
+        if max(deltas) > epsilon * t_dec:
+            continue
+        ttft = len(deltas) * t_dec + sum(max(delta, 0.0) for delta in deltas)
+        if min(deltas) < 0:
+            if ttft <= s_first:
+                negative.append(chunk_tokens)
+        elif best is None or ttft < best[0]:
+            best = (ttft, chunk_tokens)
+    return best, negative
 
 
-def h1_bound(coefficients: dict, new_tokens: int, cached_tokens: int, epsilon: float) -> float:
-    """(δ P (K + P/2) + γ P)(1 + ε)/ε, δ and γ clamped at 0 or above, in ms."""
-    work = (max(coefficients["delta"], 0.0) * new_tokens * (cached_tokens + new_tokens / 2)
-            + max(coefficients["gamma"], 0.0) * new_tokens)
-    return work * (1 + epsilon) / epsilon
+def measured_bound(cells: list[Cell], epsilon: float) -> float:
+    """H1's bound in ms, from the least W measured over the chunk sizes at one (P, K) (module docstring)."""
+    return min(cell.row["W_ms"] for cell in cells) * (1 + epsilon) / epsilon
+
+
+def h1_fit_bound(coefficients: dict, new_tokens: int, cached_tokens: int, epsilon: float) -> float | None:
+    """(δ P (K + P/2) + γ P)(1 + ε)/ε in ms, at least 0; None if a or η, left out of it, is negative. γ < 0 stays in:
+    without it δ, which makes up for it in the fit, would overstate the work."""
+    if coefficients["a"] < 0 or coefficients["eta"] < 0:
+        return None
+    work = (coefficients["delta"] * new_tokens * (cached_tokens + new_tokens / 2) + coefficients["gamma"] * new_tokens)
+    return max(work, 0.0) * (1 + epsilon) / epsilon
 
 
 def prediction_fit(fits: dict, group: tuple) -> tuple[str | None, dict | None]:
@@ -482,6 +518,21 @@ def prediction_fit(fits: dict, group: tuple) -> tuple[str | None, dict | None]:
     return None, None
 
 
+def h1_outcome(row: dict) -> str:
+    """What an H1 row says by itself, without its K = 0 control (module docstring): H1_FAILS, H1_HOLDS, open or no
+    verdict."""
+    s_first = row["S_first_ms"]
+    if row["measured_least_ttft_p50_ms"] is None:   # no measured c is feasible
+        return H1_HOLDS if row["bound_ms"] > s_first else f"open: c < {row['measured_c'].split()[0]} not measured"
+    if row["measured_least_ttft_p50_ms"] <= s_first:
+        return H1_FAILS
+    if row["fit"] is None:
+        return "no verdict: no fit"
+    if row["predicted_least_ttft_ms"] is not None and row["predicted_least_ttft_ms"] <= s_first:
+        return H1_FAILS
+    return "no verdict: the fit gives a negative added time" if row["predicted_negative_c"] else H1_HOLDS
+
+
 def h1_rows(cells: list[Cell], fits: dict, analysis: dict) -> list[dict]:
     """h1.csv's H1 rows (module docstring): per mixed group, (P, K) and ε."""
     rows = []
@@ -490,6 +541,8 @@ def h1_rows(cells: list[Cell], fits: dict, analysis: dict) -> list[dict]:
             continue
         t_dec = statistics.median(cell.row["T_dec_ms"] for cell in members)
         kind, coefficients = prediction_fit(fits, group)
+        sizes = predicted_sizes(members)
+        at_zero = {}   # (P, ε) → the outcome of the K = 0 control, which sorts first
         for new_tokens, cached in sorted({(cell.row["P"], cell.row["K"]) for cell in members}):
             at = sorted((cell for cell in members if (cell.row["P"], cell.row["K"]) == (new_tokens, cached)),
                         key=lambda cell: cell.row["c"])
@@ -503,15 +556,47 @@ def h1_rows(cells: list[Cell], fits: dict, analysis: dict) -> list[dict]:
                        "measured_feasible_c": " ".join(str(cell.row["c"]) for cell in feasible),
                        "measured_least_ttft_p50_ms": best.row["ttft_ms_p50"] if best else None,
                        "measured_least_ttft_c": best.row["c"] if best else None, "fit": kind,
-                       "predicted_least_ttft_ms": None, "predicted_c": None, "bound_ms": None,
-                       "verdict": "no verdict: no fit"}
+                       "predicted_sizes": f"{sizes[0]}..{sizes[-1]}", "predicted_least_ttft_ms": None,
+                       "predicted_c": None, "predicted_negative_c": None, "bound_ms": measured_bound(at, epsilon),
+                       "fit_bound_ms": None}
                 if coefficients is not None:
-                    predicted = predicted_least_ttft(coefficients, new_tokens, cached, epsilon, t_dec)
+                    predicted, negative = predicted_least_ttft(coefficients, new_tokens, cached, epsilon, t_dec, sizes,
+                                                               s_first)
                     row["predicted_least_ttft_ms"], row["predicted_c"] = predicted if predicted else (None, None)
-                    row["bound_ms"] = h1_bound(coefficients, new_tokens, cached, epsilon)
-                    row["verdict"] = "H1 holds" if predicted is None or predicted[0] > s_first else "H1 fails"
+                    row["predicted_negative_c"] = f"{negative[0]}..{negative[-1]}" if negative else None
+                    row["fit_bound_ms"] = h1_fit_bound(coefficients, new_tokens, cached, epsilon)
+                outcome = h1_outcome(row)
+                if cached == 0:
+                    at_zero[(new_tokens, epsilon)] = outcome
+                row["at_K0"] = control = at_zero.get((new_tokens, epsilon), "not measured")
+                row["verdict"] = (outcome if outcome != H1_HOLDS else H1_WITHOUT_CONTEXT if control == H1_HOLDS
+                                  else H1_FROM_CONTEXT if control == H1_FAILS
+                                  else f"{H1_FROM_CONTEXT} (K = 0 open)" if control.startswith("open")
+                                  else f"H1 holds, cause unknown (K = 0 {control})")
                 rows.append(row)
     return rows
+
+
+def budget_clock(cells: list[Cell]) -> tuple[str, str]:
+    """H1b's clock over a mixed group: the keys of a chunk forward's time and of T_dec in it (module docstring)."""
+    if all(cell.row["T_dec_gpu_ms"] is not None and cell.row["W_gpu_ms"] is not None for cell in cells):
+        return "gpu_ms", "T_dec_gpu_ms"
+    return "interval_ms", "T_dec_ms"
+
+
+def measured_budget(cells: list[Cell], gap_ms: float, key: str) -> int | None:
+    """H1b's rule, at one K: the largest measured c whose every chunk forward takes gap_ms at most (key: budget_clock's);
+    None if none does."""
+    meets = defaultdict(lambda: True)
+    for cell in cells:
+        meets[cell.row["c"]] &= all(chunk[key] <= gap_ms for injection in cell.injections
+                                    for chunk in injection.chunks)
+    return max((c for c, met in meets.items() if met), default=None)
+
+
+def predicted_budget(coefficients: dict, t_dec: float, gap_ms: float, cached: int, sizes: list[int]) -> int | None:
+    """The same by the fit, over the chunk sizes given."""
+    return max((c for c in sizes if t_dec + predict_delta(coefficients, c, cached) <= gap_ms), default=None)
 
 
 def h1b_rows(cells: list[Cell], fits: dict, analysis: dict) -> list[dict]:
@@ -520,31 +605,26 @@ def h1b_rows(cells: list[Cell], fits: dict, analysis: dict) -> list[dict]:
     for group, members in group_cells(cells).items():
         if group[0] != "mixed":
             continue
-        t_dec = statistics.median(cell.row["T_dec_ms"] for cell in members)
+        key, t_dec_key = budget_clock(members)
+        t_dec = statistics.median(cell.row[t_dec_key] for cell in members)
         s_gap = analysis["gap_target_factor"] * t_dec
         kind, coefficients = prediction_fit(fits, group)
-
-        def intervals(chunk_tokens: int, cached: int) -> list[float]:
-            return [chunk["interval_ms"] for cell in members if (cell.row["c"], cell.row["K"]) == (chunk_tokens, cached)
-                    for injection in cell.injections for chunk in injection.chunks]
-
-        at_zero = sorted({cell.row["c"] for cell in members if cell.row["K"] == 0})
-        meeting = [c for c in at_zero if all(interval <= s_gap for interval in intervals(c, 0))]
-        tau_measured = max(meeting) if meeting else None
-        tau_predicted = None
-        if coefficients is not None:
-            meeting_predicted = [c for c in range(PREDICTION_STEP, TAU_MAX_TOKENS + 1, PREDICTION_STEP)
-                                 if t_dec + predict_delta(coefficients, c, 0) <= s_gap]
-            tau_predicted = max(meeting_predicted) if meeting_predicted else None
-        base = {"test": "H1b", "batching": group[0], "B": group[1], "K_d": group[2], "T_dec_ms": t_dec,
-                "S_gap_ms": s_gap, "measured_c_at_K0": " ".join(map(str, at_zero)), "tau_measured": tau_measured,
-                "fit": kind, "tau_predicted": tau_predicted}
+        sizes = predicted_sizes(members)
+        at_zero = [cell for cell in members if cell.row["K"] == 0]
+        tau_measured = measured_budget(at_zero, s_gap, key)
+        tau_predicted = predicted_budget(coefficients, t_dec, s_gap, 0, sizes) if coefficients is not None else None
+        base = {"test": "H1b", "batching": group[0], "B": group[1], "K_d": group[2], "clock": CLOCKS[key],
+                "T_dec_ms": t_dec, "S_gap_ms": s_gap,
+                "measured_c_at_K0": " ".join(map(str, sorted({cell.row["c"] for cell in at_zero}))),
+                "tau_measured": tau_measured, "fit": kind, "predicted_sizes": f"{sizes[0]}..{sizes[-1]}",
+                "tau_predicted": tau_predicted}
         long_contexts = sorted({cell.row["K"] for cell in members if cell.row["K"] >= H1B_MIN_CONTEXT})
         for cached in long_contexts or [None]:
             row = {**base, "K": cached, "violations": None, "chunk_forwards": None, "predicted_violation": None}
-            if cached is not None and tau_measured is not None and (measured := intervals(tau_measured, cached)):
-                row["violations"] = sum(interval > s_gap for interval in measured)
-                row["chunk_forwards"] = len(measured)
+            times = [chunk[key] for cell in members if (cell.row["c"], cell.row["K"]) == (tau_measured, cached)
+                     for injection in cell.injections for chunk in injection.chunks]
+            if times:
+                row["violations"], row["chunk_forwards"] = sum(time > s_gap for time in times), len(times)
             if cached is not None and tau_predicted is not None:
                 row["predicted_violation"] = t_dec + predict_delta(coefficients, tau_predicted, cached) > s_gap
             rows.append(row)
@@ -701,12 +781,31 @@ def coefficient_text(fit: dict, names: tuple[str, ...], labels: dict[str, str]) 
     return ", ".join(parts)
 
 
+def negative_terms(fit: dict) -> list[str]:
+    """The labels of a cost fit's negative coefficients (module docstring)."""
+    return [COST_LABELS.get(name, name) for name in COST_TERMS if fit.get("coefficients", {}).get(name, 0.0) < 0]
+
+
 def fit_quality(fit: dict, n_parameters: int) -> str:
     r2 = "-" if fit["R2"] is None else f"{fit['R2']:.4f}"
     errors = ("-" if fit["rel_error_median"] is None
               else f"median {fit['rel_error_median']:.1%}, max {fit['rel_error_max']:.1%}")
     exact = " (as many points as parameters: exact by construction)" if fit["points"] == n_parameters else ""
     return f"{fit['points']} points{exact}, R² {r2}, |rel. error| {errors}"
+
+
+def h1_tally(summary: Summary) -> list[str]:
+    """H1's verdicts over the rows with a context, counted; and what eager chunks do to them."""
+    verdicts = Counter(row["verdict"] for row in summary.h1 if row["K"] > 0)
+    if not verdicts:
+        return []
+    lines = ["  at K > 0: " + "; ".join(f"{count} {verdict}" for verdict, count in verdicts.most_common())]
+    shares = [cell.row["chunk_graph_share"] for cell in summary.cells if cell.group[0] == "mixed"]
+    eager = sum(share is not None and share < 1 for share in shares)
+    if eager and any(verdict != H1_FAILS and not verdict.startswith(H1_FROM_CONTEXT) for verdict in verdicts):
+        lines.append(f"  {eager} of {len(shares)} mixed cells ran chunks eagerly: their launch is part of a chunk's own "
+                     "cost; small_graphs and qwen35_small_graphs, all on prefill graphs, take it away")
+    return lines
 
 
 def describe(summary: Summary) -> str:
@@ -748,11 +847,13 @@ def describe(summary: Summary) -> str:
                 f"{row['engine']} P{row['P']} K{row['K']}" for row in unexpected))
         lines += ["", "fits, per chunk Δ = a + γ c + δ c (K_j + c/2) + η K_j (W: one point per cell, y = its median W; "
                       "chunk: one point per cell and chunk index, y = the median Δ_j):"]
-        labels = {"gamma": "γ", "delta": "δ", "eta": "η"}
         for (group, kind), fit in summary.fits.items():
             lines.append(f"  {group_label(group)} {kind}: " + (
-                f"{fit_quality(fit, len(COST_TERMS))}: {coefficient_text(fit, COST_TERMS, labels)}"
+                f"{fit_quality(fit, len(COST_TERMS))}: {coefficient_text(fit, COST_TERMS, COST_LABELS)}"
                 if "coefficients" in fit else f"skipped: {fit['reason']}"))
+            if negative := negative_terms(fit):
+                lines.append(f"    {', '.join(negative)} < 0, not physical: the model misses a cost that depends on c "
+                             "(eager launches); read its sums, not its terms")
     if summary.phantom_medians:
         lines += ["", "phantoms (Δ = a phantom's median interval over its decode forwards with B + 1 decodes, after "
                       "its settle, - T_dec; median over the phantoms per K):"]
@@ -768,8 +869,10 @@ def describe(summary: Summary) -> str:
     analysis = config["analysis"]
     if summary.h1 or any(cell.group[0] != "mixed" for cell in summary.cells):
         lines += ["", f"H1 (T_dec the group's median; feasible: Δ_max <= ε T_dec; S_first = "
-                      f"{analysis['ttft_slo_base_s']} s + {analysis['ttft_slo_per_token_ms']} ms x P; bound = "
-                      "(δ P (K + P/2) + γ P)(1 + ε)/ε):"]
+                      f"{analysis['ttft_slo_base_s']} s + {analysis['ttft_slo_per_token_ms']} ms x P; bound = the "
+                      "least W measured x (1 + ε)/ε; predicted over the chunk sizes measured, no further. H1's claim is a "
+                      "\"holds\" from the context; open: no measured c meets both, a smaller one may):"]
+        lines += h1_tally(summary)
         for row in summary.h1:
             measured = (f"measured c {row['measured_least_ttft_c']} TTFT p50 "
                         f"{format_number(row['measured_least_ttft_p50_ms'])}"
@@ -778,10 +881,12 @@ def describe(summary: Summary) -> str:
             if row["fit"] is None:
                 predicted = "predicted: no fit"
             elif row["predicted_c"] is None:
-                predicted = f"predicted ({row['fit']} fit) no c of {PREDICTION_STEP}..{row['P']} feasible"
+                predicted = f"predicted ({row['fit']} fit) no c of {row['predicted_sizes']} feasible"
             else:
                 predicted = (f"predicted ({row['fit']} fit) c {row['predicted_c']} TTFT "
                              f"{format_number(row['predicted_least_ttft_ms'])}")
+            if row["predicted_negative_c"]:
+                predicted += f", c {row['predicted_negative_c']} left out (Δ < 0)"
             lines.append(f"  {group_label((row['batching'], row['B'], row['K_d']))} P{row['P']} K{row['K']} "
                          f"ε {row['epsilon']}: {measured}; {predicted}; bound {format_number(row['bound_ms'])}; "
                          f"S_first {format_number(row['S_first_ms'])}: {row['verdict']}")
@@ -791,7 +896,8 @@ def describe(summary: Summary) -> str:
                              "the forward > T_dec), so no c meets ε < 1")
     if summary.h1b:
         lines += ["", f"H1b (S_gap = {analysis['gap_target_factor']} T_dec; τ* measured over the K = 0 cells, "
-                      f"predicted over c = {PREDICTION_STEP}..{TAU_MAX_TOKENS}):"]
+                      "predicted over the chunk sizes measured; a forward's GPU time, or its wall interval, which holds "
+                      "the next one's launch, where the step log lacks it):"]
         by_group = defaultdict(list)
         for row in summary.h1b:
             by_group[(row["batching"], row["B"], row["K_d"])].append(row)
@@ -802,8 +908,9 @@ def describe(summary: Summary) -> str:
                             if first["measured_c_at_K0"] else "not measured (no K = 0 cell)")
             tau_predicted = (f"{first['tau_predicted']} ({first['fit']} fit)" if first["tau_predicted"] is not None
                              else "none" if first["fit"] else "no fit")
-            lines.append(f"  {group_label(group)}: S_gap {format_number(first['S_gap_ms'])}; τ* measured "
-                         f"{tau_measured}, predicted {tau_predicted}")
+            tau_predicted += f" of {first['predicted_sizes']}" if first["fit"] else ""
+            lines.append(f"  {group_label(group)}, {first['clock']}: S_gap {format_number(first['S_gap_ms'])}; τ* "
+                         f"measured {tau_measured}, predicted {tau_predicted}")
             for row in rows:
                 if row["K"] is None:
                     lines.append(f"    K >= {H1B_MIN_CONTEXT}: not measured")

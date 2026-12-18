@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy
 
@@ -72,6 +73,14 @@ class FiguresOfACampaignTest(unittest.TestCase):
         for field in ("- Answers:", "- x:", "- y:", "- Reading:", "- Sample:"):
             self.assertEqual(index.count(field), len(NAMES), field)
 
+    def test_a_ratio_past_capacity_is_crossed_out(self):
+        for load, crossed in ((1.2, True), (0.7, False)):
+            with mock.patch.object(metrics, "offered_load", return_value=load), \
+                    mock.patch.object(figures.Figures, "save", autospec=True) as save:
+                draw(self.campaign, out=self.root / f"load{load}")
+            handles = next(call.kwargs["handles"] for call in save.call_args_list if call.args[2] == "cv_vs_load")
+            self.assertEqual(any("past capacity" in handle.get_label() for handle in handles), crossed, load)
+
     def test_without_the_control_its_test_is_skipped(self):
         copy = self.root / "copy" / "test"
         shutil.copytree(self.campaign, copy)
@@ -111,14 +120,6 @@ class QuantitiesTest(unittest.TestCase):
         queue, _ = metrics.queue_series(requests, *window, sample_s)
         return figures.Run(0, "c", "closed", 1.0, None, 0, window_s[0], window_s[1] - window_s[0],
                            {"requests": requests, "window": window}, queue, queue)
-
-    def test_growth(self):
-        # 100 tokens arrive at 1 s, computed at 2 s; 300 at 6 s, never computed; the window is [0, 8) s.
-        requests = [prefill_request(1.0, [(2.0, 100)]), prefill_request(6.0, [(20.0, 300)])]
-        result = figures.growth(self.run_of(requests, (0.0, 8.0)))
-        self.assertAlmostEqual(result["backlog"], 300 / 400)   # Q_P 0 at the start, 300 at the end
-        self.assertAlmostEqual(result["demand"], 300 / 100)
-        self.assertEqual(figures.growth(self.run_of([], (0.0, 8.0))), {"backlog": None, "demand": None})
 
     def test_bursts_and_trends(self):
         ramp = numpy.arange(10.0)

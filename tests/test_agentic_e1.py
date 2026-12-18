@@ -537,7 +537,7 @@ class E1SummarizeTest(unittest.TestCase):
         analysis = CONFIG["analysis"]
         rows = self.summary.h1
         self.assertEqual(len(rows), 2 * 3 * 3)   # mixed: P x K x ε
-        verdicts = set()
+        verdicts, outcomes = set(), {}
         for row in rows:
             new_tokens, cached, epsilon = row["P"], row["K"], row["epsilon"]
             # Measured: the measured c whose every Δ_j <= ε T_dec, the least TTFT.
@@ -553,9 +553,11 @@ class E1SummarizeTest(unittest.TestCase):
                 self.assertClose(row["measured_least_ttft_p50_ms"], min(feasible)[0])
             else:
                 self.assertIsNone(row["measured_least_ttft_c"])
-            # Predicted, over c = 16, 32, ...: the fitted coefficients are TRUE's.
+            # Predicted, over the chunk sizes measured, 64 to 2000 (c = 2048 at P = 2000), in steps of 16: the fitted
+            # coefficients are TRUE's.
+            self.assertEqual(row["predicted_sizes"], "64..2000")
             predicted = []
-            for chunk_tokens in range(16, summarize.round_up(new_tokens, 16) + 1, 16):
+            for chunk_tokens in {min(c, new_tokens) for c in (*range(64, 2001, 16), 512, 2000)}:
                 ttft, deltas = true_ttft_and_deltas(TRUE, new_tokens, cached, chunk_tokens)
                 if max(deltas) <= epsilon * T_DEC:
                     predicted.append((ttft, chunk_tokens))
@@ -567,12 +569,33 @@ class E1SummarizeTest(unittest.TestCase):
                 self.assertIsNone(row["predicted_c"], row)
             bound = (TRUE["delta"] * new_tokens * (cached + new_tokens / 2) + TRUE["gamma"] * new_tokens) \
                 * (1 + epsilon) / epsilon
-            self.assertClose(row["bound_ms"], bound, 1e-3)
+            self.assertClose(row["fit_bound_ms"], bound, 1e-3)
             s_first = 1000 * analysis["ttft_slo_base_s"] + analysis["ttft_slo_per_token_ms"] * new_tokens
             self.assertEqual(row["S_first_ms"], s_first)
-            self.assertEqual(row["verdict"], "H1 holds" if not predicted or min(predicted)[0] > s_first else "H1 fails")
+            self.assertIsNone(row["predicted_negative_c"])
+            # The verdict against the true model, at every c from 1: H1 fails only where one meets both bounds, and holds
+            # only where none does.
+            truth = any(ttft <= s_first and max(deltas) <= epsilon * T_DEC
+                        for ttft, deltas in (true_ttft_and_deltas(TRUE, new_tokens, cached, c)
+                                             for c in range(1, new_tokens + 1, 3)))
+            least_w = min(sum(true_ttft_and_deltas(TRUE, new_tokens, cached, c)[1]) for c in (64, 512, 2048))
+            self.assertClose(row["bound_ms"], least_w * (1 + epsilon) / epsilon)
+            outcome = summarize.h1_outcome(row)
+            if outcome == summarize.H1_FAILS:
+                self.assertTrue(truth, row)
+            elif outcome == summarize.H1_HOLDS:
+                self.assertFalse(truth, row)
+            else:
+                self.assertEqual(outcome, "open: c < 64 not measured")
+            outcomes[new_tokens, cached, epsilon] = outcome
+            self.assertEqual(row["at_K0"], outcomes[new_tokens, 0, epsilon])
             verdicts.add(row["verdict"])
-        self.assertEqual(verdicts, {"H1 holds", "H1 fails"})   # the model's coefficients exercise both
+        self.assertEqual({outcome for outcome in outcomes.values()},   # the model's coefficients exercise the three
+                         {summarize.H1_FAILS, summarize.H1_HOLDS, "open: c < 64 not measured"})
+        tally = self.text.split("  at K > 0: ")[1].split("\n")[0]
+        for verdict in verdicts:
+            count = sum(row["verdict"] == verdict for row in rows if row["K"] > 0)
+            self.assertTrue(not count or f"{count} {verdict}" in tally, (verdict, tally))
         # a = 2 ms > 0.1 T_dec: no c is feasible at ε = 0.1.
         self.assertTrue(all(row["predicted_c"] is None for row in rows if row["epsilon"] == 0.1))
         self.assertIn("separate B8 Kd16384: the decodes wait for every chunk's whole forward", self.text)
@@ -585,19 +608,90 @@ class E1SummarizeTest(unittest.TestCase):
         meeting = [c for c in (64, 512, 2048) if all(T_DEC + delta <= s_gap for new_tokens in (1000, 2000)
                                                      for delta in true_ttft_and_deltas(TRUE, new_tokens, 0, c)[1])]
         self.assertEqual(max(meeting), 512)
-        predicted = max(c for c in range(16, 4097, 16) if T_DEC + true_delta(TRUE, c, 0) <= s_gap)
+        # The GPU time is GPU_SHARE of every interval here, T_dec's too: the measured budget is the same in both clocks;
+        # the predicted one adds the fit's wall time to the GPU's T_dec.
+        predicted = max(c for c in range(64, 2001, 16)
+                        if GPU_SHARE * T_DEC + true_delta(TRUE, c, 0) <= GPU_SHARE * s_gap)
         for row in rows:
             self.assertEqual((row["tau_measured"], row["tau_predicted"]), (512, predicted))
-            self.assertClose(row["S_gap_ms"], s_gap, 1e-9)
+            self.assertEqual((row["clock"], row["predicted_sizes"]), ("GPU time", "64..2000"))
+            self.assertClose(row["S_gap_ms"], GPU_SHARE * s_gap, 1e-9)
             intervals = [T_DEC + delta for new_tokens in (1000, 2000) for _ in range(2)
                          for delta in true_ttft_and_deltas(TRUE, new_tokens, row["K"], 512)[1]]
             self.assertEqual((row["violations"], row["chunk_forwards"]),
                              (sum(interval > s_gap for interval in intervals), len(intervals)))
-            self.assertEqual(row["predicted_violation"], T_DEC + true_delta(TRUE, predicted, row["K"]) > s_gap)
+            self.assertEqual(row["predicted_violation"],
+                             GPU_SHARE * T_DEC + true_delta(TRUE, predicted, row["K"]) > GPU_SHARE * s_gap)
         self.assertEqual([(row["violations"], row["chunk_forwards"]) for row in rows], [(0, 12), (12, 12)])
-        self.assertIn(f"τ* measured 512, predicted {predicted} (W fit)", self.text)
+        self.assertIn(f"mixed B8 Kd16384, GPU time: S_gap 90; τ* measured 512, predicted {predicted} (W fit) of 64..2000",
+                      self.text)
         self.assertIn("K 65536: measured 12/12 chunk forwards of c 512 over S_gap; predicted c "
                       f"{predicted} over S_gap", self.text)
+
+    def test_a_fit_is_not_used_outside_the_chunk_sizes_measured(self):
+        # γ < 0, as a mix of eager and graph chunks gives: past the measured sizes the added time falls below 0, and the
+        # TTFT with it, which would break H1.
+        fit = {"a": 130.0, "gamma": -0.04, "delta": 1e-7, "eta": 0.0}
+        self.assertLess(sum(summarize.prefill_deltas(fit, 4000, 0, 4000)) + T_DEC, 0)
+        for sizes, best, negative in (([512, 2048], None, []),             # Δ > ε T_dec at every size measured
+                                      ([512, 2048, 4000], None, [4000])):  # Δ < 0: left out, and said
+            self.assertEqual(summarize.predicted_least_ttft(fit, 4000, 0, 0.5, T_DEC, sizes, 3000.0), (best, negative))
+        # A negative Δ that could not break H1 either way (its least TTFT, n T_dec, past S_first) is not reported.
+        self.assertEqual(summarize.predicted_least_ttft(fit, 4000, 0, 0.5, T_DEC, [4000], T_DEC / 2), (None, []))
+        self.assertEqual(summarize.negative_terms({"coefficients": fit}), ["γ"])
+        self.assertEqual(summarize.negative_terms({"points": 1, "reason": "x"}), [])
+        # The bound keeps a negative γ, and has none when a term that it leaves out is negative.
+        work = 2e-6 * 4000 * 34000 - 0.04 * 4000
+        self.assertClose(summarize.h1_fit_bound({**fit, "delta": 2e-6}, 4000, 32000, 0.25), work * 5)
+        self.assertEqual(summarize.h1_fit_bound(fit, 4000, 0, 0.25), 0.0)
+        self.assertIsNone(summarize.h1_fit_bound({**fit, "a": -1.0}, 4000, 0, 0.25))
+
+    def test_h1s_outcome_and_its_k0_control(self):
+        fails, holds = summarize.H1_FAILS, summarize.H1_HOLDS
+        row = {"S_first_ms": 2000.0, "fit": "W", "measured_c": "64 512", "bound_ms": 1000.0,
+               "measured_least_ttft_p50_ms": None, "predicted_least_ttft_ms": None, "predicted_negative_c": None}
+        # No measured c is feasible: the bound decides, whatever a fit predicts against the measurements.
+        for values, outcome in (({}, "open: c < 64 not measured"), ({"bound_ms": 2001.0}, holds),
+                                ({"fit": None, "bound_ms": 2001.0}, holds),
+                                ({"predicted_least_ttft_ms": 500.0}, "open: c < 64 not measured")):
+            self.assertEqual(summarize.h1_outcome({**row, **values}), outcome, values)
+        # One is: in time, or late, and then the fit tells of the larger ones.
+        late = {**row, "measured_least_ttft_p50_ms": 2200.0}
+        for values, outcome in (({"measured_least_ttft_p50_ms": 1900.0, "fit": None}, fails), ({}, holds),
+                                ({"fit": None}, "no verdict: no fit"), ({"predicted_least_ttft_ms": 2000.0}, fails),
+                                ({"predicted_least_ttft_ms": 2100.0}, holds),
+                                ({"predicted_negative_c": "96..160"}, "no verdict: the fit gives a negative added time"),
+                                ({"predicted_negative_c": "96..160", "predicted_least_ttft_ms": 900.0}, fails)):
+            self.assertEqual(summarize.h1_outcome({**late, **values}), outcome, values)
+
+        def verdicts(base_s: float, cells: list[summarize.Cell]) -> set[str]:
+            analysis = {**CONFIG["analysis"], "epsilons": [0.1], "ttft_slo_base_s": base_s, "ttft_slo_per_token_ms": 0.0}
+            return {row["verdict"] for row in summarize.h1_rows(cells, self.summary.fits, analysis) if row["K"] == 65536}
+
+        # P = 2000, ε = 0.1, where no measured c is feasible: the bounds are 11 W, W 86 ms at K = 0 and 348 ms at 64K.
+        mixed = [cell for cell in self.summary.cells if cell.row["batching"] == "mixed" and cell.row["P"] == 2000]
+        self.assertEqual(verdicts(0.5, mixed), {summarize.H1_WITHOUT_CONTEXT})
+        self.assertEqual(verdicts(2.0, mixed), {f"{summarize.H1_FROM_CONTEXT} (K = 0 open)"})
+        self.assertEqual(verdicts(0.5, [cell for cell in mixed if cell.row["K"] > 0]),
+                         {"H1 holds, cause unknown (K = 0 not measured)"})
+        # K = 0 feasible and in time, K = 64K past its bound: the context.
+        at_zero = [summarize.Cell({**cell.row, "delta_max_ms": 1.0} if cell.row["K"] == 0 else cell.row, cell.injections)
+                   for cell in mixed]
+        self.assertEqual(verdicts(2.0, at_zero), {summarize.H1_FROM_CONTEXT})
+
+    def test_h1b_counts_an_eager_chunks_own_time(self):
+        # A prefill of one eager chunk: its launch falls in the interval of the forward before, so its own is short.
+        def cell(chunk_tokens: int, interval_ms: float, gpu_ms: float | None) -> summarize.Cell:
+            chunks = [{"interval_ms": interval_ms, "gpu_ms": gpu_ms}]
+            return summarize.Cell({"batching": "mixed", "B": 8, "K_d": 0, "c": chunk_tokens, "P": 2000, "K": 0,
+                                   "T_dec_ms": 14.0, "T_dec_gpu_ms": None if gpu_ms is None else 13.0,
+                                   "W_gpu_ms": None if gpu_ms is None else gpu_ms - 13.0},
+                                  [summarize.Injection({}, chunks, [])])
+
+        for gpu, clock, tau, s_gap in ((True, "GPU time", 64, 65.0), (False, "wall time", 2048, 70.0)):
+            cells = [cell(64, 20.0, 19.0 if gpu else None), cell(2048, 30.0, 140.0 if gpu else None)]
+            row, = summarize.h1b_rows(cells, {}, {"gap_target_factor": 5})
+            self.assertEqual((row["clock"], row["tau_measured"], row["S_gap_ms"]), (clock, tau, s_gap))
 
     def test_summary_text_and_csvs(self):
         text = self.text

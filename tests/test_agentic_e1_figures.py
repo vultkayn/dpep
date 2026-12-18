@@ -133,30 +133,33 @@ class E1FigureNumbersTest(unittest.TestCase):
                 least = min(sum(true_ttft_and_deltas(TRUE, new_tokens, cached, c)[1]) for c in (64, 512, 2048))
                 for epsilon in (0.1, 0.5):
                     cells = self.cells(batching="mixed", P=new_tokens, K=cached)
-                    self.assertClose(figures.measured_bound(cells, epsilon), least * (1 + epsilon) / epsilon)
+                    self.assertClose(summarize.measured_bound(cells, epsilon), least * (1 + epsilon) / epsilon)
 
     def test_the_budgets(self):
-        s_gap = 5 * T_DEC
+        s_gap, sizes = 5 * T_DEC, summarize.predicted_sizes(self.cells(batching="mixed"))
+        self.assertEqual((sizes[0], sizes[-1]), (64, 2000))
         row = next(row for row in self.summary.h1b if row["batching"] == "mixed")
         mixed = self.cells(batching="mixed")
-        # At K = 0 it is summary.txt's tau*, the wall-time rule; at K: the largest c whose every chunk meets S_gap.
-        self.assertEqual(figures.measured_budget([cell for cell in mixed if cell.row["K"] == 0], s_gap),
-                         row["tau_measured"])
+        # At K = 0 it is summary.txt's tau*; at K: the largest c whose every chunk meets S_gap.
+        self.assertEqual(summarize.budget_clock(mixed), ("gpu_ms", "T_dec_gpu_ms"))
+        self.assertEqual(summarize.measured_budget([cell for cell in mixed if cell.row["K"] == 0], GPU_SHARE * s_gap,
+                                                   "gpu_ms"), row["tau_measured"])
         for cached in (0, 32768, 65536):
             expected = max((c for c in (64, 512, 2048) if all(
                 T_DEC + delta <= s_gap for new_tokens in (1000, 2000)
                 for delta in true_ttft_and_deltas(TRUE, new_tokens, cached, c)[1])), default=None)
             at = [cell for cell in mixed if cell.row["K"] == cached]
-            self.assertEqual(figures.measured_budget(at, s_gap), expected, cached)
+            self.assertEqual(summarize.measured_budget(at, s_gap, "interval_ms"), expected, cached)
             # GPU time is 0.9 of the interval here, and T_dec's too.
-            self.assertEqual(figures.measured_budget(at, GPU_SHARE * s_gap, "gpu_ms"), expected, cached)
-        self.assertEqual([figures.measured_budget([cell for cell in mixed if cell.row["K"] == cached], s_gap)
-                          for cached in (0, 65536)], [512, 64])
+            self.assertEqual(summarize.measured_budget(at, GPU_SHARE * s_gap, "gpu_ms"), expected, cached)
+        self.assertEqual([summarize.measured_budget([cell for cell in mixed if cell.row["K"] == cached], s_gap,
+                                                    "interval_ms") for cached in (0, 65536)], [512, 64])
         _, coefficients = summarize.prediction_fit(self.summary.fits, ("mixed", 8, 16384))
-        self.assertEqual(figures.predicted_budget(coefficients, T_DEC, s_gap, 0), row["tau_predicted"])
+        self.assertEqual(summarize.predicted_budget(coefficients, GPU_SHARE * T_DEC, GPU_SHARE * s_gap, 0, sizes),
+                         row["tau_predicted"])
         for cached in (0, 40000, 65536):
-            self.assertEqual(figures.predicted_budget(coefficients, T_DEC, s_gap, cached),
-                             max((c for c in range(16, 4097, 16) if T_DEC + true_delta(TRUE, c, cached) <= s_gap),
+            self.assertEqual(summarize.predicted_budget(coefficients, T_DEC, s_gap, cached, sizes),
+                             max((c for c in range(64, 2001, 16) if T_DEC + true_delta(TRUE, c, cached) <= s_gap),
                                  default=None))
 
     def test_the_context_part_of_a_chunk(self):

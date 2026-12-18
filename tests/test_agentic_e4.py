@@ -342,6 +342,44 @@ class E4MetricsTest(unittest.TestCase):
         self.assertAlmostEqual(result["transfer_ms_p50"], 4.0)
         self.assertEqual([metrics.verdict(cv, 1.0, 0.1)[1] for cv in (1.05, 1.5, 0.5, None)],
                          ["falsified", "supported", "opposite", "no queue"])
+        self.assertEqual([metrics.verdict(cv, 1.0, 0.1, 1.0) for cv in (1.05, 0.5, None)],
+                         [(1.05, "past capacity"), (0.5, "past capacity"), (None, "no queue")])
+        self.assertEqual(metrics.verdict(0.5, 1.0, 0.1, 0.95), (0.5, "opposite"))
+
+    def test_the_growth(self):
+        # 100 tokens arrive at 1 s, computed at 2 s; 300 at 6 s, never computed; the window is [0, 8) s.
+        requests = [prefill_request(1.0, [(2.0, 100)]), prefill_request(6.0, [(20.0, 300)])]
+        series, _ = metrics.queue_series(requests, 0, 8 * NS, 0.5)
+        result = metrics.growth(requests, series, 0, 8 * NS)
+        self.assertAlmostEqual(result["growth"], 300 / 400)   # Q_P 0 at the start, 300 at the end
+        self.assertAlmostEqual(result["demand"], 300 / 100)
+        self.assertEqual(metrics.growth([], series, 0, 8 * NS), {"growth": None, "demand": None})
+
+    def test_the_offered_load(self):
+        # A first-come server of 1,000 tokens/s: the load that its arrivals offer, below and past its capacity, over a
+        # window that opens 180 s into the run.
+        rng, window = numpy.random.default_rng(4), (180 * NS, 480 * NS)
+        for load in (0.5, 0.8, 1.2, 1.5):
+            times, free, requests = numpy.sort(rng.uniform(0, 480, round(load * 480 / 0.5))), 0.0, []
+            for at in times:
+                tokens = int(rng.integers(100, 900))
+                free = max(free, at) + tokens / 1000
+                requests.append(prefill_request(at, [(free, tokens)]))
+            found = metrics.offered_load(requests, *window)
+            self.assertAlmostEqual(found, load, delta=0.1)
+            self.assertEqual(metrics.past_capacity(found), load > 1)
+        # Two servers, worked by hand, the window [0, 10) s: 300 tokens in 3 s of work, 100 tokens in 2 s. Their paces, 100
+        # and 50 tokens/s, would compute 1,500.
+        first = [prefill_request(1.0, [(2.0, 100), (3.0, 100)]), prefill_request(8.0, [(9.0, 100)])]
+        second = prefill_request(4.0, [(6.0, 100)])
+        second.server = 1
+        self.assertAlmostEqual(metrics.offered_load(sorted([*first, second], key=lambda r: r.arrival_ns), 0, 10 * NS),
+                               400 / 1500)
+        # One never computed (aborted) keeps its server occupied: 100 tokens in 9 s.
+        stuck = [prefill_request(1.0, [(2.0, 100)]), metrics.PrefillRequest("r", 0, 2 * NS, 500, 500, 1, {})]
+        self.assertAlmostEqual(metrics.offered_load(stuck, 0, 10 * NS), 600 / (100 * 10 / 9))
+        self.assertIsNone(metrics.offered_load([], 0, NS))
+        self.assertFalse(metrics.past_capacity(None))
 
     def test_the_control_has_the_closed_runs_requests(self):
         closed_run = {"start_ns": 0, "warmup_end_ns": 10 * NS, "measured_end_ns": 30 * NS, "stop_ns": 35 * NS, "rate": 1.0}
@@ -457,6 +495,8 @@ class E4RunTest(unittest.TestCase):
         self.assertEqual(set(rows), {"closed", "open", "poisson"})
         self.assertEqual(rows["closed"]["requests_without_prefill"], "0")
         self.assertGreater(float(rows["closed"]["q_tokens_mean"]), 0)
+        self.assertTrue(all(float(row["offered_load"]) > 0 and row["q_growth"] for row in rows.values()))
+        self.assertIn("load closed/open/poisson", text)
         # What each later turn recomputes is the previous output, no more.
         self.assertAlmostEqual(float(rows["closed"]["round_trip_recomputed"]),
                                float(rows["closed"]["round_trip_previous_output"]), delta=1e-6)

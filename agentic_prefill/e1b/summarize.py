@@ -470,9 +470,10 @@ class Summary:
     moe_cells: list[dict]        # moe.csv's
 
 
-def summarize_campaign(campaign_dir: Path) -> Summary:
+def summarize_campaign(campaign_dir: Path, reduce_windows: bool = True) -> Summary:
     """Every measured run with a run record (module docstring); a run whose step rows do not fit its records is
-    reported in problems, not summarized, and so is a traced window that does not."""
+    reported in problems, not summarized, and so is a traced window that does not. reduce_windows: first reduce the
+    trace windows left, which deletes their traces (unless keep_traces); else they count as not reduced."""
     raw_config = e1b_plan.read_config(campaign_dir / "e1b.yaml")
     config = e1b_plan.campaign_config(raw_config, campaign_dir.name)
     campaign_plan = e1b_plan.plan(raw_config, campaign_dir.name)
@@ -487,7 +488,7 @@ def summarize_campaign(campaign_dir: Path) -> Summary:
     for records_path in sorted(campaign_dir.glob(f"*/{windows.RECORDS_FILE}")):
         engine_dir_path = records_path.parent
         engine_dir = engine_dir_path.name
-        if moe_layers is not None:
+        if reduce_windows and moe_layers is not None:
             windows.reduce_windows(engine_dir_path, moe_layers, config["keep_traces"], only_with_traces=True)
         records = windows.read_jsonl(records_path)
         measured = [record for record in records if record["record"] == "run" and record["kind"] != "warmup"]

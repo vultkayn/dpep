@@ -64,27 +64,6 @@ def largest_gap(cell: summarize.Cell) -> float | None:
     return statistics.median(gaps) / cell.row["T_dec_ms"] - 1 if gaps else None
 
 
-def measured_bound(cells: list[summarize.Cell], epsilon: float) -> float:
-    """H1's bound W (1 + epsilon) / epsilon in ms, W the least measured over the chunk sizes at one (P, K)."""
-    return min(cell.row["W_ms"] for cell in cells) * (1 + epsilon) / epsilon
-
-
-def measured_budget(cells: list[summarize.Cell], gap_ms: float, key: str = "interval_ms") -> int | None:
-    """H1b's rule, at one K: the largest measured c whose every chunk forward takes gap_ms at most (key: interval_ms,
-    the wall time, or gpu_ms); None if none does."""
-    meets = defaultdict(lambda: True)
-    for cell in cells:
-        meets[cell.row["c"]] &= all(chunk[key] <= gap_ms for injection in cell.injections
-                                    for chunk in injection.chunks)
-    return max((c for c, met in meets.items() if met), default=None)
-
-
-def predicted_budget(coefficients: dict, t_dec: float, gap_ms: float, cached: int) -> int | None:
-    """The same by the fit, over the multiples of 16 up to 4,096."""
-    return max((c for c in range(summarize.PREDICTION_STEP, summarize.TAU_MAX_TOKENS + 1, summarize.PREDICTION_STEP)
-                if t_dec + summarize.predict_delta(coefficients, c, cached) <= gap_ms), default=None)
-
-
 def context_parts(cells: list[summarize.Cell], clock: str) -> list[tuple[int, bool | None, float]]:
     """(K, graph, ms) of one chunk size: delta(c, K) - delta(c, 0), the median over the near-full chunks paired by P and
     index with the K = 0 one that ran the same way (graph or eager)."""
@@ -402,8 +381,7 @@ class Figures:
         new_tokens, contexts, epsilons = (sorted({key[index] for key in rows}) for index in (0, 1, 2))
         figure, axes = self.canvas.grid(len(new_tokens), len(epsilons), width=3.4, height=2.9, sharex=True,
                                         sharey=True)
-        bounds = {(P, K, epsilon): measured_bound(self.select(batching="mixed", P=P, K=K), epsilon) / 1e3
-                  for P, K, epsilon in rows}
+        bounds = {key: row["bound_ms"] / 1e3 for key, row in rows.items()}
         values = ([row[key] / 1e3 for row in rows.values()
                    for key in ("measured_least_ttft_p50_ms", "predicted_least_ttft_ms") if (row[key] or 0) > 0]
                   + [bound for bound in bounds.values() if bound > 0] + [self.first_target(P) for P in new_tokens])
@@ -419,12 +397,12 @@ class Figures:
                 axis.fill_between(*zip(*bound), bottom, color=GRAY, alpha=0.16, linewidth=0, zorder=0)
                 axis.plot(*zip(*bound), color=GRAY, linewidth=1.5, marker="." if len(bound) == 1 else "")
                 self.canvas.reference(axis, "S_first", y=self.first_target(P))
-                predicted = [(K, value["predicted_least_ttft_ms"]) for K, value in at]
-                drawn = [value / 1e3 if (value or 0) > 0 else math.nan for _, value in predicted]
-                axis.plot([K for K, _ in predicted], drawn, color=BLUE, linewidth=1.5,
+                drawn = [math.nan if value["predicted_c"] is None else value["predicted_least_ttft_ms"] / 1e3
+                         for _, value in at]
+                axis.plot([K for K, _ in at], drawn, color=BLUE, linewidth=1.5,
                           marker="." if sum(not math.isnan(value) for value in drawn) == 1 else "")
-                if any(value is not None and value <= 0 for _, value in predicted):
-                    axis.annotate("the fit predicts 0 or less: not drawn", (0.03, 0.03), xycoords="axes fraction",
+                if any(value["predicted_negative_c"] for _, value in at):
+                    axis.annotate("some c left out: the fit's added time < 0", (0.03, 0.03), xycoords="axes fraction",
                                   color=GRAY, fontsize=8)
                 measured = [(K, value["measured_least_ttft_p50_ms"] / 1e3) for K, value in at
                             if value["measured_least_ttft_p50_ms"] is not None]
@@ -432,7 +410,8 @@ class Figures:
                     axis.plot(*zip(*measured), **self.canvas.style(BLUE, linewidth=0))
                 for height, key, marker, size in ((0.95, "measured_least_ttft_c", "x", 7),
                                                   (0.86, "predicted_c", "_", 9)):
-                    none = [K for K, value in at if value[key] is None and (key != "predicted_c" or value["fit"])]
+                    none = [K for K, value in at if value[key] is None
+                            and (key != "predicted_c" or (value["fit"] and not value["predicted_negative_c"]))]
                     axis.plot(none, [height] * len(none), transform=axis.get_xaxis_transform(), color=BLUE,
                               linewidth=0, marker=marker, markersize=size, markeredgewidth=2)
                 self.k_axis(axis, contexts, label=row == len(new_tokens) - 1)
@@ -447,15 +426,17 @@ class Figures:
             x="K, the context cached before the prefill, tokens",
             y="the least time to first token, s (log), over the chunk sizes whose every chunk adds at most the "
               "tolerated share of T_dec. Marks: over the measured chunk sizes (TTFT p50). Blue line: predicted over "
-              f"every chunk size from 16 to P by the cost model ({kind or 'no'} fit). Gray: H1's bound W (1 + e) / e, "
-              "W the least decode time that a prefill took at any measured chunk size, e the tolerated slowdown",
-            reading="H1 holds where the gray area passes above the dashed target: no chunk size can be both. It also "
-                    "holds where every chunk size breaks the tolerance (a cross for the measured ones, a dash for all "
-                    "those of the model); if the gray area is then far below the target, the cause is the fixed "
-                    "cost of a chunk, not the context. A mark or the line under the target: H1 fails there. Trust "
-                    "the line as far as cost_model's points are on its diagonal",
-            sample=f"whole runs; the medians of cells of {self.repeats}; computed as in summary.txt, whose bound is "
-                   "the fit's (delta and gamma alone), not this one",
+              f"every chunk size between the smallest and the largest measured by the cost model ({kind or 'no'} fit). "
+              "Gray: H1's bound W (1 + e) / e, W the least decode time that a prefill took at any measured chunk size, e "
+              "the tolerated slowdown",
+            reading="H1 holds where the gray area passes above the dashed target: no chunk size can be both. It is the "
+                    "context's doing only if H1 fails at K = 0 in the same panel: if it holds there too, the cause is a "
+                    "chunk's own cost, such as an eager chunk's launch. Where every measured size breaks the tolerance (a "
+                    "cross; a dash for those of the model) with the gray area below the target, the question is open: a "
+                    "chunk smaller than those measured may meet both. A mark under the target: H1 fails there. Trust the "
+                    "line as far as cost_model's points are on its diagonal",
+            sample=f"whole runs; the medians of cells of {self.repeats}; computed as in summary.txt, whose verdicts follow "
+                   "these rules",
             handles=[self.canvas.handle("measured", BLUE, linewidth=0),
                      *([self.canvas.handle("predicted", BLUE, marker="", linewidth=1.5)] if kind else []),
                      self.canvas.patch("out of reach", "#dcdcdc"),
@@ -468,10 +449,10 @@ class Figures:
         cells = self.select(batching="mixed")
         if not cells:
             return self.skip("chunk_budget", "no mixed batching")
-        gpu = all(cell.row["T_dec_gpu_ms"] is not None and cell.row["W_gpu_ms"] is not None for cell in cells)
-        key, clock = ("gpu_ms", "GPU time") if gpu else ("interval_ms", "wall time")
-        t_dec = statistics.median(cell.row["T_dec_gpu_ms" if gpu else "T_dec_ms"] for cell in cells)
+        key, t_dec_key = summarize.budget_clock(cells)
+        clock, t_dec = summarize.CLOCKS[key], statistics.median(cell.row[t_dec_key] for cell in cells)
         kind, coefficients = self.fit("mixed")
+        predicted_sizes = summarize.predicted_sizes(cells)
         s_gap = self.analysis["gap_target_factor"] * t_dec
         contexts = sorted({cell.row["K"] for cell in cells})
         figure, ((left, right),) = self.canvas.grid(1, 2, width=4.8, height=3.6)
@@ -482,17 +463,16 @@ class Figures:
                     if chunk["c_j"] == min(cell.row["c"], cell.row["P"]):
                         series[cell.row["K"], chunk["c_j"], chunk["graph_mode"] == "prefill_graph"].append(chunk[key])
         sizes = sorted({size for _, size, _ in series})
-        grid = [min(sizes) / 1.5 * (max(sizes) * 2.25 / min(sizes)) ** (step / 80) for step in range(81)]
         for index, cached in enumerate(contexts):
             if coefficients:
-                model = [t_dec + summarize.predict_delta(coefficients, size, cached) for size in grid]
-                left.plot(grid, [value if value > 0 else math.nan for value in model], color=self.k_colors[cached],
-                          linewidth=1.2)
+                model = [t_dec + summarize.predict_delta(coefficients, size, cached) for size in predicted_sizes]
+                left.plot(predicted_sizes, [value if value > 0 else math.nan for value in model],
+                          color=self.k_colors[cached], linewidth=1.2)
             dodge = 1.06 ** (index - (len(contexts) - 1) / 2)   # side by side, where the contexts cost the same
             for (at, size, graph), values in series.items():
                 if at == cached:
                     left.plot([size * dodge], [statistics.median(values)], **self.mark(graph, self.k_colors[cached]))
-        left.set(xscale="log", yscale="log", xlim=(grid[0], grid[-1]), xlabel="chunk size c, tokens",
+        left.set(xscale="log", yscale="log", xlim=(min(sizes) / 1.5, max(sizes) * 1.5), xlabel="chunk size c, tokens",
                  ylabel=f"forward with a full chunk, {clock}, ms")
         left.set_title("A forward's duration by its chunk")
         self.canvas.reference(left, f"S_gap = {self.analysis['gap_target_factor']:g} T_dec", y=s_gap)
@@ -500,12 +480,13 @@ class Figures:
         self.canvas.log_axis(left.xaxis)
         self.canvas.log_axis(left.yaxis)
         right.set_title("The largest chunk within S_gap")
-        measured = {cached: measured_budget([cell for cell in cells if cell.row["K"] == cached], s_gap, key)
+        measured = {cached: summarize.measured_budget([cell for cell in cells if cell.row["K"] == cached], s_gap, key)
                     for cached in contexts}
         budgets = [budget or 0 for budget in measured.values()]
         if coefficients:
             reach = [max(contexts) * step / 80 for step in range(81)]
-            predicted = [predicted_budget(coefficients, t_dec, s_gap, cached) or 0 for cached in reach]
+            predicted = [summarize.predicted_budget(coefficients, t_dec, s_gap, cached, predicted_sizes) or 0
+                         for cached in reach]
             right.plot(reach, predicted, color=GRAY, linewidth=1.5)
             budgets += predicted
         for cached, budget in measured.items():
@@ -524,12 +505,13 @@ class Figures:
             y=f"left: the {clock} of a forward that carries a full chunk and the decodes, ms (log): marks, the "
               f"measured median; lines, T_dec plus the cost model ({kind or 'no'} fit, of the wall time). Right: the "
               "largest chunk size whose every chunk forward stays within S_gap: marks, of the measured sizes (a cross "
-              f"at 0: none of them); gray line, of every size up to {summarize.TAU_MAX_TOKENS:,} by the cost model. "
+              f"at 0: none of them); gray line, of every size from {predicted_sizes[0]:,} to {predicted_sizes[-1]:,}, "
+              "those measured, by the cost model (0: none of them). "
               f"S_gap = {self.analysis['gap_target_factor']:g} T_dec, both in {clock}",
             reading="H1b holds if tau*'s marks at 32K and 64K are above S_gap on the left, that is, if the right "
                     "marks fall below the dashed tau*. The fall of the gray line is by how much the budget must "
                     "shrink. " + ("GPU time is the forward's own, where the wall time would show the next forward's "
-                                  "launch; summary.txt's H1b counts wall intervals, so its tau* may differ" if gpu
+                                  "launch; summary.txt's H1b is computed the same way" if key == "gpu_ms"
                                   else "Wall time holds the next forward's launch and misses the first chunk's, which "
                                        "falls in the forward before"),
             sample=f"whole runs: left, {sum(map(len, series.values()))} forwards with a full chunk (c tokens, or P "

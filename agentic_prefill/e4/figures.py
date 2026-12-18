@@ -12,7 +12,7 @@ Panels: a cluster per column with the load on x; with one load, the clusters on 
 by side (figures.md's "1st row" is then the first panel).
 - queue_over_time: Q_P(t) over each run of one cluster: bursts around a level, or a drift;
 - cv_vs_load: the CV of Q_P(t) by mode, and closed / Poisson against the 10% criterion and its chance range (H4's test);
-- steady_state: the prefill pool's busy share, the queue's growth over the window and the demand's: did the cluster hold
+- steady_state: the prefill pool's busy share, its offered load, the queue's growth and the demand's: did the cluster hold
   the load, and is the window stationary;
 - queue_autocorrelation: how long a burst of the queue lasts;
 - arrival_dispersion: D(w) over independent arrivals of the same sizes, against the window w;
@@ -150,19 +150,6 @@ def detrended(series: numpy.ndarray) -> numpy.ndarray:
     positions = numpy.arange(len(series))
     return series - numpy.polyval(numpy.polyfit(positions, series, 1), positions) + series.mean() \
         if len(series) > 2 else series
-
-
-def growth(run: Run) -> dict:
-    """backlog: Q_P at the window's end less at its start, over the tokens that reached the pool in the window (0 if the
-    pool keeps up; 1 - 1/load for an open loop past its capacity); demand: the tokens reaching the pool per second in the
-    window's second half over its first half. None without arrivals."""
-    start_ns, end_ns = run.window
-    middle_ns = (start_ns + end_ns) // 2
-    halves = [sum(request.work_tokens for request in run.result["requests"] if begin <= request.arrival_ns < end)
-              for begin, end in ((start_ns, middle_ns), (middle_ns, end_ns))]
-    arrived = sum(halves)
-    return {"backlog": (run.window_queue[-1] - run.window_queue[0]) / arrived if arrived else None,
-            "demand": halves[1] / halves[0] if halves[0] else None}
 
 
 def autocorrelation_curve(run: Run, lags: list[int]) -> list[float | None]:
@@ -426,7 +413,7 @@ class Figures:
                                                   f"load; the campaign has {', '.join(self.modes)}")
         groups, within = self.groups(), self.analysis["falsified_within"]
         figure, axes = self.metric_grid(2, groups, height=2.8)
-        top = 0.0
+        top, overloaded = 0.0, False
         for column, group in enumerate(groups):
             axis = axes[0][column]
             self.plot_modes(axis, group, lambda run: run.result["tokens"]["cv"])
@@ -442,9 +429,15 @@ class Figures:
                 color = MODES["closed" if denominator == "poisson" else "open"][1]
                 points = []
                 for x, _, cluster, rate in group.points:
-                    pairs = self.pairs(cluster, rate, denominator)
-                    ratios = [closed.result["tokens"][key] / other.result["tokens"][key] for closed, other in pairs
-                              if closed.result["tokens"][key] and other.result["tokens"][key]]
+                    pairs, ratios, past = self.pairs(cluster, rate, denominator), [], []
+                    for closed, other in pairs:
+                        if closed.result["tokens"][key] and other.result["tokens"][key]:
+                            (past if metrics.past_capacity(other.result["load"]) else ratios).append(
+                                closed.result["tokens"][key] / other.result["tokens"][key])
+                    if past and filled:
+                        overloaded, top = True, max(top, *past)
+                        ratio_axis.plot([self.dodge(group, x, slot)] * len(past), past, color=color, marker="x",
+                                        markersize=7, markeredgewidth=1.6, linewidth=0, zorder=3)
                     if not ratios:
                         continue
                     mean = math.exp(statistics.fmean(math.log(ratio) for ratio in ratios))
@@ -454,7 +447,8 @@ class Figures:
                         ratio_axis.plot([self.dodge(group, x, slot)] * len(ratios), ratios, **SEED_MARK, color=color,
                                         marker="D" if denominator == "open" else "o")
                     if (denominator, key) == ("poisson", "cv"):
-                        spread = chance_range([closed.result["noise"] for closed, _ in pairs])
+                        spread = chance_range([closed.result["noise"] for closed, other in pairs
+                                               if not metrics.past_capacity(other.result["load"])])
                         if spread is not None:
                             low, high = math.exp(-2 * spread), math.exp(2 * spread)
                             ratio_axis.errorbar([self.dodge(group, x, 2.2)], [1], yerr=[[1 - low], [high - 1]],
@@ -476,7 +470,10 @@ class Figures:
                      else []),
                    self.plt.Line2D([], [], color=plotting.SECONDARY, marker="$\\mathrm{I}$", markersize=10, linewidth=0,
                                    label="chance, 2 sd (modelled)"),
-                   self.canvas.patch(f"within {within:.0%}: falsified", plotting.GRID)]
+                   self.canvas.patch(f"within {within:.0%}: falsified", plotting.GRID),
+                   *([self.canvas.handle("control or open past capacity: no verdict", plotting.SECONDARY, marker="x",
+                                         linewidth=0, markeredgecolor=plotting.SECONDARY, markeredgewidth=1.6)]
+                     if overloaded else [])]
         self.save(
             figure, "cv_vs_load", "H4's test: the prefill queue's CV by replay mode, and the closed loop's over the "
                                   "Poisson control's",
@@ -487,13 +484,16 @@ class Figures:
               f"{self.analysis['sample_s'] * 1e3:g} ms); 2nd row: closed loop's CV / the Poisson control's (filled), the "
               "same of the CVs around each queue's linear trend (hollow), and closed / open (diamonds); the shaded band "
               f"is the protocol's {within:.0%}; the gray bar is 1 +- 2 sd of the ratio between two Poisson controls of "
-              "the same requests (metrics.control_noise, a queue model, not a measurement)",
+              "the same requests (metrics.control_noise, a queue model, not a measurement). A cross: a ratio whose other "
+              "mode was offered more than the pool could compute (load >= 1, steady_state), left out of the marks",
             sample=f"each run's whole measured window; a mark is the mean over {self.seeds_note()} (geometric for the "
                    "ratios; each seed a small pale mark when several), the chance bar that of their mean",
             reading="H4 holds at a load where the filled mark is above the band and above the gray bar; inside the band it "
                     "is falsified there; above the band but within the gray bar one run cannot tell. If the filled mark "
                     "is high and the hollow one near 1, the difference is the closed loop's drift over the window (its "
-                    "sessions accumulating), not burstier arrivals: read steady_state. If the open loop's CV is as high "
+                    "sessions accumulating), not burstier arrivals: read steady_state. A cross says nothing of H4, above or "
+                    "below 1: past capacity the Poisson control and the open loop pile up, while the closed loop slows "
+                    "itself down. If the open loop's CV is as high "
                     "as the closed loop's, the trace's own timing, not the feedback, makes the variance.",
             handles=handles)
 
@@ -507,11 +507,12 @@ class Figures:
 
     def steady_state(self) -> None:
         groups = self.groups()
-        figure, axes = self.metric_grid(3, groups, height=2.5)
+        figure, axes = self.metric_grid(4, groups, height=2.5)
         quantities = [
             ("prefill pool busy, % of the window", lambda run: run.result["prefill_pool"]["busy"] * 100, 100.0),
-            ("queue growth, % of the tokens arrived", lambda run: none_or(growth(run)["backlog"], 100), 0.0),
-            ("tokens arriving per s,\nsecond half / first half", lambda run: growth(run)["demand"], 1.0)]
+            ("offered load, tokens arrived /\ntokens the pool could compute", lambda run: run.result["load"], 1.0),
+            ("queue growth, % of the tokens arrived", lambda run: none_or(run.result["growth"], 100), 0.0),
+            ("tokens arriving per s,\nsecond half / first half", lambda run: run.result["demand"], 1.0)]
         for row, (label, value, reference) in enumerate(quantities):
             for column, group in enumerate(groups):
                 axis = axes[row][column]
@@ -519,7 +520,7 @@ class Figures:
                 axis.axhline(reference, color=plotting.SECONDARY, linewidth=1.0, dashes=(6, 4), zorder=1)
                 if row == 0:
                     axis.set_ylim(0, 105)
-                elif row == 2:
+                elif row in (1, 3):
                     axis.set_ylim(bottom=0)
                 axis.set_ylabel(label)
                 axis.set_title(group.title if len(groups) > 1 or row == 0 else "")
@@ -527,21 +528,23 @@ class Figures:
                 if self.pilot and self.pilot.get("knee_rate") and self.search and not group.categorical:
                     self.canvas.reference(axis, "knee", x=self.pilot["knee_rate"])
         self.save(
-            figure, "steady_state", "Did the cluster hold the load: the prefill pool's busy share, the queue's growth "
+            figure, "steady_state", "Did the cluster hold the load: the prefill pool's busy share and load, the queue's growth "
                                     "over the window, and the demand's",
             question="Did the cluster hold each load, and was the measured window stationary, i.e. is the CV a property of "
                      "the queue's fluctuations or of an overload or a ramp?",
             x="load, sessions/s, with its factor of the pilot's knee (with one load: the cluster)",
-            y="1st row: the prefill servers' mean share of the window with a forward on the GPU (device timer); 2nd row: "
-              "Q_P at the window's end less at its start, over the tokens that reached the prefill pool in the window; "
-              "3rd row: tokens reaching the pool per second in the window's second half over its first half",
+            y="1st quantity: the prefill servers' mean share of the window with a forward on the GPU (device timer); 2nd: the "
+              "tokens that reached the prefill pool in the window over those its servers would compute in it at their pace "
+              "while they have work left; 3rd: Q_P at the window's end less at its start, over the tokens that reached "
+              "the pool; 4th: tokens reaching the pool per second in the window's second half over its first half",
             sample=f"each run's whole measured window; mean over {self.seeds_note()}, each seed a small pale mark when "
                    "several",
-            reading="A pool that holds the load has its queue growth near 0 (dashed); past its capacity an open stream "
-                    "leaves 1 - 1/load of its tokens behind, a closed loop less, as its sessions slow down. Busy near 100% "
+            reading="A pool that holds the load has an offered load under 1 and its queue growth near 0 (dashed); past its "
+                    "capacity (load >= 1) an open stream, the Poisson control too, leaves 1 - 1/load of its tokens behind, a "
+                    "closed loop less, as its sessions slow down: cv_vs_load crosses those ratios out. Busy near 100% "
                     "with growth > 0: the prefill pool is the bottleneck; growth > 0 with the pool idle part of the time: "
                     "the requests wait for their decode server's KV (first_token shows it). Arrivals rising from the "
-                    "first half to the second (third row above 1) mean the sessions still accumulate: the window is not "
+                    "first half to the second (the last quantity above 1) mean the sessions still accumulate: the window is not "
                     "stationary whatever the capacity, and the raw CV counts that ramp."
                     + (" The pilot's knee is marked: past it, look for growth." if self.search else ""),
             handles=self.mode_handles())
