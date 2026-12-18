@@ -669,6 +669,52 @@ pass by pass against it (thunderagent-replay, branch `tcp-slo-port`).
 - **Turns within a session** replay prefix_valid's full reuse; resets and compactions (1% of the file's turns) are
   replayed as full reuse with their new tokens capped.
 
+### Future extension: KV in host memory (HiCache)
+
+Not in any campaign yet, and no config turns it on. Past the knee, sessions lose their KV to eviction and recompute it. With
+SGLang's HiCache, a copy of every cached token stays in host memory, and a turn whose context left the GPUs reloads it
+instead. The question for E3: does an alignment policy still gain, and where does the knee move, once evictions cost a
+reload? The settings below were chosen on 2026-12-18, from measurements on this node and runs of the simulator
+(thunderagent-replay: `cost-calibration/README.md`, "Copies to and from host memory"; `THUNDERAGENT_OFFLOAD_PLAN.md`).
+
+Flags, over `engine.server_flags`:
+
+| Flag | Value | Why |
+|---|---|---|
+| `enable_hierarchical_cache` | `true` | HiCache, GPU and host memory only, without a storage backend |
+| `page_size` | `64` | SGLang's default, 1, saves 2.6 times slower (below); its HiCache guide also sets 64 |
+| `hicache_size` | `112` | GB per GPU: 900 of the node's 1,600 GB over 8 GPUs. ~2.3M tokens per S-D4 replica, 2.5 times its KV pool. Overrides `hicache_ratio`. A host pool must be larger than the GPUs', whose content it duplicates |
+| `hicache_write_policy` | `write_through`, the default | KV is copied when it enters the cache, so that evicting it later costs nothing |
+| `hicache_io_backend`, `hicache_mem_layout` | `kernel`, `page_first`, the defaults | those measured |
+
+Speeds with them, GB/s per GPU, saving / loading:
+
+| copies | one GPU | all 8, one direction | all 8, both at once |
+|---|---|---|---|
+| plain copies, the hardware's reach | 26.0 / 26.3 | 10.7 / 12.2 | 8.6 / 5.7 |
+| HiCache, pages of 64 | 25.0 / 25.6 | 7.8 / 11.4 | 5.0 / 10.9 |
+| HiCache, pages of 1 | 11.0 / 24.5 | 3.0 / 11.4 | 2.5 / 11.2 |
+
+A 100K context (9.8 GB, half on each GPU of an S-D4 replica) then reloads in ~0.43 s. It arrives layer by layer during the
+turn's first pass, and the other replicas wait for it at every MoE layer: a stall that an alignment policy does not see.
+
+**Sessions must stay on their replica.** Each GPU's host pool is its own, so a session that moves finds nothing. E3 pins
+its sessions, which is enough. Behind sglang-router, raise the time after which it forgets a session from 600 s to an hour
+(`--policy sticky --sticky-idle-secs 3600`): in the simulator (8 replicas of one GPU, near saturation) the default made
+Sarathi's median slowdown about 2.5 times larger. `--policy session_aware` moves turns under load, which costs their KV.
+
+What to settle first:
+- **References**: the same engines without HiCache, also at `page_size: 64`. The campaigns so far ran with 1.
+- **Chunks** that do not finish their prompt are cut to a multiple of 64 tokens (`schedule_policy.py`): a mixed engine's
+  chunk of c − B_r tokens loses up to 63, and at c = 64 it cannot start a prefill beside any decode. Leave c = 64 out.
+- **`tcp_slo`** cannot run with it yet: the port refuses HiCache, and any page size but 1.
+- **The hit check** (`metrics.py`) allows the 64 tokens by which a hit is rounded down, but counts a reload as a hit. The
+  share reloaded is in the responses' `meta_info.cached_tokens_details` (`device`, `host`), not recorded yet. The agentic
+  metrics' f takes the whole context as already on the GPU, so a reload counts as slowdown.
+- **Loads**: above the knee, where contexts outgrow the KV pools. Below it nothing is evicted, and HiCache only adds copies.
+- **Mock prefixes** (`ivsg.mock_prefix`) enter the cache directly. Their copies to host memory are untested.
+- **Engine starts** take longer: the host pools are pinned first (155 GB took under 29 s in all on this node).
+
 ### Not done yet
 
 - The GPU check of the work-aware arm's build (`native/p2_check.sh`, above), and sarathi-tcp-slo's
@@ -678,8 +724,8 @@ pass by pass against it (thunderagent-replay, branch `tcp-slo-port`).
 - The S-IND control.
 - The large models.
 - I(t) from compute times (kernel traces); the summary gives the work and token imbalance.
-- Cache-residency variants (host-memory cache, a cap on concurrent sessions). At the knee, the sessions' contexts may
-  pass a replica's KV pool. The hit share and KV peak show whether eviction sets the knee.
+- Cache-residency variants: host-memory cache ("Future extension" above), a cap on concurrent sessions. At the knee, the
+  sessions' contexts may pass a replica's KV pool. The hit share and KV peak show whether eviction sets the knee.
 
 Tests: `tests/test_agentic_e3.py`. It runs the driver against `tests/fake_engine.py` with its prefix cache on (each
 turn's prompt the previous prompt and output, found cached, pinned; the same warm-up in both arms; resume; pilot.json
@@ -788,7 +834,8 @@ windows (`pacing.measured_s`) are needed, not another reading of the same runs.
   Mooncake uses NVLink on this driver, whether the staging buffer works over it (2P-D4, whose pools differ in attention
   TP), and whether mock prefixes are sent like computed ones.
 - HiCache with the decode servers writing their KV to it (`--disaggregation-decode-enable-offload-kvcache`): the prefill server
-  would load the previous output instead of computing it again, which removes H4's recomputation. A later variant.
+  would load the previous output instead of computing it again, which removes H4's recomputation. A later variant,
+  with E3's HiCache settings ("Future extension" there); SGLang needs the same `--page-size` on both sides.
 - More than two seeds; the large models (L-PD).
 
 Tests: `tests/test_agentic_e4.py` (the plans, the metrics on cases worked by hand, the driver against fake prefill and
