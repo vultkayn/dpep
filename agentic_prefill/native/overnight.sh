@@ -18,9 +18,9 @@
 #                               before did (3153ef0dfb): its p2_check holds for them
 #     pilot                     the two knees (~3 h), unless kept
 #     small                     with --small only (~12 h)
-#     load_sweep                8 engines at 3 loads (~9 h)
+#     load_sweep                10 engines at 3 loads (~11.5 h)
 #     qwen35_full_eager         E2 on Qwen3.5-35B-A3B, from hybrid-qwen35's worktree (~3.5 h); not with --skip-qwen35
-# ~16.5 h in all, ~28.5 h with --small. Each campaign's summary follows it, E3's figures too. Only two failures end E3:
+# ~19 h in all, ~31 h with --small. Each campaign's summary follows it, E3's figures too. Only two failures end E3:
 # no run of smoke finished (nothing would run), no knee after two tries of the pilot (the sweep has no load); E2 on
 # Qwen3.5 needs neither and runs all the same. After any other the next step runs, and the report says
 # it: the GPUs would be idle, and every step resumes. If p2_check does not pass, load_sweep_plain runs in place of

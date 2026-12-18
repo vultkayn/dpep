@@ -144,7 +144,11 @@ class E3PlanTest(unittest.TestCase):
         load_sweep = e3_plan.plan(REAL, "load_sweep")
         self.assertEqual([spec.name[5:] for spec in load_sweep.engines],
                          [f"{arm}-c{c}" for c in (512, 4096) for arm in
-                          ("separate-none", "separate-sglang-p30", "separate-atom-f0.9-t200", "mixed-none")])
+                          ("separate-none", "separate-sglang-p30", "separate-atom-f0.9-t200",
+                           "separate-workaware-f0.9-t200-w5235", "mixed-none")])
+        for atom, work_aware in ((load_sweep.engines[i], load_sweep.engines[i + 1]) for i in (2, 7)):
+            self.assertEqual(atom.load_flags(), {**work_aware.load_flags(),   # they differ by the balancing alone
+                                                 "atom_prefill_delayer_disable_cost_balance": True})
         e3_plan.resolve_rates(load_sweep, pilot_json)
         for runs in load_sweep.runs.values():
             self.assertEqual([(run.name, round(run.rate, 6)) for run in runs],

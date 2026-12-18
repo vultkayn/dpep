@@ -43,11 +43,12 @@ left out unless `--with-traces`).
 
 Docker is not needed: the driver starts SGLang as `<its own python> -m sglang.launch_server`, so any Python holding
 SGLang and the `ivsg` plugins runs E2. `native/` runs the steps above on the host, as its user, with the user's SGLang
-in place of the image: branch `sarathi-tcp-slo` (upstream main 352956dc34 of 2026-11-30, and four commits, Python only:
+in place of the image: branch `sarathi-tcp-slo` (upstream main 352956dc34 of 2026-11-30, and five commits, Python only:
 `--enable-atom-prefill-delayer`, a port of ATOM's PrefillDelayer; its DP prefill cost balancing, on by default with
 that flag; its cost gate, by default on with the balancing; `--tcp-slo-cost-model`, the simulator's policy
-sarathi-tcp-slo), pinned by its commit in `native/native.yaml` (the pins before held the first commits: f434170b93 one,
-3153ef0dfb two until 2026-12-16, 83c3d06119 three until 2026-12-17). SGLang is installed from a wheel of that commit
+sarathi-tcp-slo; a fix of the balancing, which cut one token off some chunks), pinned by its commit in
+`native/native.yaml` (the pins before held the first commits: f434170b93 one, 3153ef0dfb two until 2026-12-16,
+83c3d06119 three until 2026-12-17, b384a9872a four until 2026-12-18). SGLang is installed from a wheel of that commit
 into a uv virtual environment of Python 3.12 (the image's); every dependency is a prebuilt wheel from PyPI. No
 published wheel holds the port (the newest release is v0.5.22, and SGLang publishes no wheel per commit), so step 1
 builds the wheel once from a checkout of the branch (`IV_SGLANG_SRC`, default `~/sglang-atom-prefill-delayer`), or
@@ -103,16 +104,16 @@ git -C ~/sglang-atom-prefill-delayer fetch ~/tcp-slo.bundle sarathi-tcp-slo:sara
 git -C ~/sglang-atom-prefill-delayer checkout sarathi-tcp-slo
 ```
 
-A node whose checkout is at an earlier pin (f434170b93, 3153ef0dfb, 83c3d06119) needs the new commits and a new wheel
-(~10-20 min, estimate). Installing it replaces SGLang in the one venv every experiment uses: not while a driver runs, and
-not before a campaign begun on the earlier pin has ended, since it could then not resume. A checkout of this repository
-still pinned to the earlier one (branches `e3-delay-bounds` and `hybrid-qwen35`: 83c3d06119) then refuses to start its
-engines. To run it again, check out its pin in `~/sglang-atom-prefill-delayer` and run its step 1: no build, the wheel
-made before is still in `$IV_DATA/native/wheels`. The same way back here.
+A node whose checkout is at an earlier pin (f434170b93, 3153ef0dfb, 83c3d06119, b384a9872a) needs the new commits and a
+new wheel (~10-20 min, estimate). Installing it replaces SGLang in the one venv every experiment uses: not while a
+driver runs, and not before a campaign begun on the earlier pin has ended, since it could then not resume. A checkout
+of this repository still pinned to the earlier one (branches `e3-delay-bounds` and `hybrid-qwen35`: 83c3d06119) then
+refuses to start its engines. To run it again, check out its pin in `~/sglang-atom-prefill-delayer` and run its step 1:
+no build, the wheel made before is still in `$IV_DATA/native/wheels`. The same way back here.
 
 ```
 git -C ~/sglang-atom-prefill-delayer fetch https://github.com/<you>/<fork>.git sarathi-tcp-slo
-git -C ~/sglang-atom-prefill-delayer checkout b384a9872a6db3d785225ce2820eb7b5efba4ede
+git -C ~/sglang-atom-prefill-delayer checkout 768019c10712143023e59ad69bd33eceb41f25e1
 bash agentic_prefill/native/01_install_sglang.sh
 ```
 
@@ -190,7 +191,7 @@ check. ~90 min (estimate). It refuses to resume beside another build's finished 
 | Command | What it does |
 |---|---|
 | `bash agentic_prefill/native/p2_check.sh run` | the five arms, detached; the same command resumes (finished arms skipped) |
-| `bash agentic_prefill/native/p2_check.sh run d4-sep-atom-i4-q5000-g5235 d4-sep-atom-i4-q5000-w5235` | after a p2_check that passed on 3153ef0dfb: E3's `atom` and `work_aware` arms only (~35 min). 83c3d06119 changes the delayer only where its cost gate is on |
+| `bash agentic_prefill/native/p2_check.sh run d4-sep-atom-i4-q5000-g5235 d4-sep-atom-i4-q5000-w5235` | after a p2_check that passed on 3153ef0dfb: E3's `atom` and `work_aware` arms only (~35 min). 83c3d06119 changes the delayer only where its cost gate is on, 768019c107 only where chunk costs are exchanged: these two arms |
 | `bash agentic_prefill/native/p2_check.sh stop`, `summary`, `commands` | as `p1_check.sh`'s |
 
 Type back `$IV_DATA/native/results/p2_check/summary.txt`, from `P2 CHECK` to `VERDICT`.
@@ -512,7 +513,7 @@ meeting the strict target crosses 0.95, per GPU.
 | `pilot` | separate-none at c = 512 and 4096, the highest and the lowest capacity of `load_sweep`'s engines in the simulator: λ × 1.4 from 0.14/s until one λ is held and the next one is not, then a bisection. Writes `pilot.json`: both knees (the highest λ held), T_dec, the reference TTFT and TPOT | 2 engines, ~3 h |
 | `smoke_work_aware` | smoke's short runs on separate- and mixed-workaware, after `native/p2_check.sh`, before `small` | 2 engines, ~15 min |
 | `small` | 8 arms (2 batchings × none, sglang-p30, atom-f0.9-t200, workaware-f0.9-t200-w5235), c = 512, λ = 0.6, 0.8, 1.0, 1.2 × the lowest knee, seed 0; S_gap from the pilot's T_dec | 8 engines, 32 runs, ~12 h |
-| `load_sweep` | separate-none, mixed-none, separate-sglang-p30, separate-atom-f0.9-t200 × c ∈ {512, 4096}, each at 0.67 and 0.92 × the lowest knee and 1.3 × the highest (every engine overloaded), seed 0 | 8 engines, 24 runs, ~9 h |
+| `load_sweep` | separate-none, mixed-none, separate-sglang-p30, separate-atom-f0.9-t200, separate-workaware-f0.9-t200-w5235 × c ∈ {512, 4096}, each at 0.67 and 0.92 × the lowest knee and 1.3 × the highest (every engine overloaded), seed 0. Work-aware was added on 2026-12-18: beside results without it, only its 2 engines run (below) | 10 engines, 30 runs, ~11.5 h |
 | `sweep` | later: c ∈ {64, 512, 4096} × (separate-none, mixed-none, and under separate batching the delayers' sweeps: SGLang 6/30/150 passes; ATOM fill 0.3/0.6/0.9 × ticks 6/30/200, fill 0.9 only at c = 64; work-aware fill 0.9 × ticks 6/30/200) at the lowest knee; needs `pilot`, not `small`. Run on 2026-12-16 at the old pilot's 0.026/s, near idle (at c = 512, 98% of the forwards without a prefill): it does not tell the policies apart | 45 engines, ~20 h |
 | `smoke_tcp_slo` | `tcp_slo`'s engine with the 5 s objective, one short run (λ 0.4, 60 s + 60 s), after `native/tcpslo_check.sh`: the policy beside the mock prefixes, and its cost model's pass times against the node's. Past 10% (median), correct the model before `tcp_slo` (below). Needs no pilot | 1 engine, ~10 min |
 | `tcp_slo` | sarathi-tcp-slo at `load_sweep`'s second load (0.92 × the lowest knee), c = 4,096, TTFT objectives of 5 s and 2 s, beside its references on the same build: mixed-none at c = 4,096 (the paired comparisons') and 512, separate-atom-f0.9-t200 at 4,096. Needs the pilot of 2026-12-17 or later. `load_sweep`'s other loads can be added to its `loads`: the same command then runs only those, ~4 h | 5 engines, 5 runs, ~2.2 h |
@@ -520,10 +521,11 @@ meeting the strict target crosses 0.95, per GPU.
 | Command | What it does |
 |---|---|
 | `python3 -m agentic_prefill.e3.plan <campaign> [--pilot <pilot.json>]` | the plan, flags, time estimate (CPU only) |
-| `bash agentic_prefill/native/overnight.sh run [--small] [--skip-check] [--skip-qwen35]` | all of it, then E2 on Qwen3.5-35B-A3B, in one detached sequence, ~16.5 h: the install if needed, `smoke`, `smoke_work_aware`, p2_check on E3's two ATOM arms (each skipped if done), `pilot` (unless one is valid already), `load_sweep`, their summaries and figures; last, `e2_run.sh qwen35_full_eager --config agentic_prefill/e2/e2_qwen35.yaml` (~3.5 h), even if E3 stopped early. That step's code is on branch `hybrid-qwen35`, which the script fetches into a worktree of its own (`$IV_DATA/native/checkouts/hybrid-qwen35`) and checks before it detaches; your checkout stays on its branch. If that p2_check does not pass, `load_sweep_plain` runs in place of `load_sweep`: the same engines with ATOM's delayer without cost gate, interval and queue limit, the settings p2_check passed on 3153ef0dfb. Another build's results, an old pilot and the campaigns that took their loads from it are set aside (renamed) first. `report.txt` in `$IV_DATA/native/results/overnight/<time>/` tells what happened; `overnight.sh stop` ends it |
+| `bash agentic_prefill/native/overnight.sh run [--small] [--skip-check] [--skip-qwen35]` | all of it, then E2 on Qwen3.5-35B-A3B, in one detached sequence, ~19 h: the install if needed, `smoke`, `smoke_work_aware`, p2_check on E3's two ATOM arms (each skipped if done), `pilot` (unless one is valid already), `load_sweep`, their summaries and figures; last, `e2_run.sh qwen35_full_eager --config agentic_prefill/e2/e2_qwen35.yaml` (~3.5 h), even if E3 stopped early. That step's code is on branch `hybrid-qwen35`, which the script fetches into a worktree of its own (`$IV_DATA/native/checkouts/hybrid-qwen35`) and checks before it detaches; your checkout stays on its branch. If that p2_check does not pass, `load_sweep_plain` runs in place of `load_sweep`: the same engines with ATOM's delayer without cost gate, interval and queue limit, the settings p2_check passed on 3153ef0dfb. Another build's results, an old pilot and the campaigns that took their loads from it are set aside (renamed) first. `report.txt` in `$IV_DATA/native/results/overnight/<time>/` tells what happened; `overnight.sh stop` ends it |
 | `bash agentic_prefill/native/e3_run.sh smoke` | **first**, after E1: two engines, every step of the driver, detached (`--foreground` keeps it) |
 | `bash agentic_prefill/native/e3_summarize.sh smoke` | its summary |
 | `bash agentic_prefill/native/e3_run.sh pilot load_sweep` | the pilot, then the sweep at its knees, one detached driver; the same command resumes (finished runs and pilot steps are skipped) |
+| `bash agentic_prefill/native/e3_run.sh load_sweep --accept-other-build` | the work-aware arm beside a `load_sweep` measured on 83c3d06119 (the night of 2026-12-17): the finished runs are kept, its 6 left run, ~2.3 h. The flag is needed because the builds differ (`native/native.yaml` tells how: the other arms run alike). Not `overnight.sh run`, which sets another build's results aside and runs the whole campaign again |
 | `bash agentic_prefill/native/e3_run.sh smoke_tcp_slo`, then `tcp_slo` | sarathi-tcp-slo. `tcp_slo` takes its load from the `pilot.json` there is, the overnight sequence's, though an earlier build measured it |
 | `tail -f $IV_DATA/native/results/e3/driver-*.log` | progress: per run, its measured turns, active sessions, pile-up, held or OVERLOADED, TTFT p90, TBT p99, hit share |
 | `bash agentic_prefill/native/e3_stop.sh` | stops the driver and its server; the run in progress is rerun on resume |
@@ -532,7 +534,7 @@ meeting the strict target crosses 0.95, per GPU.
 
 `e3_run.sh` refuses to start while an E1, E2, E3 or z-grid driver or an SGLang server of the user's runs (E1's
 scripts refuse while E3 runs, too). Only a few KB of text leave the node: send back `digest.csv`
-(`$IV_DATA/native/results/e3/<campaign>/`, a row per run, ~5 KB for `load_sweep`; `summarize.py` `DIGEST_COLUMNS`), and
+(`$IV_DATA/native/results/e3/<campaign>/`, a row per run, ~6 KB for `load_sweep`; `summarize.py` `DIGEST_COLUMNS`), and
 `plans.txt` of a campaign with sarathi-tcp-slo (PLANS below, ~1 KB a run). The whole `summary.txt` beside it holds:
 - the pilot: per engine, λ → held or overloaded, and the knee;
 - LOAD: per run, the active sessions, the pile-up, the requests waiting, held or overloaded;

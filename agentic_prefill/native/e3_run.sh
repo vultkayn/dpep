@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # E3 without Docker (agentic_prefill/README.md, "E3"): its driver (e3/run.py) in SGLang's venv on the host, detached
 # from this shell (setsid), so that the session can end while it runs. It prints the plans and their time estimates
-# first (smoke ~20 min; pilot ~3 h; load_sweep ~9 h, plus ~10 min of JIT compiles at the first engine start if E1 has not
-# compiled them). Several campaigns run one after the other: `pilot load_sweep` takes load_sweep's loads from the pilot's knees.
+# first (smoke ~20 min; pilot ~3 h; load_sweep ~11.5 h, plus ~10 min of JIT compiles at the first engine start if E1 has
+# not compiled them). Several campaigns run one after the other: `pilot load_sweep` takes load_sweep's loads from the pilot's knees.
 #     bash agentic_prefill/native/e3_run.sh <campaign: smoke | smoke_work_aware | pilot | load_sweep | small | sweep
 #         | smoke_tcp_slo | tcp_slo> [...] [--config <e3.yaml>] [--foreground] [--accept-other-build]
 # Its log: $IV_DATA/native/results/e3/driver-<time>.log; the results under $IV_DATA/native/results/e3/<campaign>/
