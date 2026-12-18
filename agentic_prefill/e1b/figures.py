@@ -142,6 +142,17 @@ class Figures:
         values = {name: self.values(rows, name) for name in names}
         return "".join(f", {self.label(name, found[0])}" for name, found in values.items() if len(found) == 1)
 
+    @staticmethod
+    def clocks(rows: list[dict], key: str = "clock") -> str:
+        """The clocks of the rows' added time: 'GPU time', 'wall time' or 'GPU time/wall time'."""
+        return "/".join(sorted({row[key] for row in rows if row[key]}))
+
+    def clock_text(self, rows: list[dict]) -> str:
+        clocks = self.clocks(rows)
+        return ("In GPU time, a forward's own" if clocks == summarize.GPU_CLOCK else
+                f"In {clocks}: without GPU times in the step log, the time between two results, which holds the launch of "
+                "the next chunk and not its own, so a share is only right if the chunks are alike or launch fast")
+
     def token_axis(self, axis, values: list[int], log: bool) -> None:
         """Ticks at the grid's own values of c (log) or K."""
         if log:
@@ -183,8 +194,8 @@ class Figures:
                 if not self.of([cell.row], group):
                     continue
                 color = self.colors["c"][cell.row["c"]]
-                chunks = [(chunk["delta_active_ms"], chunk["delta_other_ms"]) for injection in cell.injections
-                          for chunk in injection.chunks]
+                chunks = [tuple(summarize.own_delta(chunk, target, cell.row["clock"]) for target in summarize.TARGETS)
+                          for injection in cell.injections for chunk in injection.chunks]
                 points = [(active, other / active * 100) for active, other in chunks
                           if active > 0 and low <= other / active * 100 <= high]
                 drawn, total = drawn + len(points), total + len(chunks)
@@ -206,8 +217,8 @@ class Figures:
             "(small: a chunk forward; large: the median of a chunk size and context)",
             [*self.legend("c", self.values(rows, "c"), linewidth=0), self.dashed("all of it")],
             question="what share of a chunk's cost do the replicas that did not ask for it pay?",
-            x="Delta_active: the time the chunk adds to an iteration of the replica that runs it (the iteration with "
-              "the chunk - its median decode-only iteration T_dec), ms, log scale",
+            x="Delta_active: the time the chunk adds to a forward of the replica that runs it (the forward with the "
+              "chunk - its median decode-only one), ms, log scale. " + self.clock_text(rows),
             y="Delta_other / Delta_active, %: the same added time on the other replicas (their mean), as a share of it",
             reading="at 100% the expert exchange makes every replica wait for the whole chunk: the lockstep that H2 "
                     "assumes. Below it, part of the chunk's cost stays on its replica. Points that keep the same "
@@ -250,7 +261,8 @@ class Figures:
                      "prefill's context and with the number of replicas d?",
             x="K, the cached context of the prefill, tokens",
             y=f"(T_dec + Delta_other) / T_dec: the median iteration of the other replicas during a chunk, in their "
-              f"median decode-only iterations, log scale; dashed, the gap target S_gap = {self.gap_factor} T_dec",
+              f"median decode-only iterations, log scale; dashed, the gap target S_gap = {self.gap_factor} T_dec. "
+              + self.clock_text(rows),
             reading="a rising line: the context that one request has cached slows the decodes of requests on other "
                     "GPUs. Darker lines above lighter ones: at the same decodes per GPU, a chunk costs every replica "
                     "more as d grows, its own replica having fewer GPUs (t) to compute it; this adds to H2's count of "
@@ -299,10 +311,11 @@ class Figures:
                      "prefills (the wait), capturing graphs for mixed forwards (the lost decode graph), gathering only "
                      "real rows (the padding)?",
             x="% of the time that a chunk adds to the other replicas' iterations, each against the decode-only "
-              "forwards traced just before. Waiting: at the MoE gathers and combines, for the slowest replica. Own "
+              f"forwards traced just before ({self.clocks(rows, 'trace_clock')}). Waiting: at the MoE gathers and "
+              "combines, for the slowest replica. Own "
               "work without the decode graph: the same decodes run in a prefill graph or eagerly. Padded rows (at "
               "most) and expert work (the rest, at least): the added time of the MoE phase and its transfers. Other: "
-              "host time and the work after the last layer",
+              "the work after the last layer, and in wall time the host's between the forwards",
             y="a chunk size c and cached context K, tokens; at the bar's end, the time added in ms (profiler running)",
             reading="the longest part names the remedy. Waiting that grows with c and K is H2's lockstep. The padding "
                     "is an upper bound (cost linear in the rows) and the expert work a lower one: read the two "
@@ -354,7 +367,8 @@ class Figures:
             y="top: the longest iteration of the other replicas during the prefill, so their decodes' largest token "
               f"gap, over their T_dec, log scale; dashed, the gap target {self.gap_factor} T_dec. Bottom: "
               "W_other / T_dec, the added time summed over the prefill's chunks, in decode iterations: the tokens each "
-              "of their requests loses",
+              "of their requests loses. Both in wall time, the launch of the first chunk included: an eager one "
+              "lengthens the iteration before it, on every replica",
             reading="top: a point above the dashed line breaks the target of every decode on the other replicas. "
                     "Bottom: a falling line means that small chunks repeat a fixed cost (lost graph, padding) and cost "
                     "more in total; a flat one, that the chunk size only spreads the same cost. The largest c under "
@@ -367,7 +381,7 @@ class Figures:
     def forward_parts(self) -> None:
         intervals = defaultdict(list)
         for row in self.summary.moe_samples.forwards:
-            intervals[moe_phase.cell_key(row)].append(row["interval_traced_ms"])
+            intervals[moe_phase.cell_key(row)].append(row["forward_traced_ms"])
         bars = []   # (cell, its parts)
         for cell in self.forwards:
             key = tuple(cell[name] for name in moe_phase.CELL_KEYS)
@@ -420,7 +434,8 @@ class Figures:
             y="ms of one forward, stacked: the replica's own compute before the MoE gather of each layer (attention, "
               "norms, projections; on the first bar, a decoding replica's), the transfer of the gathers and combines, "
               "the router, the rest of the MoE phase (the experts), and what is left of the forward: waits for a "
-              "slower replica, host time. Each panel has its own scale, shared by a column",
+              "slower replica, host time (a decode-only forward's, where the step log has GPU times). Each panel has its "
+              "own scale, shared by a column",
             reading=("bars of equal height in a panel: m prefills on one forward take the time of one, so aligning "
                      "them saves m - 1 forwards of that length. " if self.inner == "m" else
                      "only the compute before the gather should grow with K: the MoE phase sees the new rows alone. ")
@@ -570,8 +585,9 @@ class Figures:
             f"{self.fixed(rows, 'K', 'c')}", self.legend("c", chunks),
             question="does aligning m prefills lengthen each of them?",
             x="m, the number of replicas whose prefills run chunk by chunk on the same forwards",
-            y="top: the median latency of a prefill, from the result before its first chunk to its last chunk's, s: "
-              "its time to first token too, without any queueing. Bottom: the same over the latency at m = 1, same d "
+            y="top: the median latency of a prefill, from the result before its first chunk to its last chunk's, with "
+              "the launch of its first chunk, s: its time to first token too, without any queueing. Bottom: the same "
+              "over the latency at m = 1, same d "
               "and c",
             reading="near 1 at every m, aligning is free for the prefills: m of them finish in the time of one, and "
                     "the decodes are slowed once instead of m times. Above 1, the excess is what each prefill pays for "

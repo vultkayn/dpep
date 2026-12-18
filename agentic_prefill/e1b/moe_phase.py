@@ -28,9 +28,13 @@ Per traced forward (moe_forwards.csv; every time is summed over the model's MoE 
   padding_mode: the chunk forwards' only.
 
 Per cell (moe.csv: engine, P, K, m; m = 0 pooled over a layout's engines): medians over the traced forwards; from the
-step log, iteration_ms, the median over the forwards of the latency of one (result to result, mean over the
-replicas; m = 0: T_dec), and e2e_ms, each prefill's latency from the result of the forward before its first chunk to
-its last chunk's (its TTFT too: one output token): mean, p50, p75, p99 over the prefills.
+step log, iteration_ms, the median over the forwards of the latency of one (forward_ms; m = 0: T_dec), and e2e_ms, each
+prefill's latency from the result of the forward before its first chunk to its last chunk's, and its first chunk's launch,
+which that forward holds (summarize.py, the launch; its TTFT too: one output token): mean, p50, p75, p99 over the prefills.
+
+forward_ms, a forward's latency, mean over the replicas: its GPU time and a decode-only forward's host time (interval -
+GPU time, a median over the run's, or over the window's if traced). Not its result-to-result interval, which holds the
+launch of the next forward and not its own; that interval where the step log has no GPU times (clock).
 """
 import statistics
 from collections import Counter, defaultdict
@@ -48,7 +52,7 @@ CELL_KEYS = ("layout", "d", "t", "batching", "c", "B_r", "K_d", "P", "K", "m")
 @dataclass
 class Samples:
     forwards: list[dict] = field(default_factory=list)      # moe_forwards.csv's
-    iterations: list[dict] = field(default_factory=list)    # {**cell keys, iteration_ms}: the step log's
+    iterations: list[dict] = field(default_factory=list)    # {**cell keys, iteration_ms, clock}: the step log's
     prefills: list[dict] = field(default_factory=list)      # {**cell keys, e2e_ms}
     misaligned: int = 0                                     # injections whose prefills did not start together
 
@@ -69,8 +73,30 @@ def less(value: float | None, part: float | None) -> float | None:
     return None if value is None or part is None else value - part
 
 
+def without_a_launch(baseline: list[int]) -> list[int]:
+    """The baseline's forwards whose wall interval is a decode-only one's: all but the last, which holds the launch of
+    the chunk after it (summarize.py, the launch), unless it is alone."""
+    return baseline[:-1] or baseline
+
+
+def window_host_ms(logs: list, baseline: list[int]) -> list[float] | None:
+    """Per replica, the host time of the window's decode-only forwards; None without one, or without GPU times."""
+    forwards = without_a_launch(baseline)
+    if not forwards or any(log.gpu_ms(forward) is None for log in logs for forward in forwards):
+        return None
+    return [statistics.median(log.interval_ms(forward) - log.gpu_ms(forward) for forward in forwards) for log in logs]
+
+
+def forward_ms(logs: list, forward: int, host_ms: list[float] | None) -> tuple[float, str]:
+    """A forward's latency (module docstring) and its clock. host_ms: per replica, None to read its interval."""
+    gpu = [log.gpu_ms(forward) for log in logs]
+    if host_ms is None or None in gpu:
+        return statistics.fmean(log.interval_ms(forward) for log in logs), "wall time"
+    return statistics.fmean(gpu_ms + host for gpu_ms, host in zip(gpu, host_ms)), "GPU time"
+
+
 def forward_row(cell: dict, run: dict, window: dict, engine_dir: str, forward: int, prefix: int | None, costs: dict,
-                logs: list, prefilling: list[int]) -> dict:
+                logs: list, prefilling: list[int], host_ms: list[float] | None) -> dict:
     """moe_forwards.csv's row of one traced forward (module docstring)."""
     ranks = costs["ranks"]
     steps = [log.rows[forward] for log in logs]
@@ -91,18 +117,22 @@ def forward_row(cell: dict, run: dict, window: dict, engine_dir: str, forward: i
         row[f"pre_barrier_{name}_ms"] = own
         row[f"pre_barrier_{name}_no_router_ms"] = less(own, mean_of(members, "pre_barrier_router_ms"))
     routed = [costs_.get("pre_barrier_router_ms") for costs_ in ranks]
+    traced_ms, clock = forward_ms(logs, forward, host_ms)
     return row | {"router_before_gather": None if None in routed else any(value > 0 for value in routed),
-                  "interval_traced_ms": statistics.fmean(log.interval_ms(forward) for log in logs)}
+                  "forward_traced_ms": traced_ms, "clock": clock}
 
 
-def run_samples(run: dict, fields: dict, events: list[dict], logs: list, window: dict | None,
+def run_samples(run: dict, fields: dict, events: list[dict], logs: list, t_decs: list[dict], window: dict | None,
                 costs: dict[int, dict], baseline: list[int], engine_dir: str) -> Samples:
     """One run's samples (module docstring). fields: the run's cell, summarize.py's cell_fields. events: its injection
-    records, m per index. costs: the window's rows of trace_costs.jsonl by forward, empty if it did not reduce.
-    baseline: the window's decode-only forwards (summarize.py window_baseline)."""
+    records, m per index. t_decs: per replica, summarize.py's run_t_decs. costs: the window's rows of trace_costs.jsonl by
+    forward, empty if it did not reduce. baseline: the window's decode-only forwards (summarize.py window_baseline)."""
     m, full = run.get("aligned_prefills", 1), min(run["chunk_tokens"], run["new_tokens"])
     cell = {key: fields[key] for key in CELL_KEYS if key != "m"} | {"m": m}
     samples = Samples()
+    host_ms = (None if any(t_dec["T_dec_gpu_ms"] is None for t_dec in t_decs)
+               else [t_dec["T_dec_ms"] - t_dec["T_dec_gpu_ms"] for t_dec in t_decs])
+    traced_host_ms = window_host_ms(logs, baseline)
     by_index = defaultdict(list)
     for record in events:
         by_index[record["index"]].append(record)
@@ -117,18 +147,23 @@ def run_samples(run: dict, fields: dict, events: list[dict], logs: list, window:
         together = len({record["chunks"][0][0] for record in members}) == 1
         samples.misaligned += not together
         if not members[0].get("traced"):
-            samples.iterations += [{**cell, "iteration_ms": statistics.fmean(log.interval_ms(forward) for log in logs)}
+            samples.iterations += [{**cell, **dict(zip(("iteration_ms", "clock"), forward_ms(logs, forward, host_ms)))}
                                    for forward in kept]
-            samples.prefills += [{**cell, "e2e_ms": logs[record["rank"]].span_ms(record["chunks"][0][0] - 1,
-                                                                                record["chunks"][-1][0])}
+            samples.prefills += [{**cell, "e2e_ms": prefill_ms(record, logs[record["rank"]], t_decs[record["rank"]])}
                                  for record in members if together]
         elif costs:
             samples.forwards += [
                 forward_row(cell, run, window, engine_dir, forward, next(iter(chunks.values()))[0], costs[forward],
-                            logs, sorted(chunks)) for forward, chunks in kept.items() if forward in costs]
-    samples.forwards += [forward_row(cell | {"m": 0}, run, window, engine_dir, forward, None, costs[forward], logs, [])
-                         for forward in baseline]
+                            logs, sorted(chunks), traced_host_ms) for forward, chunks in kept.items() if forward in costs]
+    samples.forwards += [forward_row(cell | {"m": 0}, run, window, engine_dir, forward, None, costs[forward], logs, [],
+                                     traced_host_ms) for forward in baseline]
     return samples
+
+
+def prefill_ms(record: dict, log, t_dec: dict) -> float:
+    """e2e_ms of one prefill, on its replica (module docstring)."""
+    first, last = record["chunks"][0][0], record["chunks"][-1][0]
+    return log.interval_ms(first - 1) - t_dec["T_dec_ms"] + log.span_ms(first - 1, last)
 
 
 def cell_key(row: dict) -> tuple:
@@ -145,7 +180,7 @@ def most_common(values: list) -> str | None:
 
 
 def cell_rows(samples: Samples, decode_ms: list[dict]) -> list[dict]:
-    """moe.csv's rows (module docstring). decode_ms: {**cell keys, m: 0, iteration_ms} per run, its T_dec."""
+    """moe.csv's rows (module docstring). decode_ms: {**cell keys, m: 0, iteration_ms, clock} per run, its T_dec."""
     groups = defaultdict(lambda: defaultdict(list))
     for name, rows in (("forwards", samples.forwards), ("iterations", samples.iterations + decode_ms),
                        ("prefills", samples.prefills)):
@@ -164,6 +199,7 @@ def cell_rows(samples: Samples, decode_ms: list[dict]) -> list[dict]:
                  "iterations": len(group["iterations"]),
                  "iteration_ms": statistics.median(row["iteration_ms"] for row in group["iterations"])
                  if group["iterations"] else None,
+                 "iteration_clock": most_common([row["clock"] for row in group["iterations"]]),
                  "prefills": len(e2e), "e2e_ms_mean": statistics.fmean(e2e) if e2e else None,
                  **{f"e2e_ms_p{q}": percentile(e2e, q) for q in (50, 75, 99)}}
         cells.append(cell)
@@ -184,8 +220,12 @@ def describe(samples: Samples, cells: list[dict], table) -> list[str]:
              "on; router: gate, softmax and top-k; MoE: the rest of the phase between gather and combine, without the "
              "router; experts: the part of MoE from the sort by expert on; transfer: gathers + combines without their waits; pre_pf, pre_dec: the pre-barrier latency of a replica "
              "that prefills, and of one that only decodes",
-             f"  step log ({SAMPLE_STEPS}): iter: one forward, median; e2e: one prefill, its TTFT too, over n_pf "
-             "prefills"]
+             f"  step log ({SAMPLE_STEPS}): iter: one forward, its GPU time and a decode-only forward's host time, median; "
+             "e2e: one prefill, its first chunk's launch included, its TTFT too, over n_pf prefills"]
+    wall = sum(row["clock"] == "wall time" for row in samples.iterations)
+    if wall:
+        lines.append(f"  iter: no GPU times for {wall} of {len(samples.iterations)} chunk forwards, read as the time between "
+                     "results, which holds the next forward's launch and not its own")
     if known:
         lines.append(f"  the router is {'NOT all ' if before else ''}after the barrier: router kernels before a gather "
                      f"in {before} of {len(known)} traced forwards; "

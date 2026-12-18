@@ -184,7 +184,7 @@ class E1bFigureNumbersTest(unittest.TestCase):
     def test_forward_parts(self):
         intervals = {}
         for row in self.moe.moe_samples.forwards:
-            intervals.setdefault(moe_phase.cell_key(row), []).append(row["interval_traced_ms"])
+            intervals.setdefault(moe_phase.cell_key(row), []).append(row["forward_traced_ms"])
         for cell in self.moe.moe_cells:
             forward_ms = statistics.median(intervals[tuple(cell[key] for key in moe_phase.CELL_KEYS)])
             parts = figures.forward_parts(cell, forward_ms)

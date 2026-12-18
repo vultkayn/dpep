@@ -20,13 +20,24 @@ Definitions, in ms; d replicas, the active rank a, the others o:
   last_forward_ct] where no rank runs a chunk and rank r runs its B_r decodes, at f, f-1 and f-2, f outside the
   trace window and the trace_settle_iterations after it (the profiler, the trace's write).
 - A chunk forward f on rank r: Δ_r(f) = interval_r(f) - T_dec,r if rank r decodes in f, else interval_r(f) (separate
-  batching on the active rank: its decodes wait the whole forward); Δ_other(f) the mean of Δ_o(f) over the other
-  ranks, Δ_other_max(f) their max. pad_share(f) = 1 - Σ_r local_tokens_r / Σ_r padded_tokens_r: the padding share of
-  the rows the MoE gathers (E2's padding_share); the step log's graph_mode and padding_mode per rank.
-- Per injection (injections.csv): W_active = Σ_f Δ_a(f), W_other = Σ_f Δ_other(f), Δ max and median of both, TTFT =
-  result_a[last chunk] - result_a[first chunk - 1] (its e2e and normalized latency too: one output token, no TPOT),
-  and TBT, each rank's population gaps during it (e1/summarize.py population_gaps): pooled over the other ranks, and
-  the active rank's apart.
+  batching on the active rank: its decodes wait the whole forward), and Δ_gpu,r(f) likewise with GPU times; Δ_other(f)
+  the mean of Δ_o(f) over the other ranks, Δ_other_max(f) their max.
+- The launch: SGLang launches a forward before it processes the result of the one before, so a slow launch (an eager
+  chunk forward's) lengthens the interval before its own (e1/summarize.py). On every rank: one that cannot replay a graph
+  makes all of them run eagerly (dp_attn.py, the minimum of the ranks' votes). So an interval holds the next forward's
+  launch and not its own, the first chunk's falls on the decode-only forward before it, and the last chunk's interval has
+  none: Δ_launch,r = interval_r(f_first - 1) - T_dec,r, about 0 for a graph's. Hence two clocks:
+  - a chunk's own added time, whatever compares one chunk forward with another or between ranks (the medians, their
+    ratio, the fits, the barrier split): GPU time, Δ_gpu, if the step log has it for all the forwards compared, on all
+    ranks (it holds the waits at the collectives); else the wall interval, misplaced launches included. `clock` says which;
+  - what a prefill costs and what a decode waits (W, TTFT, the maxima, TBT): wall time, Δ_launch included.
+- pad_share(f) = 1 - Σ_r local_tokens_r / Σ_r padded_tokens_r: the padding share of the rows the MoE gathers (E2's
+  padding_share); the step log's graph_mode and padding_mode per rank.
+- Per injection (injections.csv): W_active = Δ_launch,a + Σ_f Δ_a(f), W_other = the mean Δ_launch,o + Σ_f Δ_other(f), Δ
+  max (Δ_launch included) and median (its own clock) of both, TTFT = Δ_launch,a + result_a[last chunk] - result_a[first
+  chunk - 1] (its e2e and normalized latency too: one output token, no TPOT), and TBT, each rank's population gaps during
+  it, from the forward before its first chunk on (e1/summarize.py population_gaps): pooled over the other ranks, and the
+  active rank's apart.
 - Per cell (engine, P, K), over its untraced injections (cells.csv): T_dec_active (median over runs), T_dec_other
   (over runs and other ranks); Δ_active and Δ_other: median over the chunk forwards, max: median over the injections
   of their largest; other_over_active = Δ_other / Δ_active (medians); W_active, W_other (medians over injections),
@@ -50,16 +61,18 @@ Definitions, in ms; d replicas, the active rank a, the others o:
       >= 0), and at most Δmoe + Δtransfer, the real rows being more than the baseline's;
     expert: Δmoe + Δtransfer - padding: the chunk's expert work and its transfer, which expert parallelism spreads
       over every GPU (a lower bound, padding being an upper one; >= 0 unless Δmoe + Δtransfer < 0, noise);
-    other: Δ_traced - (wait + graph + Δmoe + Δtransfer), Δ_traced = interval_o(f) - its baseline median, both traced:
-      host time between the forwards and the work after the last layer (LM head, sampling), unattributed.
+    other: Δ_traced - (wait + graph + Δmoe + Δtransfer), Δ_traced = gpu_o(f) - its baseline median, both traced:
+      the work after the last layer (LM head, sampling), unattributed. Without GPU times (clock) Δ_traced is from the
+      intervals, the baseline's last left out as it holds the launch, and other has the host time between the forwards.
   On the active rank: own_a(f), the chunk forward's pre-barrier latency (its chunk and its decodes), Δown_a, and
   I(f) = max_r own_r / mean_r own_r. Per cell (cells.csv trace_*): the medians over its rows, their n; the shares
-  of Δ_traced; trace_overhead, trace_delta_traced_ms over the untraced injections' delta_other_median_ms: how much
+  of Δ_traced; trace_overhead, trace_delta_traced_ms over the untraced injections' delta_other_median_ms (None if their
+  clocks differ): how much
   the profiler inflates a chunk's Δ on the other replicas (both against decode-only forwards under the same profiler
   state; the same chunk indices).
 - Fits (fits.csv), per (layout, batching), E1's chunk fit (e1/summarize.py least_squares): Δ = a + γ c + δ c (K_j +
   c/2) + η K_j, one point per cell and chunk index, y = the median over its untraced injections, of Δ_active and of
-  Δ_other.
+  Δ_other, in one clock per fit.
 - summary.txt ends with the runs not measured, the failures (e1/summarize.py campaign_lines), the windows not reduced
   and the runs not summarized.
 """
@@ -82,6 +95,7 @@ median_or_none = e1_summary.median_or_none
 COST_TERMS, COST_COLUMNS = e1_summary.COST_TERMS, e1_summary.COST_COLUMNS
 BATCHING_ORDER = e1_summary.BATCHING_ORDER
 TARGETS = ("active", "other")    # the fits' targets: Δ_active, Δ_other
+GPU_CLOCK, WALL_CLOCK = "GPU time", "wall time"   # of a chunk's own added time
 SPLIT = ("wait", "graph", "padding", "expert", "other")   # the barrier split's parts, summary.txt's order
 SAMPLE_STEPS = "every chunk forward of every untraced injection, every rank"
 SAMPLE_TRACES = "the traced injection of each run: its chunk forwards inside the window, each other rank"
@@ -98,6 +112,16 @@ def distribution(prefix: str, values: list[float], with_max: bool = True) -> dic
     if with_max:
         row[f"{prefix}_max"] = max(values) if values else None
     return row
+
+
+def own_clock(chunks: list[dict]) -> str:
+    """The clock of these chunk forwards' own added time (module docstring)."""
+    return (GPU_CLOCK if all(chunk[f"delta_{target}_gpu_ms"] is not None for chunk in chunks for target in TARGETS)
+            else WALL_CLOCK)
+
+
+def own_delta(chunk: dict, target: str, clock: str) -> float:
+    return chunk[f"delta_{target}_gpu_ms" if clock == GPU_CLOCK else f"delta_{target}_ms"]
 
 
 def counts_text(values: list) -> str:
@@ -159,7 +183,7 @@ def run_t_decs(run: dict, logs: list[RankLog], window: dict | None, trace_settle
 @dataclass
 class Injection:
     row: dict                    # injections.csv's
-    chunks: list[dict]           # per chunk forward: j, forward_ct, K_j, c_j, delta_active_ms, delta_other_ms, ...
+    chunks: list[dict]           # per chunk forward: j, forward_ct, K_j, c_j, delta_active_ms, delta_active_gpu_ms, ...
     rank_rows: list[dict]        # chunks.csv's: per chunk forward and rank
     gaps_other: list[float]      # TBT, ms, pooled over the other ranks
     gaps_active: list[float]
@@ -184,7 +208,7 @@ def summarize_injection(record: dict, run: dict, engine_record: dict, logs: list
     fields = cell_fields(engine_record, run)
     chunks, rank_rows = [], []
     for index, (forward, prefix, size) in enumerate(record["chunks"]):
-        deltas = []
+        deltas, deltas_gpu = [], []
         for rank, log in enumerate(logs):
             interval, gpu, row = log.interval_ms(forward), log.gpu_ms(forward), log.rows[forward]
             decoding = log.decodes(forward) > 0
@@ -193,6 +217,7 @@ def summarize_injection(record: dict, run: dict, engine_record: dict, logs: list
             delta_gpu = (None if gpu is None or (decoding and t_dec["T_dec_gpu_ms"] is None)
                          else gpu - t_dec["T_dec_gpu_ms"] if decoding else gpu)
             deltas.append(delta)
+            deltas_gpu.append(delta_gpu)
             rank_rows.append({"engine_dir": engine_dir, **fields, "run": run["name"], "injection": record["index"],
                               "traced": record.get("traced", False), "j": index, "forward_ct": forward, "K_j": prefix,
                               "c_j": size, "rank": rank, "role": "active" if rank == active else "other",
@@ -201,27 +226,36 @@ def summarize_injection(record: dict, run: dict, engine_record: dict, logs: list
                               "forward_mode": row.get("forward_mode"), "graph_mode": row.get("graph_mode"),
                               "padding_mode": row.get("padding_mode"), "local_tokens": row.get("local_tokens"),
                               "padded_tokens": row.get("padded_tokens")})
+        others_gpu = [deltas_gpu[rank] for rank in others]
         chunks.append({"j": index, "forward_ct": forward, "K_j": prefix, "c_j": size, "delta_active_ms": deltas[active],
                        "delta_other_ms": statistics.fmean(deltas[rank] for rank in others),
                        "delta_other_max_ms": max(deltas[rank] for rank in others),
+                       "delta_active_gpu_ms": deltas_gpu[active],
+                       "delta_other_gpu_ms": None if None in others_gpu else statistics.fmean(others_gpu),
                        "pad_share": pad_share(logs, forward)})
     first, last = chunks[0]["forward_ct"], chunks[-1]["forward_ct"]
     for log in logs:
-        log.check(first - 1, last, run["name"])
-    gaps_other = [gap for rank in others for gap in e1_summary.population_gaps(logs[rank], run, first, last)]
-    gaps_active = e1_summary.population_gaps(logs[active], run, first, last)
-    active_deltas = [chunk["delta_active_ms"] for chunk in chunks]
-    other_deltas = [chunk["delta_other_ms"] for chunk in chunks]
+        log.check(first - 2, last, run["name"])
+    launches = [log.interval_ms(first - 1) - t_dec["T_dec_ms"] for log, t_dec in zip(logs, t_decs)]
+    launch_other = statistics.fmean(launches[rank] for rank in others)
+    gaps_other = [gap for rank in others for gap in e1_summary.population_gaps(logs[rank], run, first - 1, last)]
+    gaps_active = e1_summary.population_gaps(logs[active], run, first - 1, last)
+    clock = own_clock(chunks)
     t_dec_other = statistics.fmean(t_decs[rank]["T_dec_ms"] for rank in others)
     row = {"engine_dir": engine_dir, **fields, "run": run["name"], "index": record["index"], "rid": record["rid"],
            "traced": record.get("traced", False), "n_chunks": len(chunks), "first_forward_ct": first,
            "last_forward_ct": last, "target_forward_ct": record["target_forward_ct"],
            "late_forwards": record["late_forwards"], "expected_chunks": record["expected_chunks"],
            "T_dec_active_ms": t_decs[active]["T_dec_ms"], "T_dec_other_ms": t_dec_other,
-           "W_active_ms": sum(active_deltas), "W_other_ms": sum(other_deltas),
-           "delta_active_max_ms": max(active_deltas), "delta_active_median_ms": statistics.median(active_deltas),
-           "delta_other_max_ms": max(chunk["delta_other_max_ms"] for chunk in chunks),
-           "delta_other_median_ms": statistics.median(other_deltas), "ttft_ms": logs[active].span_ms(first - 1, last),
+           "delta_launch_active_ms": launches[active], "delta_launch_other_ms": launch_other,
+           "W_active_ms": launches[active] + sum(chunk["delta_active_ms"] for chunk in chunks),
+           "W_other_ms": launch_other + sum(chunk["delta_other_ms"] for chunk in chunks),
+           "delta_active_max_ms": max(launches[active], *(chunk["delta_active_ms"] for chunk in chunks)),
+           "delta_other_max_ms": max(*(launches[rank] for rank in others),
+                                     *(chunk["delta_other_max_ms"] for chunk in chunks)),
+           "clock": clock, **{f"delta_{target}_median_ms": statistics.median(own_delta(chunk, target, clock)
+                                                                             for chunk in chunks) for target in TARGETS},
+           "ttft_ms": launches[active] + logs[active].span_ms(first - 1, last),
            "tbt_other_n": len(gaps_other), "tbt_other_max_ms": max(gaps_other) if gaps_other else None,
            "tbt_active_n": len(gaps_active), "tbt_active_max_ms": max(gaps_active) if gaps_active else None}
     rows_at = [[logs[rank].rows[chunk["forward_ct"]] for chunk in chunks] for rank in range(len(logs))]
@@ -255,11 +289,15 @@ def barrier_rows(record: dict, run: dict, window: dict, engine_record: dict, log
     ranks = range(len(logs))
     baseline = window_baseline(window, record["chunks"][0][0], costs, logs, run["decodes"])
     assert baseline, f"{run['name']}: no decode-only forward before the traced injection in its window"
+    compared = [*baseline, *(forward for forward, _, _ in record["chunks"] if forward in costs)]
+    timed = all(log.gpu_ms(forward) is not None for log in logs for forward in compared)
+    duration_ms = RankLog.gpu_ms if timed else RankLog.interval_ms
+    timed_baseline = baseline if timed else moe_phase.without_a_launch(baseline)
     base = []
     for rank in ranks:
         parts = [components(costs[forward]["ranks"][rank]) for forward in baseline]
         base.append({**{name: statistics.median(part[name] for part in parts) for name in parts[0]},
-                     "interval": statistics.median(logs[rank].interval_ms(forward) for forward in baseline)})
+                     "duration": statistics.median(duration_ms(logs[rank], forward) for forward in timed_baseline)})
     fields = cell_fields(engine_record, run)
     rows = []
     for index, (forward, prefix, size) in enumerate(record["chunks"]):
@@ -273,7 +311,7 @@ def barrier_rows(record: dict, run: dict, window: dict, engine_record: dict, log
                 continue
             now, then, step = components(rank_costs[rank]), base[rank], logs[rank].rows[forward]
             delta = {name: now[name] - then[name] for name in now}
-            delta_traced = logs[rank].interval_ms(forward) - then["interval"]
+            delta_traced = duration_ms(logs[rank], forward) - then["duration"]
             expert_delta = delta["moe"] + delta["transfer"]
             padding = (None if share is None
                        else min(share * (now["moe"] + now["transfer"]), max(expert_delta, 0.0)))
@@ -282,7 +320,8 @@ def barrier_rows(record: dict, run: dict, window: dict, engine_record: dict, log
                 "rid": record["rid"], "j": index, "forward_ct": forward, "K_j": prefix, "c_j": size, "rank": rank,
                 "graph_mode": step.get("graph_mode"), "padding_mode": step.get("padding_mode"),
                 "local_tokens": step.get("local_tokens"), "padded_tokens": step.get("padded_tokens"),
-                "pad_share": share, "delta_traced_ms": delta_traced, "wait_ms": delta["wait"],
+                "pad_share": share, "clock": GPU_CLOCK if timed else WALL_CLOCK, "delta_traced_ms": delta_traced,
+                "wait_ms": delta["wait"],
                 "graph_ms": delta["own"], "padding_ms": padding,
                 "expert_ms": expert_delta - (padding or 0.0),
                 "other_ms": delta_traced - sum(delta.values()), "moe_delta_ms": delta["moe"],
@@ -340,8 +379,9 @@ def summarize_cells(injections: list[Injection], barrier: list[dict], t_decs: di
             t_dec_other = statistics.median(t_dec["T_dec_ms"] for run, member in run_members(members)
                                             for rank, t_dec in enumerate(t_decs[run]) if rank != member_active(member))
             chunks = [chunk for member in members for chunk in member.chunks]
-            active_median = statistics.median(chunk["delta_active_ms"] for chunk in chunks)
-            other_median = statistics.median(chunk["delta_other_ms"] for chunk in chunks)
+            clock = own_clock(chunks)
+            active_median, other_median = (statistics.median(own_delta(chunk, target, clock) for chunk in chunks)
+                                           for target in TARGETS)
             w_other = statistics.median(member.row["W_other_ms"] for member in members)
             gaps_other = [gap for member in members for gap in member.gaps_other]
             gaps_active = [gap for member in members for gap in member.gaps_active]
@@ -350,8 +390,10 @@ def summarize_cells(injections: list[Injection], barrier: list[dict], t_decs: di
             decode = [share for run in runs for share in decode_shares[run]]
             ttft = [member.row["ttft_ms"] for member in members]
             row |= {"runs": len(runs), "injections": len(members), "chunk_forwards": len(chunks),
-                    "T_dec_active_ms": t_dec_active, "T_dec_other_ms": t_dec_other,
+                    "T_dec_active_ms": t_dec_active, "T_dec_other_ms": t_dec_other, "clock": clock,
                     "delta_active_median_ms": active_median, "delta_other_median_ms": other_median,
+                    **{key: statistics.median(member.row[key] for member in members)
+                       for key in ("delta_launch_active_ms", "delta_launch_other_ms")},
                     "delta_active_max_ms": statistics.median(member.row["delta_active_max_ms"] for member in members),
                     "delta_other_max_ms": statistics.median(member.row["delta_other_max_ms"] for member in members),
                     "other_over_active": other_median / active_median if active_median else None,
@@ -380,8 +422,10 @@ def summarize_cells(injections: list[Injection], barrier: list[dict], t_decs: di
         for part in SPLIT:
             value = row[f"trace_{part}_ms"]
             row[f"trace_{part}_share"] = value / delta if value is not None and delta else None
+        row["trace_clock"] = "/".join(sorted({point["clock"] for point in barrier})) or None
         row["trace_overhead"] = (delta / row["delta_other_median_ms"]
-                                 if delta is not None and row.get("delta_other_median_ms") else None)
+                                 if delta is not None and row.get("delta_other_median_ms")
+                                 and row["trace_clock"] == row["clock"] else None)
         cell.row = row
         cells.append(cell)
     return sorted(cells, key=lambda cell: cell_key(cell.row))
@@ -402,8 +446,8 @@ def run_members(members: list[Injection]) -> list[tuple[tuple[str, str], Injecti
 # ----------------------------------------------------------------------------------------------- the fits
 
 
-def fit_points(cells: list[Cell], target: str) -> tuple[list[list[float]], list[float]]:
-    """E1's chunk fit's points (module docstring) of Δ_active or Δ_other."""
+def fit_points(cells: list[Cell], target: str, clock: str) -> tuple[list[list[float]], list[float]]:
+    """E1's chunk fit's points (module docstring) of Δ_active or Δ_other, in that clock."""
     features, targets = [], []
     for cell in cells:
         if not cell.injections:
@@ -411,7 +455,7 @@ def fit_points(cells: list[Cell], target: str) -> tuple[list[list[float]], list[
         for index in range(max(len(injection.chunks) for injection in cell.injections)):
             members = [injection.chunks[index] for injection in cell.injections if len(injection.chunks) > index]
             features.append(e1_summary.chunk_features(members[0]["c_j"], members[0]["K_j"]))
-            targets.append(statistics.median(chunk[f"delta_{target}_ms"] for chunk in members))
+            targets.append(statistics.median(own_delta(chunk, target, clock) for chunk in members))
     return features, targets
 
 
@@ -428,15 +472,21 @@ def cells_d(cells: list[Cell]) -> int:
 
 
 def cost_fits(cells: list[Cell]) -> dict[tuple, dict]:
-    """(group, target) → least_squares' result, per group (layout, batching, B_r) and target."""
-    return {(group, target): e1_summary.least_squares(*fit_points(members, target), COST_TERMS)
-            for group, members in group_cells(cells).items() for target in TARGETS}
+    """(group, target) → least_squares' result and its clock, per group (layout, batching, B_r) and target."""
+    fits = {}
+    for group, members in group_cells(cells).items():
+        clock = own_clock([chunk for cell in members for injection in cell.injections for chunk in injection.chunks])
+        for target in TARGETS:
+            fits[group, target] = {**e1_summary.least_squares(*fit_points(members, target, clock), COST_TERMS),
+                                   "clock": clock}
+    return fits
 
 
 def fit_rows(fits: dict) -> list[dict]:
     rows = []
     for ((layout, batching, decodes), target), fit in fits.items():
-        row = {"layout": layout, "batching": batching, "B_r": decodes, "target": target, "points": fit["points"],
+        row = {"layout": layout, "batching": batching, "B_r": decodes, "target": target, "clock": fit["clock"],
+               "points": fit["points"],
                "status": "fitted" if "coefficients" in fit else "skipped", "reason": fit.get("reason"),
                "R2": fit.get("R2"), "rel_error_median": fit.get("rel_error_median"),
                "rel_error_max": fit.get("rel_error_max")}
@@ -523,14 +573,15 @@ def summarize_campaign(campaign_dir: Path, reduce_windows: bool = True) -> Summa
                 share for share in (pad_share(logs, forward) for forward in run_t[0]["clean"]) if share is not None]
             injections += run_injections
             fields = cell_fields(engine_record, run)
-            decode_ms.append({**fields, "m": 0, "iteration_ms": statistics.fmean(t_dec["T_dec_ms"] for t_dec in run_t)})
+            decode_ms.append({**fields, "m": 0, "clock": WALL_CLOCK,
+                              "iteration_ms": statistics.fmean(t_dec["T_dec_ms"] for t_dec in run_t)})
             window_costs = costs.get(window["profile_id"], {}) if window else {}
             try:
                 first_chunk = min((record["chunks"][0][0] for record in events if record.get("traced")), default=None)
                 baseline = (window_baseline(window, first_chunk, window_costs, logs, run["decodes"])
                             if window_costs else [])
-                moe_samples.extend(moe_phase.run_samples(run, fields, events, logs, window, window_costs, baseline,
-                                                         engine_dir))
+                moe_samples.extend(moe_phase.run_samples(run, fields, events, logs, run_t, window, window_costs,
+                                                         baseline, engine_dir))
             except (AssertionError, KeyError, IndexError) as error:
                 problems.append(f"{engine_dir} {run['name']}: MoE phase not summarized: {type(error).__name__}: {error}")
             if window is None:
@@ -589,10 +640,16 @@ def describe(summary: Summary) -> str:
              f"points, {len({(row['engine_dir'], row['forward_ct']) for row in summary.barrier})} chunk forwards, "
              f"{summary.windows['counts'].get('reduced', 0)} windows), the profiler running. Times in ms"]
     if summary.cells:
-        lines += ["", "propagation per cell (step log; Δ_r = interval - T_dec,r on a chunk forward; act = the active "
-                      "replica, oth = the mean over the others; medians over chunk forwards, max: over injections):"]
-        columns = ["layout", "batching", "c", "P", "K", "n_inj", "n_chk", "T_dec", "Δ_act", "Δ_oth", "Δ_oth_max",
-                   "oth/act", "W_oth", "W_oth/T_dec", "gaps>S_gap", "late"]
+        lines += ["", "propagation per cell (step log; act = the active replica, oth = the mean over the others). Δ: a "
+                      "chunk forward's GPU time less a decode-only one's, medians over the chunk forwards, and their "
+                      "ratio. Wall time, as the decodes wait it, medians over the injections: launch, the first chunk's, "
+                      "in the forward before it; Δ_oth_max, the longest iteration's added time; W_oth = launch + Σ Δ:"]
+        wall = [cell_label(cell.row) for cell in summary.cells if cell.row.get("clock") == WALL_CLOCK]
+        if wall:
+            lines.append(f"  no GPU times in the step log for {len(wall)} cells, their Δ and oth/act in wall time, where "
+                         f"a chunk holds the next one's launch and not its own: {', '.join(wall)}")
+        columns = ["layout", "batching", "c", "P", "K", "n_inj", "n_chk", "T_dec", "Δ_act", "Δ_oth", "oth/act",
+                   "launch_act", "launch_oth", "Δ_oth_max", "W_oth", "W_oth/T_dec", "gaps>S_gap", "late"]
         rows = []
         for cell in summary.cells:
             row = cell.row
@@ -601,7 +658,8 @@ def describe(summary: Summary) -> str:
             rows.append([row["layout"], row["batching"], row["c"], row["P"], row["K"], row["injections"],
                          row["chunk_forwards"],
                          row["T_dec_other_ms"], row["delta_active_median_ms"], row["delta_other_median_ms"],
-                         row["delta_other_max_ms"], row["other_over_active"], row["W_other_ms"],
+                         row["other_over_active"], row["delta_launch_active_ms"], row["delta_launch_other_ms"],
+                         row["delta_other_max_ms"], row["W_other_ms"],
                          row["W_other_over_T_dec"], f"{row['gaps_over_S_gap_other']}/{row['tbt_other_ms_n']}",
                          row["late_injections"]])
         lines += e1_summary.table(columns, rows)
@@ -626,7 +684,10 @@ def describe(summary: Summary) -> str:
     traced_cells = [cell for cell in summary.cells if cell.row["trace_points"]]
     if traced_cells:
         lines += ["", "barrier split per cell (traces, sampled; each other rank's change against its decode-only "
-                      "forwards in the window, medians over (chunk forward, rank); pad: an upper bound, expert: a "
+                      "forwards in the window, medians over (chunk forward, rank), Δ_traced in GPU time"
+                      + (" or, without it, wall time" if any(cell.row["trace_clock"] != GPU_CLOCK
+                                                             for cell in traced_cells) else "")
+                      + "; pad: an upper bound, expert: a "
                       "lower one; own_act: the active rank's pre-barrier latency, I: max/mean own work):"]
         columns = ["layout", "batching", "c", "K", "n", "Δ_traced", "wait", "graph", "pad", "expert", "other", "own_act",
                    "Δown_act", "I", "overhead"]
@@ -640,7 +701,7 @@ def describe(summary: Summary) -> str:
                       "the median over its untraced injections):"]
         labels = {"gamma": "γ", "delta": "δ", "eta": "η"}
         for ((layout, batching, decodes), target), fit in summary.fits.items():
-            lines.append(f"  {layout} {batching} B{decodes} Δ_{target}: " + (
+            lines.append(f"  {layout} {batching} B{decodes} Δ_{target}, {fit['clock']}: " + (
                 f"{e1_summary.fit_quality(fit, len(COST_TERMS))}: "
                 f"{e1_summary.coefficient_text(fit, COST_TERMS, labels)}"
                 if "coefficients" in fit else f"skipped: {fit['reason']}"))

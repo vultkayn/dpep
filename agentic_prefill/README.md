@@ -424,9 +424,13 @@ T_dec, 24 between injections, each held by the forward gate until its forward). 
 `e1b/plan.py` the engines and runs, `e1b/run.py` the driver, `e1b/windows.py` the trace reduction, `e1b/summarize.py`
 the analysis.
 
-**What it measures.** The step log (`ivsg/steplog.py`) times every forward on every replica: Δ_r = interval − T_dec,r
-on each chunk forward, for the active replica and for the others (their mean and max), their ratio, W = Σ Δ_j per
-prefill, TTFT, and the TBT of the other replicas' decodes during an injection. It also records each rank's graph mode
+**What it measures.** The step log (`ivsg/steplog.py`) times every forward on every replica: Δ_r, the time a chunk
+forward takes over a decode-only one, for the active replica and for the others (their mean and max), their ratio, W per
+prefill, TTFT, and the TBT of the other replicas' decodes during an injection. SGLang launches a forward before it handles
+the result of the one before, so an eager chunk's slow launch falls in the iteration before it, on every replica, as all
+of them run eagerly if one must. Hence Δ, the ratio and the fits are in GPU time, a forward's own; W, TTFT, the longest
+iteration and TBT, in wall time, count the first chunk's launch (`launch_act`, `launch_oth`) too. Without GPU times in the
+step log Δ is in wall time, and the summary says so. The log also records each rank's graph mode
 (decode graph, prefill graph, eager) and padded rows. In this SGLang build a chunk on one replica takes the decode
 graph from every replica: the decodes run as 1-token extends in the prefill graph (or eager), MAX_LEN-padded to the
 chunk's rows, which is where the lost graphs and the padding come from.
@@ -442,7 +446,7 @@ replica, against that replica's decode-only forwards in the window:
 - **padding**: the padded rows' share of the expert phase and its transfer, an upper bound (linear in rows), at most
   the change in that phase;
 - **expert**: the rest of that phase's change, the chunk's tokens on this GPU's experts (a lower bound);
-- **other**: the remainder of Δ (host time, LM head, sampling).
+- **other**: the remainder of Δ (LM head, sampling; host time too if Δ is in wall time).
 
 It also gives the active replica's pre-barrier latency (own work) and the imbalance max / mean of the ranks' own work.
 The profiler's overhead on Δ is reported per cell; the untraced injections give the step-log statistics and the fits.
@@ -476,8 +480,9 @@ compiles, allocator growth).
 Type back the whole `summary.txt` (`$IV_DATA/native/results/e1b/<campaign>/`; the CSVs stay on the node; for `moe`, down to "the propagation from"
 is enough, with its last lines if runs are missing). It holds:
 - the MoE phase per cell (layout, c, m), below;
-- propagation per cell (layout, c, K): T_dec, Δ of the active replica and of the others (median, max), their ratio,
-  W and W / T_dec on the others, the gaps over the gap target 5 T_dec;
+- propagation per cell (layout, c, K): T_dec, Δ of the active replica and of the others, their ratio, the first chunk's
+  launch on both, then on the others the longest iteration's added time, W, W / T_dec and the gaps over the gap target
+  5 T_dec;
 - latency per cell: TTFT, and the TBT of the other replicas' and of the active replica's decodes, mean / p50 / p75 /
   p99 / max;
 - the graph and padding modes of the chunk forwards, and the padded share of their gathered rows;
@@ -503,8 +508,9 @@ The table (`moe.csv`; every traced forward in `moe_forwards.csv`) gives per (lay
   each layer up to the gather. **The router is not in it**: SGLang gathers, then routes (`models/qwen3_moe.py`:
   `ffn_boundary.prepare`, then `mlp`: gate, top-k, experts). The summary checks this on every traced forward; if it
   finds a router kernel before a gather it says so and adds the two latencies without it (`pre_pf-r`, `pre_dec-r`);
-- **iter**: one forward's latency, and **e2e**: a prefill's end-to-end latency (mean, p50, p75, p99), from the step log
-  of the untraced injections;
+- **iter**: one forward's latency (its GPU time and a decode-only forward's host time), and **e2e**: a prefill's
+  end-to-end latency, its first chunk's launch included (mean, p50, p75, p99), from the step log of the untraced
+  injections;
 - **rows | gathered**: the real rows, and those the router and the experts run on.
 
 **The simulated routing does not shorten the router.** `SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS=1` (`configs/engine.yaml`)
