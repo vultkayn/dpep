@@ -704,6 +704,8 @@ its sessions, which is enough. Behind sglang-router, raise the time after which 
 Sarathi's median slowdown about 2.5 times larger. `--policy session_aware` moves turns under load, which costs their KV.
 
 What to settle first:
+- **Pages of 64 or 1.** 64 is the recommendation, but the simulator's pilot found the same slowdowns with the slower saves
+  of pages of 1 (it does not count the GPU time of the copies). Pages of 1 would avoid the next two points.
 - **References**: the same engines without HiCache, also at `page_size: 64`. The campaigns so far ran with 1.
 - **Chunks** that do not finish their prompt are cut to a multiple of 64 tokens (`schedule_policy.py`): a mixed engine's
   chunk of c − B_r tokens loses up to 63, and at c = 64 it cannot start a prefill beside any decode. Leave c = 64 out.
