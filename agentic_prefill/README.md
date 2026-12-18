@@ -694,9 +694,19 @@ scripts refuse while E3 runs, too). Only a few KB of text leave the node: send b
 - TRAJECTORIES, THOUGHTS, PAIRED TRAJECTORIES: the agentic metrics (below);
 - the runs not measured and each failure.
 
+`e3_summarize.sh` also writes two tables that stay on the node (`e3/series.py` defines them; they need no rerun, the turn
+logs hold all of it): `requests.csv`, a row per turn with its issue and end in the run, TTFT, TPOT, e2e (p), p*, P and P*,
+and for a turn cut off the time it had spent; and `series.csv`, the same metrics over the run's time, in trailing windows
+of 60 s, with the token gaps as they happen, dP/dP* (the turns still waiting included) and p and P over the reference
+arm's on the same thoughts. Their p* needs E1's fit, as `thoughts.csv`'s.
+
 The figures (`e3/figures.py`; none uses a latency target): active sessions over the run; replicas prefilling in the same
 forward; forwards with a prefill over the load; what a delayer's holds cost the first token; TTFT p90 against a turn's
-largest token gap; TTFT by new tokens; TTFT against throughput; the distributions of TTFT and of the largest gap.
+largest token gap; TTFT by new tokens; TTFT against throughput; the distributions of TTFT, of the largest gap, of TPOT
+and of e2e. From `requests.csv` and `series.csv` (so after `e3_summarize.sh`), a figure per chunk size over the run's time:
+each request's TPOT and e2e, an arm per row; their rolling medians and the token gaps as they happen; p/p*, dP/dP* and
+P/P*; p and P against the reference arm's on the same thoughts. And the distributions of p/p*, P/P* and of the two ratios
+to the reference arm.
 
 Every turn is logged in `turns/<run>.jsonl.gz` (arrival, replica, TraceLab session and row, turn, P, K, O, the
 engine's cache hit, every token's time), the protocol's replay log, so a run can be replayed in the simulator later.

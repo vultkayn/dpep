@@ -19,9 +19,27 @@ campaign's (plan.reference_arm).
 - ttft_vs_gap: the trade-off: TTFT p90 against the p99 of the turns' largest token gaps;
 - ttft_by_new_tokens: the median TTFT by a turn's new tokens, bins of at least MIN_BIN_TURNS turns;
 - ttft_vs_throughput: TTFT p90 against the output tokens/s, a point per load, joined;
-- ttft_distribution, gap_distribution: the share of the turns whose TTFT (largest token gap) exceeds x.
+- ttft_distribution, gap_distribution, tpot_distribution, e2e_distribution: the share of the turns whose TTFT (largest
+  token gap, TPOT, e2e) exceeds x.
+
+From requests.csv and series.csv (series.py: their definitions), which e3_summarize.sh writes first; every turn issued
+before the window closes, the warm-up's too. One figure per chunk size, _c<c>, a load per column, against the minutes
+since the run's start:
+- requests_tpot, requests_e2e: a point per request at its issue, an arm per row, with the arm's rolling median and the
+  reference's; a request cut off before its end is a hollow triangle at the time it had spent, a lower bound;
+- latency_over_time: the rolling medians of TPOT and e2e by issue; the gaps between tokens as they happen, mean and p99;
+- recent_trajectory_thoughts: p / p* and p of the thoughts completed then, dP / dP*, the thoughts completed;
+- recent_trajectory_cumulative: P / P* and P since their trajectories' start, the trajectories with a thought completed;
+- trajectory_vs_reference: p and P over the reference's on the same thoughts.
+And their distributions, a panel per c and load, of the measured turns, and of the trajectories that start in the window:
+- thought_slowdown_distribution, payload_slowdown_distribution: p / p*; P / P* of each trajectory after the thoughts that
+  every arm of the panel completed (the arms then sum the same thoughts);
+- thought_vs_reference_distribution, payload_vs_reference_distribution: p, and P after the thoughts that both completed,
+  over the reference's.
+Those of p* need E1's fit.
 """
 import argparse
+import csv
 import json
 import math
 import statistics
@@ -47,6 +65,7 @@ STYLES = {"separate-none": (SECONDARY, "o", True), "mixed-none": ("#257de0", "s"
 OTHER_STYLE = ("#6a4ce2", "v", True)
 MIN_BIN_TURNS = 5
 SAMPLE_S = 10.0
+REQUEST_FIELDS = ("issue_s", "done_s", "tpot", "e2e", "so_far", "p_star", "P", "P_star")   # of requests.csv
 
 
 @dataclass
@@ -62,7 +81,10 @@ class RunData:
     active: list[int]             # every SAMPLE_S from the run's start to the window's end
     shares: list[float] | None    # of the window's forwards, with 0..d replicas prefilling
     tokens_per_s: float
-    turns: dict = field(default_factory=dict)   # (seed, session, turn) → {new, ttft_ms, gap_ms, held_ms}
+    turns: dict = field(default_factory=dict)   # (seed, session, turn) → {new, ttft_ms, gap_ms, held_ms, tpot_ms, e2e_s}
+    censored: int = 0             # the measured turns that did not complete, not in turns
+    requests: dict = field(default_factory=dict)   # (session, turn) → requests.csv's row: phase, REQUEST_FIELDS
+    series: dict = field(default_factory=dict)     # series.csv's column → its values over time_s (NaN: none)
 
 
 def family(arm: str, alignment: str) -> str:
@@ -103,10 +125,42 @@ def load_runs(campaign_dir: Path) -> list[RunData]:
                     run.turns[run.seed, turn["session"], turn["turn"]] = {
                         "new": turn["new_tokens"], "ttft_ms": values["ttft_s"] * 1e3,
                         "gap_ms": None if values["gap_max_s"] is None else values["gap_max_s"] * 1e3,
-                        "held_ms": held.get(turn["rid"], 0.0)}
+                        "held_ms": held.get(turn["rid"], 0.0), "e2e_s": values["e2e_s"],
+                        "tpot_ms": None if values["tpot_s"] is None else values["tpot_s"] * 1e3}
+            run.censored = sum(turn["phase"] == "measured" for turn in turns) - len(run.turns)
             loaded.append(run)
         print(f"read {engine_name}: {len(records)} runs", flush=True)
+    read_series(campaign_dir, loaded)
     return loaded
+
+
+def number(text: str) -> float | None:
+    return float(text) if text else None
+
+
+def read_series(campaign_dir: Path, runs: list[RunData]) -> None:
+    """requests.csv and series.csv into the runs. Says which run they lack (measured after the summary)."""
+    by_names = {(f"{run.arm}-c{run.c}", run.rate, run.seed): run for run in runs}
+    for name in ("requests", "series"):
+        path = campaign_dir / f"{name}.csv"
+        if not path.exists():
+            continue
+        with path.open() as source:
+            for row in csv.DictReader(source):
+                run = by_names.get((row["arm"], float(row["rate"]), int(row["seed"])))
+                if run is None:
+                    continue
+                if name == "requests":
+                    run.requests[int(row["session"]), int(row["turn"])] = {
+                        "phase": row["phase"], **{key: number(row.get(key)) for key in REQUEST_FIELDS}}
+                else:
+                    for key, value in row.items():
+                        if key not in ("arm", "c", "rate", "seed", "window_s", "measured"):
+                            run.series.setdefault(key, []).append(math.nan if not value else float(value))
+    missing = [names for names, run in by_names.items() if not run.requests or not run.series]
+    if missing:
+        print(f"requests.csv or series.csv lacks {len(missing)} of {len(runs)} runs, e.g. {missing[0]}: run "
+              "e3_summarize.sh first", flush=True)
 
 
 # ----------------------------------------------------------------------------------------------- the panels
@@ -146,12 +200,13 @@ class Figures:
         return f"c = {c}, {rate:.3g} sessions/s{factor}"
 
     def log_axis(self, axis) -> None:
-        """A matplotlib axis (x or y) in log scale: evenly spaced labels over a factor 5, 1, 2 and 5 of each decade over
-        100, else each decade."""
+        """A matplotlib axis (x or y) in log scale: evenly spaced labels under a factor 5, 1, 2, 3 and 5 of each decade
+        under 10, 1, 2 and 5 under 100, else each decade."""
         low, high = axis.get_view_interval()   # every panel's, where they share the axis
         ratio = high / low if low > 0 else math.inf
         axis.set_major_locator(self.ticker.MaxNLocator(4) if ratio < 5 else
-                               self.ticker.LogLocator(subs=(1, 2, 5) if ratio < 100 else (1,)))
+                               self.ticker.LogLocator(subs=(1, 2, 3, 5) if ratio < 10 else (1, 2, 5) if ratio < 100
+                                                      else (1,)))
         axis.set_minor_locator(self.ticker.NullLocator())
         axis.set_major_formatter(lambda value, _: f"{value / 1000:g}K" if value >= 10_000 else f"{value:g}"
                                  if value < 1000 else f"{value:,.0f}")
@@ -163,11 +218,14 @@ class Figures:
                 "markersize": 8.5, "linewidth": linewidth,
                 "linestyle": "none" if not linewidth else "-" if filled else (0, (4, 2)), **options}
 
-    def save(self, figure, name: str, title: str, families: list[str] | None = None, lines: bool = True) -> None:
-        """Title, legend (the families shown, if more than one) and the file."""
+    def save(self, figure, name: str, title: str, families: list[str] | None = None, lines: bool = True,
+             handles: list | None = None) -> None:
+        """Title, legend (the handles, or the families shown, if more than one) and the file."""
         width = figure.get_size_inches()[0]
         figure.suptitle("\n".join([*textwrap.wrap(title, int(width * 12)), self.title]), x=0.01, ha="left", fontsize=10)
-        if families and len(families) > 1:
+        if handles:
+            figure.legend(handles=handles, loc="outside lower left", ncols=len(handles), labelcolor=INK)
+        elif families and len(families) > 1:
             names = {"sglang": "SGLang's delayer", "atom": "ATOM's delayer", "work_aware": "ATOM's, cost balancing",
                      "tcpslo-s5000": "tcp-slo, TTFT 5 s", "tcpslo-s2000": "tcp-slo, TTFT 2 s"}
             handles = [self.plt.Line2D([], [], label=names.get(name_, name_),
@@ -360,19 +418,210 @@ class Figures:
         self.log_axis(axes[0][0].yaxis)
         self.save(figure, "ttft_vs_throughput", "First token against throughput, a point per load", self.families())
 
-    def distribution(self, key: str, name: str, title: str, x_label: str) -> None:
+    @staticmethod
+    def bulk(samples: list[list[float]], include: float | None = None) -> tuple[float, float]:
+        """The x range of a distribution's panel: the samples' 1st to 99th percentiles, the widest of them, so that a few
+        outliers do not flatten the curves; widened to `include`."""
+        edges = [percentile(values, q) for values in samples for q in (1, 99)] + ([] if include is None else [include])
+        return min(edges) / 1.03, max(edges) * 1.03
+
+    def distribution(self, key: str, name: str, title: str, x_label: str, from_bulk: bool = False) -> None:
+        """from_bulk: the x axis starts at the 1st percentile (bulk)."""
         figure, panels = self.panels("% of turns above", x_label)
         for (c, rate), axis in panels.items():
+            samples = []
             for style_name, arm in self.arms:
                 values = sorted(value for value in self.values(arm, c, rate, key) if value > 0)
                 if values:
+                    samples.append(values)
                     above = [(len(values) - index) / len(values) * 100 for index in range(len(values))]
                     axis.plot(values, above, **self.style(style_name, marker=""), drawstyle="steps-post")
             axis.set_xscale("log")
             axis.set_yscale("log")
+            if from_bulk and samples:
+                axis.set_xlim(left=self.bulk(samples)[0])
             self.log_axis(axis.xaxis)
             self.log_axis(axis.yaxis)
         self.save(figure, name, title, self.families())
+
+    # ------------------------------------------------------------------------------- over the run's time (series.csv)
+
+    def time_grid(self, c: int, rows: int, height: float, **options):
+        """A figure of one c: rows by its loads, the window's opening dashed."""
+        rates = [rate for rate in self.rates if any(self.members(arm, c, rate) for _, arm in self.arms)]
+        figure, axes = self.grid(rows, len(rates), width=3.8, height=height, sharex="col", sharey="row", **options)
+        for column, rate in enumerate(rates):
+            axes[0][column].set_title(self.panel_title(c, rate))
+            axes[-1][column].set_xlabel("minutes since the run's start")
+            axes[-1][column].set_xlim(0, max((len(run.active) - 1) * SAMPLE_S / 60 for _, arm in self.arms
+                                             for run in self.members(arm, c, rate)) or None)
+            axes[-1][column].xaxis.set_major_locator(self.ticker.MaxNLocator(5))
+            opening = {run.warmup_s / 60 for _, arm in self.arms for run in self.members(arm, c, rate)}
+            for row in range(rows):
+                for minute in opening:
+                    axes[row][column].axvline(minute, color=SECONDARY, linewidth=1.0, dashes=(6, 4), zorder=1)
+        return figure, axes, rates
+
+    def curve(self, axis, run: RunData, key: str, scale: float = 1.0, **style) -> bool:
+        """The run's series `key`; whether it has any."""
+        values = [value * scale for value in run.series.get(key, [])]
+        if all(math.isnan(value) for value in values):
+            return False
+        axis.plot([time_s / 60 for time_s in run.series["time_s"]], values, **style)
+        return True
+
+    def over_time(self, name: str, title: str, rows: list[tuple[str, str, float, str]], skip_reference: bool = False) -> None:
+        """One figure per c: a row per (series.csv's column, its label, scale, kind), a line per run. kind: log; ratio
+        (log, with a line at 1); or count."""
+        for c in self.chunks:
+            known = [row for row in rows if any(not math.isnan(value) for run in self.runs if run.c == c
+                                                for value in run.series.get(row[0], []))]
+            if not any(kind != "count" for _, _, _, kind in known):
+                skipped(f"{name}_c{c}", f"no {', '.join(row[0] for row in rows)} in series.csv")
+                continue
+            if len(known) < len(rows):
+                skipped(f"{name}_c{c}'s {', '.join(row[0] for row in rows if row not in known)}", "not in series.csv (no fit "
+                        "of E1's: no p*)")
+            figure, axes, rates = self.time_grid(c, len(known), 1.9)
+            drawn = []
+            for row, (key, label, scale, kind) in enumerate(known):
+                for column, rate in enumerate(rates):
+                    axis = axes[row][column]
+                    for family_name, arm in self.arms:
+                        if skip_reference and arm == self.reference:
+                            continue
+                        for run in self.members(arm, c, rate):
+                            if self.curve(axis, run, key, scale, **self.style(family_name, marker="", linewidth=1.5)):
+                                drawn.append(family_name)
+                    if kind == "ratio":
+                        axis.axhline(1, color=SECONDARY, linewidth=1.0, zorder=1)
+                axes[row][0].set_ylabel(label + ("\n(line: 1)" if kind == "ratio" else ""))
+                if kind == "count":
+                    axes[row][0].set_ylim(bottom=0)
+                else:
+                    axes[row][0].set_yscale("log")
+                    self.log_axis(axes[row][0].yaxis)
+            self.save(figure, f"{name}_c{c}", title, list(dict.fromkeys(drawn)))
+
+    def requests_over_time(self, name: str, key: str, title: str, label: str, scale: float) -> None:
+        """One figure per c: an arm per row, a point per request at its issue, the rolling medians of the arm (ink) and
+        of the reference (gray); the cut off ones as triangles at so_far, where key is e2e."""
+        for c in self.chunks:
+            arms = [(family_name, arm) for family_name, arm in self.arms
+                    if any(run.requests for rate in self.rates for run in self.members(arm, c, rate))]
+            if not arms:
+                skipped(f"{name}_c{c}", "no requests.csv")
+                continue
+            figure, axes, rates = self.time_grid(c, len(arms), 1.5)
+            cut_off = False
+            for row, (family_name, arm) in enumerate(arms):
+                color = self.style(family_name)["color"]
+                for column, rate in enumerate(rates):
+                    axis = axes[row][column]
+                    for run in self.members(arm, c, rate):
+                        points = [(request["issue_s"] / 60, request[key] * scale) for request in run.requests.values()
+                                  if request[key] is not None]
+                        if points:
+                            axis.plot(*zip(*points), linestyle="none", marker=".", markersize=3, color=color, alpha=0.35,
+                                      markeredgewidth=0, rasterized=True)
+                        cut = [(request["issue_s"] / 60, request["so_far"] * scale) for request in run.requests.values()
+                               if key == "e2e" and request["so_far"]]
+                        if cut:
+                            axis.plot(*zip(*cut), linestyle="none", marker="^", markersize=4.5, markerfacecolor="none",
+                                      markeredgecolor=INK, markeredgewidth=0.8)
+                            cut_off = True
+                        self.curve(axis, run, key, scale, color=INK, linewidth=1.5)
+                    if arm != self.reference:
+                        for run in self.members(self.reference, c, rate):
+                            self.curve(axis, run, key, scale, color=SECONDARY, linewidth=1.3, linestyle=(0, (3, 1.5)))
+                axes[row][0].set_ylabel(f"{textwrap.fill(arm, 20)}\n{label}", fontsize=8)
+                axes[row][0].set_yscale("log")
+            for row in range(len(arms)):   # one scale for every arm
+                axes[row][0].set_ylim(min(axis.get_ylim()[0] for axis in axes[:, 0]),
+                                      max(axis.get_ylim()[1] for axis in axes[:, 0]))
+                self.log_axis(axes[row][0].yaxis)
+            line = self.plt.Line2D
+            handles = [line([], [], linestyle="none", marker=".", color=SECONDARY, label="a request, at its issue"),
+                       line([], [], color=INK, linewidth=1.5, label="rolling median"),
+                       line([], [], color=SECONDARY, linewidth=1.3, linestyle=(0, (3, 1.5)),
+                            label=f"{self.reference}'s")]
+            if cut_off:
+                handles.append(line([], [], linestyle="none", marker="^", markerfacecolor="none", markeredgecolor=INK,
+                                    label="cut off: at least"))
+            self.save(figure, f"{name}_c{c}", title, handles=handles)
+
+    # ------------------------------------------------------------------------- the trajectories' distributions (requests.csv)
+
+    def slowdowns(self, c: int, rate: float) -> dict[str, dict[str, list[float]]]:
+        """The four distributions' values of a panel, {distribution: {arm: values}} (module docstring)."""
+        result = {name: defaultdict(list) for name in ("p_ratio", "P_ratio", "p_vs_reference", "P_vs_reference")}
+        by_seed = defaultdict(dict)
+        for _, arm in self.arms:
+            for run in self.members(arm, c, rate):
+                if run.requests:
+                    by_seed[run.seed][arm] = run.requests
+        for requests_by_arm in by_seed.values():
+            done = {arm: {key: request for key, request in requests.items() if request["e2e"] is not None}
+                    for arm, requests in requests_by_arm.items()}
+            counts = {arm: self.thoughts_done(requests) for arm, requests in done.items()}
+            common = {session: min(count.get(session, 0) for count in counts.values())
+                      for session in set().union(*counts.values())}
+            base, base_counts = done.get(self.reference), counts.get(self.reference)
+            for arm, requests in done.items():
+                result["p_ratio"][arm] += [request["e2e"] / request["p_star"] for request in requests.values()
+                                           if request["phase"] == "measured" and request["p_star"]]
+                ends = [requests[session, count - 1] for session, count in common.items() if count]
+                result["P_ratio"][arm] += [end["P"] / end["P_star"] for end in ends if end["P_star"]]
+                if base is None or arm == self.reference:
+                    continue
+                result["p_vs_reference"][arm] += [request["e2e"] / base[key]["e2e"] for key, request in requests.items()
+                                                  if key in base and request["phase"] == base[key]["phase"] == "measured"]
+                both = {session: min(count, base_counts.get(session, 0)) for session, count in counts[arm].items()}
+                result["P_vs_reference"][arm] += [requests[session, count - 1]["P"] / base[session, count - 1]["P"]
+                                                  for session, count in both.items() if count]
+        return result
+
+    @staticmethod
+    def thoughts_done(done: dict) -> dict[int, int]:
+        """session → its thoughts completed before the window closed (requests.csv's), of those that start in the window."""
+        counts = defaultdict(int)
+        for session, _ in done:
+            counts[session] += 1
+        return {session: count for session, count in counts.items() if done[session, 0]["phase"] == "measured"}
+
+    def trajectory_distributions(self) -> None:
+        values = {(c, rate): self.slowdowns(c, rate) for c in self.chunks for rate in self.rates}
+        for key, name, title, x_label in (
+                ("p_ratio", "thought_slowdown_distribution", "Thoughts against their best effort (1: as if served alone)",
+                 "p / p*"),
+                ("P_ratio", "payload_slowdown_distribution", "Trajectories' LLM time against its best effort, after the "
+                                                             "thoughts every arm completed", "P / P*"),
+                ("p_vs_reference", "thought_vs_reference_distribution", f"The same thought under an arm and {self.reference} "
+                                                                        "(left of 1: the arm is faster)",
+                 f"p / p under {self.reference}"),
+                ("P_vs_reference", "payload_vs_reference_distribution", f"The same trajectory's LLM time under an arm and "
+                 f"{self.reference} (left of 1: the arm is faster)", f"P / P under {self.reference}")):
+            if not any(any(panel[key].values()) for panel in values.values()):
+                skipped(name, f"no {key} (no requests.csv, no fit of E1's or no run of {self.reference})")
+                continue
+            figure, panels = self.panels("% of " + ("thoughts" if key[0] == "p" else "trajectories") + " below", x_label,
+                                         sharey=True)
+            drawn = []
+            for panel_key, axis in panels.items():
+                samples = [sample for sample in values[panel_key][key].values() if sample]
+                for family_name, arm in self.arms:
+                    ordered = sorted(values[panel_key][key].get(arm, []))
+                    if ordered:
+                        axis.plot([ordered[0], *ordered], [index / len(ordered) * 100 for index in range(len(ordered) + 1)],
+                                  **self.style(family_name, marker="", linewidth=1.7), drawstyle="steps-post")
+                        drawn.append(family_name)
+                axis.axvline(1, color=SECONDARY, linewidth=1.0, zorder=1)
+                axis.set_xscale("log")
+                axis.set_ylim(0, 100)
+                if samples:
+                    axis.set_xlim(*self.bulk(samples, 1.0))
+                    self.log_axis(axis.xaxis)
+            self.save(figure, name, f"{title}; x axis: the 1st to 99th percentiles", list(dict.fromkeys(drawn)))
 
     def draw(self) -> None:
         self.active_sessions()
@@ -388,6 +637,34 @@ class Figures:
         self.distribution("ttft_ms", "ttft_distribution", "Time to first token: the share of turns above x", "TTFT, ms")
         self.distribution("gap_ms", "gap_distribution", "A turn's largest token gap: the share of turns above x",
                           "largest token gap, ms")
+        left_out = max(run.censored for run in self.runs)
+        note = f"; up to {left_out} turns of a run, cut off before their end, are left out" if left_out else ""
+        self.distribution("tpot_ms", "tpot_distribution", f"Time per output token: the share of turns above x{note}",
+                          "TPOT, ms", from_bulk=True)
+        self.distribution("e2e_s", "e2e_distribution", f"End-to-end latency: the share of turns above x{note}", "e2e, s",
+                          from_bulk=True)
+        self.requests_over_time("requests_tpot", "tpot", "Each request's TPOT over the run (dashed line: the measured "
+                                                         "window opens)", "TPOT, ms", 1.0)
+        self.requests_over_time("requests_e2e", "e2e", "Each request's end-to-end latency over the run (dashed line: the "
+                                                       "measured window opens)", "e2e, s", 1e-3)
+        self.over_time("latency_over_time", "Latencies over the run, trailing windows (dashed line: the measured window "
+                       "opens)", [("tpot", "TPOT by issue,\nmedian ms", 1.0, "log"),
+                                  ("gap_mean", "token gaps then,\nmean ms", 1.0, "log"),
+                                  ("gap_p99", "token gaps then,\np99 ms", 1.0, "log"),
+                                  ("e2e", "e2e by issue,\nmedian s", 1e-3, "log")])
+        self.over_time("recent_trajectory_thoughts", "The thoughts' slowdown over the run, those completed in trailing "
+                       "windows; dP / dP*: by time spent, the turns still waiting included",
+                       [("p_ratio", "p / p*,\nmedian", 1.0, "ratio"), ("p", "p,\nmedian s", 1e-3, "log"),
+                        ("payload", "dP / dP*", 1.0, "ratio"), ("thoughts", "thoughts\ncompleted", 1.0, "count")])
+        self.over_time("recent_trajectory_cumulative", "The slowdown trajectories have accumulated since their start, at "
+                       "the thoughts completed in trailing windows",
+                       [("P_ratio", "P / P*,\nmedian", 1.0, "ratio"), ("P", "P,\nmedian s", 1e-3, "log"),
+                        ("trajectories", "trajectories with\na thought completed", 1.0, "count")])
+        self.over_time("trajectory_vs_reference", f"The same thoughts and trajectories against {self.reference}, medians over "
+                       "trailing windows (below 1: the arm is faster)",
+                       [("p_vs_reference", "p over the\nreference's", 1.0, "ratio"),
+                        ("P_vs_reference", "P over the\nreference's", 1.0, "ratio")], skip_reference=True)
+        self.trajectory_distributions()
 
 
 def summary_order(arm: str) -> list:

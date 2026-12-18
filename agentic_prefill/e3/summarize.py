@@ -1,7 +1,8 @@
 """E3's summary of a campaign (run.py's results): runs.csv, thoughts.csv, trajectories.csv, thought_bins.csv,
 summary.txt and digest.csv in the campaign's directory; summary.txt printed. digest.csv is the one to take off the node
 (a few KB: a row per run, DIGEST_COLUMNS), and plans.txt, summary.txt's PLANS, if the campaign runs sarathi-tcp-slo;
-figures.py draws the campaign there. From the repository root (native/e3_summarize.sh on the node):
+figures.py draws the campaign there. After summary.txt, requests.csv (a row per turn) and series.csv (the latencies and
+the trajectory metrics over the run's time): series.py. From the repository root (native/e3_summarize.sh on the node):
     python3 -m agentic_prefill.e3.summarize <results>/e3/<campaign> [--work-weight <tokens>] [--e1-fits <fits.csv>]
 
 Every measured run (steps.jsonl's finished ones, each its latest attempt) is read from its engine start's records and
@@ -50,6 +51,7 @@ from agentic_prefill import tcp_slo_log
 from agentic_prefill.e2.summarize import format_number, percentile, read_jsonl, write_csv
 from agentic_prefill.e3 import metrics
 from agentic_prefill.e3 import plan as e3_plan
+from agentic_prefill.e3 import series
 from agentic_prefill.e3 import sessions as e3_sessions
 from agentic_prefill.e3 import trajectories
 
@@ -477,7 +479,20 @@ def summarize_campaign(campaign_dir: Path, work_weight: float | None = None, e1_
     lines += ["", *standing_lines(campaign_dir, plan_data, runs)]
     text = "\n".join(lines) + "\n"
     (campaign_dir / "summary.txt").write_text(text)
+    if rows:   # after summary.txt, which does not depend on it
+        write_series(campaign_dir, config, rows, runs, turns_by_run, fits_path)
     return text
+
+
+def write_series(campaign_dir: Path, config: dict, rows: list[dict], runs: dict, turns_by_run: dict,
+                 fits_path: Path) -> None:
+    """requests.csv and series.csv (series.py): every request's latencies and trajectory, and the metrics over time."""
+    effort, _ = trajectories.prepare(config["analysis"], fits_path, [row["t_dec_ms"] / 1e3 for row in rows],
+                                     list(turns_by_run.values()))
+    measured = [({name: row[name] for name in ("arm", "c", "rate", "seed")}, runs[(row["engine"], row["run"])],
+                 turns_by_run[(row["engine"], row["run"])]) for row in rows]
+    for name, table in series.tables(measured, effort, e3_plan.reference_arm(config, campaign_dir.name)).items():
+        write_csv(campaign_dir / f"{name}.csv", table)
 
 
 def trajectory_lines(campaign_dir: Path, config: dict, rows: list[dict], runs: dict, turns_by_run: dict,

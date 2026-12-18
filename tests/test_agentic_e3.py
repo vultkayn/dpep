@@ -31,6 +31,7 @@ from agentic_prefill.e3 import figures  # noqa: E402
 from agentic_prefill.e3 import metrics  # noqa: E402
 from agentic_prefill.e3 import plan as e3_plan  # noqa: E402
 from agentic_prefill.e3 import run as e3_run  # noqa: E402
+from agentic_prefill.e3 import series  # noqa: E402
 from agentic_prefill.e3 import sessions as e3_sessions  # noqa: E402
 from agentic_prefill.e3 import summarize  # noqa: E402
 from agentic_prefill.e3 import trajectories  # noqa: E402
@@ -596,6 +597,128 @@ class E3TrajectoriesTest(unittest.TestCase):
             self.assertAlmostEqual(value, 1.0, places=3)
 
 
+class E3SeriesTest(unittest.TestCase):
+    """series.py on turns of known times: make_session's, served in slowdown x p*, at every T_dec a token."""
+    MU_MS = 20.0
+    SIZES = [(4000, 50), (60, 200), (512, 1), (1300, 30)]
+
+    def setUp(self):
+        with tempfile.TemporaryDirectory() as directory:   # FIT under E1's own names for its terms
+            write_fits(Path(directory) / "fits.csv")
+            self.effort, _ = trajectories.prepare({"prefill_chunk_tokens": 512}, Path(directory) / "fits.csv", [0.02], [])
+
+    def turns(self, slowdown: float, count: int = 30, **options) -> list[dict]:
+        return [turn for session in range(count)
+                for turn in make_session(session, 1.0 * session, self.SIZES, slowdown, self.MU_MS, **options)]
+
+    def test_rows(self):
+        early = make_session(1, 0.5, self.SIZES, 2.0, self.MU_MS)
+        for turn in early[:2]:
+            turn["phase"] = "warmup"
+        cut = make_session(2, 1.0, self.SIZES, 2.0, self.MU_MS, cut=1)
+        aborted = make_session(3, 2.0, self.SIZES, 2.0, self.MU_MS, cut=0)
+        aborted[0] |= {"status": "aborted", "end_us": 5_000_000}
+        rows = series.turn_rows([*early, *cut, *aborted], 1e3, 1.2e3, self.effort)
+        self.assertEqual([row["issue_s"] for row in rows], sorted(row["issue_s"] for row in rows))
+        by_key = {(row["session"], row["turn"]): row for row in rows}
+        self.assertEqual(len(by_key), 4 + 2 + 1)
+        P = best = 0.0
+        for index, (new, output) in enumerate(self.SIZES):
+            row = by_key[1, index]   # a session that arrived in the warm-up has its P too
+            p_star = lone_prefill(new, row["cached"], 512) + self.MU_MS * (output - 1)
+            P, best = P + 2 * p_star, best + p_star
+            for name, expected in (("e2e", 2 * p_star), ("p_star", p_star), ("P", P), ("P_star", best),
+                                   ("done_s", row["issue_s"] + 2 * p_star / 1e3)):
+                self.assertAlmostEqual(row[name], expected, delta=0.01, msg=(index, name))
+            if output == 1:
+                self.assertIsNone(row["tpot"])
+            else:
+                self.assertAlmostEqual(row["tpot"], 2 * self.MU_MS, places=3)
+        self.assertAlmostEqual(by_key[2, 1]["so_far"], (1.2e3 - by_key[2, 1]["issue_s"]) * 1e3)   # cut by the run's stop
+        self.assertAlmostEqual(by_key[3, 0]["so_far"], 3000.0)
+        self.assertNotIn("e2e", by_key[3, 0])
+        self.assertEqual(len(series.turn_rows(early, early[2]["issue_us"] * 1e-6, 1.2e3, self.effort)), 2)
+
+    def test_trailing(self):
+        at = series.numpy.array([5.0, 10.0, 15.0])
+        values = series.trailing([10, 1, 2, 3, 4, 5, 6], [60, 1, 2, 3, 4, 5, 6], at, 5.0, sum)
+        self.assertEqual(values[0], 15)                      # (0, 5]
+        self.assertTrue(series.numpy.isnan(values[1]))       # 6 and 10: two samples
+        self.assertEqual(series.trailing([], [], at, 5.0, len, 0).tolist(), [0, 0, 0])
+
+    def test_curves(self):
+        turns = self.turns(2.0)
+        rows = series.turn_rows(turns, 40.0, 60.0, self.effort)
+        at, window_s = series.sample_times(40.0)
+        self.assertEqual((len(at), at[0], at[-1], window_s), (series.POINTS, 2.0, 40.0, 2.0))
+        lines = series.curves(turns, rows, self.effort, at, 8.0)
+        for name, expected in (("p_ratio", 2.0), ("P_ratio", 2.0)):
+            known = lines[name][~series.numpy.isnan(lines[name])]
+            self.assertGreater(len(known), 100)
+            self.assertAlmostEqual(known.min(), expected, places=3)
+            self.assertAlmostEqual(known.max(), expected, places=3)
+        self.assertAlmostEqual(series.numpy.nanmedian(lines["gap_mean"]), 2 * self.MU_MS, places=3)
+        last = len(at) - 1
+        within = [row for row in rows if "done_s" in row and 32.0 < row["done_s"] <= 40.0]
+        self.assertEqual((lines["thoughts"][last], lines["trajectories"][last]),
+                         (len(within), len({row["session"] for row in within})))
+        bare = series.curves(turns, rows, trajectories.BestEffort(None, 512, 20.0), at, 8.0)
+        self.assertEqual(set(lines) - set(bare), {"p_ratio", "P_ratio", "payload"})
+
+    def test_payload_counts_the_turns_still_waiting(self):
+        """dP / dP* over the whole run is the slowdown; a turn that never got its first token adds its wait."""
+        turns, window = self.turns(2.0), series.numpy.array([100.0])
+        rows = series.turn_rows(turns, 100.0, 100.0, self.effort)
+        self.assertAlmostEqual(series.curves(turns, rows, self.effort, window, 100.0)["payload"][0], 2.0, places=3)
+        best = sum(row["p_star"] for row in rows)
+        stuck = make_session(99, 50.0, self.SIZES, 2.0, self.MU_MS, cut=0)
+        waiting = series.curves([*turns, *stuck], rows, self.effort, window, 100.0)["payload"][0]
+        self.assertAlmostEqual(waiting, 2.0 + 50_000 / best, places=3)
+
+    def test_tables_against_the_reference(self):
+        record = {"warmup_s": 10.0, "measured_s": 40.0, "start_ns": 0, "stop_ns": 60 * 10 ** 9}
+        names = {"c": 512, "rate": 0.4, "seed": 0}
+        result = series.tables([({"arm": "separate-none-c512", **names}, record, self.turns(1.0)),
+                                ({"arm": "mixed-none-c512", **names}, record, self.turns(3.0))], self.effort,
+                               "separate-none")
+        rows = {arm: [row for row in result["series"] if row["arm"] == arm] for arm in ("separate-none-c512",
+                                                                                        "mixed-none-c512")}
+        for arm, expected in (("separate-none-c512", 1.0), ("mixed-none-c512", 3.0)):
+            self.assertEqual(len(rows[arm]), series.POINTS)
+            for name in ("p_vs_reference", "P_vs_reference"):
+                known = [row[name] for row in rows[arm] if row[name] is not None]
+                self.assertTrue(known)
+                self.assertTrue(all(abs(value - expected) < 1e-3 for value in known))
+        self.assertEqual(sum(row["measured"] for row in rows["mixed-none-c512"]),
+                         sum(row["time_s"] >= 10.0 for row in rows["mixed-none-c512"]))
+        self.assertTrue(all(row["issue_s"] < 50.0 for row in result["requests"]))
+
+
+    @unittest.skipIf(importlib.util.find_spec("matplotlib") is None, "matplotlib is not installed")
+    def test_the_distributions_samples(self):
+        """Figures.slowdowns: P after the thoughts both (P / P*: every arm) completed; a session of the warm-up left out."""
+        def run_data(arm: str, slowdown: float, cut: int | None) -> figures.RunData:
+            early = make_session(5, 1.0, self.SIZES, slowdown, self.MU_MS)
+            early[0]["phase"] = "warmup"
+            turns = [*early, *make_session(6, 12.0, self.SIZES, slowdown, self.MU_MS, cut=cut)]
+            rows = series.turn_rows(turns, 1e3, 1.1e3, self.effort)
+            run = figures.RunData(arm, arm, 512, 0.4, "r0.4", 0, 10.0, [1, 1], None, 1.0)
+            run.requests = {(row["session"], row["turn"]): {"phase": row["phase"], **{key: row.get(key) for key in
+                                                                                      figures.REQUEST_FIELDS}} for row in rows}
+            return run
+        drawn = figures.Figures([run_data("separate-none", 2.0, None), run_data("mixed-none", 3.0, 2)], "a test",
+                                Path("unused"), "separate-none")
+        values = drawn.slowdowns(512, 0.4)
+        self.assertEqual({name: {arm: len(sample) for arm, sample in arms.items()} for name, arms in values.items()},
+                         {"p_ratio": {"separate-none": 3 + 4, "mixed-none": 3 + 2},
+                          "P_ratio": {"separate-none": 1, "mixed-none": 1},
+                          "p_vs_reference": {"mixed-none": 3 + 2}, "P_vs_reference": {"mixed-none": 1}})
+        for name, arm, expected in (("P_ratio", "separate-none", 2.0), ("P_ratio", "mixed-none", 3.0),
+                                    ("P_vs_reference", "mixed-none", 1.5), ("p_vs_reference", "mixed-none", 1.5)):
+            for value in values[name][arm]:
+                self.assertAlmostEqual(value, expected, places=3)
+
+
 class E3RunTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -717,7 +840,31 @@ class E3RunTest(unittest.TestCase):
         self.assertGreater(float(digest["mixed-atom-f0.9-t200-c8"]["held"]), 0)
         self.assertAlmostEqual(float(digest["separate-none-c8"]["ttft50"]),
                                json.loads(by_arm["separate-none-c8"]["m_ttft_s"])["p50"] * 1e3, delta=0.1)
+        self.check_series(campaign_dir, {name.removeprefix("T-D2-"): turns for name, turns in arms.items()})
         self.check_figures(campaign_dir)
+
+    def check_series(self, campaign_dir: Path, turns_by_arm: dict[str, list[dict]]) -> None:
+        """requests.csv against the turn logs: every turn issued before the window closes; series.csv's curves."""
+        with (campaign_dir / "requests.csv").open() as source:
+            requests = list(csv.DictReader(source))
+        with (campaign_dir / "series.csv").open() as source:
+            rows = list(csv.DictReader(source))
+        end_s = PACING["warmup_s"] + PACING["measured_s"]
+        for arm, turns in turns_by_arm.items():
+            kept = {(turn["session"], turn["turn"]): turn for turn in turns if turn["issue_us"] < end_s * 1e6}
+            own = {(int(row["session"]), int(row["turn"])): row for row in requests if row["arm"] == arm}
+            self.assertEqual(set(own), set(kept))
+            for key, turn in kept.items():
+                values = metrics.turn_metrics(turn)
+                if turn["status"] == "completed":
+                    self.assertAlmostEqual(float(own[key]["e2e"]), values["e2e_s"] * 1e3, places=6)
+                    self.assertGreater(float(own[key]["P_star"]), 0)
+                    if values["tpot_s"] is not None:
+                        self.assertAlmostEqual(float(own[key]["tpot"]), values["tpot_s"] * 1e3, places=6)
+            curve = [row for row in rows if row["arm"] == arm]
+            self.assertEqual(len(curve), series.POINTS)
+            for name in ("tpot", "e2e", "gap_mean", "gap_p99", "p_ratio", "P_ratio", "payload", "P_vs_reference"):
+                self.assertTrue(any(row[name] for row in curve), name)
 
     def check_figures(self, campaign_dir: Path) -> None:
         """Every figure of the campaign but those over its loads (it has one) and, without delayed pairs, the holds'."""
@@ -727,13 +874,29 @@ class E3RunTest(unittest.TestCase):
                          [("mixed-atom-f0.9-t200", "atom", 8, "r12"), ("separate-none", "separate-none", 8, "r12")])
         self.assertTrue(all(len(run.turns) > 20 and len(run.shares) == 3 for run in runs))
         self.assertGreater(sum(turn["held_ms"] for turn in runs[0].turns.values()), 0)
+        self.assertTrue(all(len(run.series["time_s"]) == series.POINTS and len(run.requests) >= len(run.turns)
+                            for run in runs))
         if importlib.util.find_spec("matplotlib") is None:
             return
         with contextlib.redirect_stdout(io.StringIO()):
             figures.Figures(runs, "a test", campaign_dir / "figures", "separate-none").draw()
         self.assertEqual({path.stem for path in (campaign_dir / "figures").glob("*.png")},
                          {"active_sessions", "prefill_overlap", "hold_vs_ttft", "ttft_vs_gap", "ttft_by_new_tokens",
-                          "ttft_distribution", "gap_distribution"})
+                          "ttft_distribution", "gap_distribution", "tpot_distribution", "e2e_distribution",
+                          "requests_tpot_c8", "requests_e2e_c8", "latency_over_time_c8", "recent_trajectory_thoughts_c8",
+                          "recent_trajectory_cumulative_c8", "thought_slowdown_distribution",
+                          "payload_slowdown_distribution", "trajectory_vs_reference_c8",
+                          "thought_vs_reference_distribution", "payload_vs_reference_distribution"})
+        # A campaign whose summary was not written: the figures of the logs alone.
+        (campaign_dir / "requests.csv").unlink()
+        (campaign_dir / "series.csv").unlink()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            figures.Figures(figures.load_runs(campaign_dir), "a test", campaign_dir / "bare", "separate-none").draw()
+        self.assertEqual({path.stem for path in (campaign_dir / "bare").glob("*.png")},
+                         {"active_sessions", "prefill_overlap", "hold_vs_ttft", "ttft_vs_gap", "ttft_by_new_tokens",
+                          "ttft_distribution", "gap_distribution", "tpot_distribution", "e2e_distribution"})
+        self.assertIn("lacks 2 of 2 runs", output.getvalue())
 
     def test_sarathi_tcp_slo_end_to_end(self):
         self.assertEqual(self.run_campaign("planned")["not_finished"], [])
